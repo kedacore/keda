@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"runtime"
 	"strconv"
 	"testing"
 	"time"
@@ -235,6 +236,63 @@ func TestGetTubeStatsNotFound(t *testing.T) {
 
 	assert.NoError(t, err)
 	assert.False(t, active)
+}
+
+func TestGetTubeStatsNotFoundDoesNotLeakGoroutines(t *testing.T) {
+	testData := testTubeStatsTestData[0]
+	createRepeatingTestServer(t, []byte("NOT_FOUND\r\n"))
+	s, err := NewBeanstalkdScaler(
+		&scalersconfig.ScalerConfig{
+			TriggerMetadata:   testData.metadata,
+			GlobalHTTPTimeout: 1000 * time.Millisecond,
+		},
+	)
+	assert.NoError(t, err)
+	defer s.Close(context.Background())
+
+	ctx := context.Background()
+	// Warm up so lazily started goroutines are not counted.
+	_, _, err = s.GetMetricsAndActivity(ctx, "Metric")
+	assert.NoError(t, err)
+
+	before := runtime.NumGoroutine()
+	const polls = 50
+	for range polls {
+		_, active, err := s.GetMetricsAndActivity(ctx, "Metric")
+		assert.NoError(t, err)
+		assert.False(t, active)
+	}
+
+	// Give finished goroutines a moment to exit before counting.
+	assert.Eventually(t, func() bool {
+		return runtime.NumGoroutine()-before < 5
+	}, time.Second, 10*time.Millisecond, "goroutines leaked: %d before, %d after %d NOT_FOUND polls", before, runtime.NumGoroutine(), polls)
+}
+
+// createRepeatingTestServer answers every command on a single connection with
+// the same response, like a beanstalkd server polled repeatedly.
+func createRepeatingTestServer(t *testing.T, response []byte) {
+	list, err := net.Listen("tcp", beanstalkdServer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { list.Close() })
+	go func() {
+		conn, err := list.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		buf := make([]byte, 1024)
+		for {
+			if _, err := conn.Read(buf); err != nil {
+				return
+			}
+			if _, err := conn.Write(response); err != nil {
+				return
+			}
+		}
+	}()
 }
 
 func createTestServer(t *testing.T, response []byte) {
