@@ -717,9 +717,9 @@ func TestTemporalGRPCClientMetrics(t *testing.T) {
 		"trigger_name":    triggerName,
 	}
 
-	// The call made while connecting uses "initialization" as the metric name.
+	// The call made while connecting isn't tied to a metric, so its metric name is empty.
 	labels["grpc_method"] = "GetSystemInfo"
-	labels["metric_name"] = "initialization"
+	labels["metric_name"] = ""
 	dial := findTemporalPromMetric(families, "keda_grpc_client_handled_total", labels)
 	require.NotNil(t, dial, "GetSystemInfo should be recorded with the scaler labels")
 	assert.EqualValues(t, 1, dial.GetCounter().GetValue())
