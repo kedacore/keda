@@ -19,7 +19,6 @@ package main
 import (
 	"errors"
 	"flag"
-	"fmt"
 	"maps"
 	"os"
 	"time"
@@ -417,7 +416,7 @@ func resolveScaleLoopJitterMax(flagValue time.Duration, flagWasSet bool) (time.D
 	if !flagWasSet {
 		envValue, err := kedautil.ResolveOsEnvDuration("KEDA_SCALE_LOOP_JITTER_MAX")
 		if err != nil {
-			return 0, fmt.Errorf("invalid KEDA_SCALE_LOOP_JITTER_MAX: %w", err)
+			return 0, err
 		}
 		if envValue != nil {
 			resolvedValue = *envValue
@@ -432,7 +431,7 @@ func resolveScaleLoopJitterMax(flagValue time.Duration, flagWasSet bool) (time.D
 func resolveScaleLoopJitterMaxOrDie(flagValue time.Duration, flagWasSet bool) time.Duration {
 	resolvedValue, err := resolveScaleLoopJitterMax(flagValue, flagWasSet)
 	if err != nil {
-		setupLog.Error(err, "invalid scale loop jitter maximum")
+		setupLog.Error(err, "invalid --scale-loop-jitter-max or KEDA_SCALE_LOOP_JITTER_MAX")
 		os.Exit(1)
 	}
 	return resolvedValue
