@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"maps"
 	"reflect"
 	"slices"
@@ -91,6 +92,7 @@ type scaleHandler struct {
 	scaleExecutor            executor.ScaleExecutor
 	globalHTTPTimeout        time.Duration
 	kubernetesAPITimeout     time.Duration
+	scaleLoopJitterMax       time.Duration
 	recorder                 events.EventRecorder
 	scalerCaches             map[string]*cache.ScalersCache
 	scalerCachesLock         *sync.RWMutex
@@ -106,7 +108,7 @@ type scaleHandler struct {
 }
 
 // NewScaleHandler creates a ScaleHandler object
-func NewScaleHandler(client client.Client, scaleClient k8s.ScalesGetter, reconcilerScheme *runtime.Scheme, globalHTTPTimeout, kubernetesAPITimeout time.Duration, recorder events.EventRecorder, authClientSet *authentication.AuthClientSet) ScaleHandler {
+func NewScaleHandler(client client.Client, scaleClient k8s.ScalesGetter, reconcilerScheme *runtime.Scheme, globalHTTPTimeout, kubernetesAPITimeout, scaleLoopJitterMax time.Duration, recorder events.EventRecorder, authClientSet *authentication.AuthClientSet) ScaleHandler {
 	return &scaleHandler{
 		client:                   client,
 		scaleClient:              scaleClient,
@@ -114,6 +116,7 @@ func NewScaleHandler(client client.Client, scaleClient k8s.ScalesGetter, reconci
 		scaleExecutor:            executor.NewScaleExecutor(client, scaleClient, reconcilerScheme, kubernetesAPITimeout, recorder),
 		globalHTTPTimeout:        globalHTTPTimeout,
 		kubernetesAPITimeout:     kubernetesAPITimeout,
+		scaleLoopJitterMax:       scaleLoopJitterMax,
 		recorder:                 recorder,
 		scalerCaches:             map[string]*cache.ScalersCache{},
 		scalerCachesLock:         &sync.RWMutex{},
@@ -124,6 +127,19 @@ func NewScaleHandler(client client.Client, scaleClient k8s.ScalesGetter, reconci
 		subsLock:                 &sync.RWMutex{},
 		metricSpecReconcileCh:    make(chan event.GenericEvent, 1024),
 	}
+}
+
+// jitterOffset returns the delay before the first poll of a scale loop: a stable value in
+// [0, min(pollingInterval, jitterMax)) derived from the UID of the object. It returns zero when
+// jitter is disabled (jitterMax <= 0) or the UID or pollingInterval is unusable.
+func jitterOffset(uid types.UID, pollingInterval, jitterMax time.Duration) time.Duration {
+	if uid == "" || pollingInterval <= 0 || jitterMax <= 0 {
+		return 0
+	}
+	window := min(pollingInterval, jitterMax)
+	hash := fnv.New64a()
+	_, _ = hash.Write([]byte(uid))
+	return time.Duration(hash.Sum64() % uint64(window))
 }
 
 // MetricSpecReconcileChan returns the channel of reconcile requests triggered
@@ -284,6 +300,18 @@ func (h *scaleHandler) startScaleLoop(ctx context.Context, withTriggers *kedav1a
 
 	pollingInterval := withTriggers.GetPollingInterval()
 	logger.V(1).Info("Watching with pollingInterval", "PollingInterval", pollingInterval)
+	if offset := jitterOffset(withTriggers.UID, pollingInterval, h.scaleLoopJitterMax); offset > 0 {
+		logger.V(1).Info("Delaying first poll", "InitialDelay", offset)
+		jitterTimer := time.NewTimer(offset)
+		select {
+		case <-jitterTimer.C:
+		case <-ctx.Done():
+			jitterTimer.Stop()
+			logger.V(1).Info("Context canceled before first poll")
+			h.clearScaleLoopCaches(ctx, withTriggers, scalableObject, logger)
+			return
+		}
+	}
 
 	_, isScaledObject := scalableObject.(*kedav1alpha1.ScaledObject)
 	next := time.Now()
@@ -304,14 +332,17 @@ func (h *scaleHandler) startScaleLoop(ctx context.Context, withTriggers *kedav1a
 			tmr.Stop()
 		case <-ctx.Done():
 			logger.V(1).Info("Context canceled")
-			h.scaledObjectsMetricCache.Delete(withTriggers.GenerateIdentifier())
-			err := h.ClearScalersCache(ctx, scalableObject)
-			if err != nil {
-				logger.Error(err, "error clearing scalers cache")
-			}
+			h.clearScaleLoopCaches(ctx, withTriggers, scalableObject, logger)
 			tmr.Stop()
 			return
 		}
+	}
+}
+
+func (h *scaleHandler) clearScaleLoopCaches(ctx context.Context, withTriggers *kedav1alpha1.WithTriggers, scalableObject kedav1alpha1.ScalableObject, logger logr.Logger) {
+	h.scaledObjectsMetricCache.Delete(withTriggers.GenerateIdentifier())
+	if err := h.ClearScalersCache(ctx, scalableObject); err != nil {
+		logger.Error(err, "error clearing scalers cache")
 	}
 }
 

@@ -38,6 +38,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/metrics/pkg/apis/external_metrics"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
 
@@ -2668,4 +2669,273 @@ func TestGetScaledObjectMetrics_StoresRecordsForTheScaleLoop(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestJitterOffsetUsesConfiguredWindow(t *testing.T) {
+	tests := []struct {
+		name            string
+		uid             types.UID
+		pollingInterval time.Duration
+		jitterMax       time.Duration
+		want            time.Duration
+	}{
+		{
+			name:            "configured maximum caps the polling interval",
+			uid:             "test-uid",
+			pollingInterval: 30 * time.Second,
+			jitterMax:       10 * time.Second,
+			want:            7*time.Second + 960300218*time.Nanosecond,
+		},
+		{
+			name:            "polling interval caps the configured maximum",
+			uid:             "test-uid",
+			pollingInterval: 5 * time.Second,
+			jitterMax:       10 * time.Second,
+			want:            2*time.Second + 960300218*time.Nanosecond,
+		},
+		{name: "zero maximum disables jitter", uid: "test-uid", pollingInterval: 30 * time.Second},
+		{name: "zero polling interval disables jitter", uid: "test-uid", jitterMax: time.Second},
+		{name: "negative maximum disables jitter", uid: "test-uid", pollingInterval: 30 * time.Second, jitterMax: -time.Second},
+		{name: "empty UID disables jitter", pollingInterval: 30 * time.Second, jitterMax: 10 * time.Second},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			assert.Equal(t, test.want, jitterOffset(test.uid, test.pollingInterval, test.jitterMax))
+		})
+	}
+}
+
+func TestJitterOffsetDistribution(t *testing.T) {
+	const (
+		count        = 10000
+		buckets      = 10
+		interval     = 30 * time.Second
+		minPerBucket = 700
+		maxPerBucket = 1300
+	)
+	counts := make([]int, buckets)
+	bucketWidth := interval / buckets
+	for i := range count {
+		uid := types.UID(fmt.Sprintf("scaledobject-uid-%d", i))
+		offset := jitterOffset(uid, interval, interval)
+		counts[int(offset/bucketWidth)]++
+	}
+	for bucket, inBucket := range counts {
+		assert.GreaterOrEqual(t, inBucket, minPerBucket, "bucket %d counts: %v", bucket, counts)
+		assert.LessOrEqual(t, inBucket, maxPerBucket, "bucket %d counts: %v", bucket, counts)
+	}
+}
+
+func TestJitterOffsetIsDeterministic(t *testing.T) {
+	want := 7*time.Second + 960300218*time.Nanosecond
+	for range 100 {
+		assert.Equal(t, want, jitterOffset("test-uid", 30*time.Second, 10*time.Second))
+	}
+}
+
+func newScaleLoopTestHandler(mockClient client.Client, jitterMax time.Duration) *scaleHandler {
+	return NewScaleHandler(mockClient, nil, nil, 0, 0, jitterMax, nil, nil).(*scaleHandler)
+}
+
+func TestStartScaleLoopDelaysFirstPollForScaledObjectsAndJobs(t *testing.T) {
+	makeScaledObject := func() kedav1alpha1.ScalableObject {
+		pollingInterval := int32(2)
+		return &kedav1alpha1.ScaledObject{
+			ObjectMeta: metav1.ObjectMeta{Name: "jitter-test", Namespace: "ns", UID: "test-uid"},
+			Spec:       kedav1alpha1.ScaledObjectSpec{PollingInterval: &pollingInterval},
+		}
+	}
+	makeScaledJob := func() kedav1alpha1.ScalableObject {
+		pollingInterval := int32(2)
+		return &kedav1alpha1.ScaledJob{
+			ObjectMeta: metav1.ObjectMeta{Name: "jitter-test", Namespace: "ns", UID: "test-uid"},
+			Spec:       kedav1alpha1.ScaledJobSpec{PollingInterval: &pollingInterval},
+		}
+	}
+
+	for _, test := range []struct {
+		name   string
+		object func() kedav1alpha1.ScalableObject
+	}{
+		{name: "ScaledObject", object: makeScaledObject},
+		{name: "ScaledJob", object: makeScaledJob},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			mockClient := mock_client.NewMockClient(ctrl)
+			firstPoll := make(chan time.Time, 1)
+			mockClient.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+				func(context.Context, client.ObjectKey, client.Object, ...client.GetOption) error {
+					firstPoll <- time.Now()
+					return errors.New("stop after first poll")
+				},
+			).Times(1)
+
+			object := test.object()
+			withTriggers, err := kedav1alpha1.AsDuckWithTriggers(object)
+			assert.NoError(t, err)
+			ctx, cancel := context.WithCancel(t.Context())
+			t.Cleanup(cancel)
+			handler := newScaleLoopTestHandler(mockClient, 250*time.Millisecond)
+			done := make(chan struct{})
+			startedAt := time.Now()
+			go func() {
+				handler.startScaleLoop(ctx, withTriggers, object, &sync.Mutex{})
+				close(done)
+			}()
+
+			var polledAt time.Time
+			select {
+			case polledAt = <-firstPoll:
+				assert.GreaterOrEqual(t, polledAt.Sub(startedAt), 150*time.Millisecond, "the initial UID-derived delay must postpone the first poll")
+			case <-time.After(time.Second):
+				cancel()
+				t.Fatal("timed out waiting for the first scale poll")
+			}
+			cancel()
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				t.Fatal("scale loop did not stop after cancellation")
+			}
+		})
+	}
+}
+
+func TestStartScaleLoopCancellationDuringInitialJitterSkipsPollAndCleansMetrics(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	mockClient := mock_client.NewMockClient(ctrl)
+	pollingInterval := int32(30)
+	scaledObject := &kedav1alpha1.ScaledObject{
+		ObjectMeta: metav1.ObjectMeta{Name: "cancel-jitter-test", Namespace: "ns", UID: "test-uid"},
+		Spec:       kedav1alpha1.ScaledObjectSpec{PollingInterval: &pollingInterval},
+	}
+	withTriggers, err := kedav1alpha1.AsDuckWithTriggers(scaledObject)
+	assert.NoError(t, err)
+	metricCache := metricscache.NewMetricsCache()
+	metricCache.StoreRecords(scaledObject.GenerateIdentifier(), map[string]metricscache.MetricsRecord{
+		"metric": {IsMetricActive: true},
+	})
+	// The initial delay for this UID is 7.96s, so the test always cancels long before it elapses.
+	handler := newScaleLoopTestHandler(mockClient, 10*time.Second)
+	handler.scaledObjectsMetricCache = metricCache
+	baseContext, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	ctx := &contextDoneObserver{Context: baseContext, doneObserved: make(chan struct{})}
+	done := make(chan struct{})
+	go func() {
+		handler.startScaleLoop(ctx, withTriggers, scaledObject, &sync.Mutex{})
+		close(done)
+	}()
+	select {
+	case <-ctx.doneObserved:
+	case <-time.After(time.Second):
+		t.Fatal("scale loop did not enter its initial delay")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("scale loop did not stop after cancellation")
+	}
+	if _, found := metricCache.ReadRecord(scaledObject.GenerateIdentifier(), "metric"); found {
+		t.Fatal("metric cache records must be cleared when cancellation interrupts the initial delay")
+	}
+}
+
+func TestStartScaleLoopSteadyStateCadenceIsUnchangedByJitter(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	mockClient := mock_client.NewMockClient(ctrl)
+	pollingInterval := int32(1)
+	scaledObject := &kedav1alpha1.ScaledObject{
+		ObjectMeta: metav1.ObjectMeta{Name: "cadence-test", Namespace: "ns", UID: "test-uid"},
+		Spec:       kedav1alpha1.ScaledObjectSpec{PollingInterval: &pollingInterval},
+	}
+	withTriggers, err := kedav1alpha1.AsDuckWithTriggers(scaledObject)
+	assert.NoError(t, err)
+	polls := make(chan time.Time, 2)
+	mockClient.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+		func(context.Context, client.ObjectKey, client.Object, ...client.GetOption) error {
+			polls <- time.Now()
+			return errors.New("stop after poll")
+		},
+	).Times(2)
+	handler := newScaleLoopTestHandler(mockClient, time.Second)
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	done := make(chan struct{})
+	go func() {
+		handler.startScaleLoop(ctx, withTriggers, scaledObject, &sync.Mutex{})
+		close(done)
+	}()
+	var firstPoll, secondPoll time.Time
+	select {
+	case firstPoll = <-polls:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the first poll")
+	}
+	select {
+	case secondPoll = <-polls:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the second poll")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("scale loop did not stop after cancellation")
+	}
+	assert.InDelta(t, float64(time.Second), float64(secondPoll.Sub(firstPoll)), float64(350*time.Millisecond), "steady-state polls should remain one polling interval apart")
+}
+
+func TestStartScaleLoopWithoutJitterPollsImmediately(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	mockClient := mock_client.NewMockClient(ctrl)
+	pollingInterval := int32(2)
+	scaledObject := &kedav1alpha1.ScaledObject{
+		ObjectMeta: metav1.ObjectMeta{Name: "no-jitter-test", Namespace: "ns", UID: "test-uid"},
+		Spec:       kedav1alpha1.ScaledObjectSpec{PollingInterval: &pollingInterval},
+	}
+	withTriggers, err := kedav1alpha1.AsDuckWithTriggers(scaledObject)
+	assert.NoError(t, err)
+	firstPoll := make(chan time.Time, 1)
+	mockClient.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+		func(context.Context, client.ObjectKey, client.Object, ...client.GetOption) error {
+			firstPoll <- time.Now()
+			return errors.New("stop after first poll")
+		},
+	).Times(1)
+	handler := newScaleLoopTestHandler(mockClient, 0)
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	done := make(chan struct{})
+	startedAt := time.Now()
+	go func() {
+		handler.startScaleLoop(ctx, withTriggers, scaledObject, &sync.Mutex{})
+		close(done)
+	}()
+	select {
+	case <-firstPoll:
+		assert.Less(t, time.Since(startedAt), time.Second, "disabled jitter must leave the first poll immediate")
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for the first scale poll")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("scale loop did not stop after cancellation")
+	}
+}
+
+type contextDoneObserver struct {
+	context.Context
+	doneObserved chan struct{}
+	once         sync.Once
+}
+
+func (ctx *contextDoneObserver) Done() <-chan struct{} {
+	ctx.once.Do(func() { close(ctx.doneObserved) })
+	return ctx.Context.Done()
 }

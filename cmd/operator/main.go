@@ -19,6 +19,7 @@ package main
 import (
 	"errors"
 	"flag"
+	"fmt"
 	"maps"
 	"os"
 	"time"
@@ -99,6 +100,7 @@ func main() {
 	var httpMaxIdleConns int
 	var httpMaxIdleConnsPerHost int
 	var httpIdleConnTimeout time.Duration
+	var scaleLoopJitterMax time.Duration
 	var serviceAccountTokenMode string
 	var vaultKubernetesAuthTokenFile string
 	pflag.BoolVar(&enablePrometheusMetrics, "enable-prometheus-metrics", true, "Enable the prometheus metric of keda-operator.")
@@ -131,6 +133,7 @@ func main() {
 	pflag.IntVar(&httpMaxIdleConns, "http-max-idle-conns", 0, "Maximum number of idle HTTP connections across all hosts. Zero means no limit.")
 	pflag.IntVar(&httpMaxIdleConnsPerHost, "http-max-idle-conns-per-host", 1000, "Maximum number of idle HTTP connections to keep per host.")
 	pflag.DurationVar(&httpIdleConnTimeout, "http-idle-conn-timeout", 90*time.Second, "Maximum time an idle HTTP connection remains in the pool. Must be greater than zero.")
+	pflag.DurationVar(&scaleLoopJitterMax, "scale-loop-jitter-max", 0, "Maximum delay before the first scale loop poll. Zero disables jitter.")
 	pflag.StringVar(&serviceAccountTokenMode, "service-account-token-mode", "enforce-audience", "Service account token mode for Vault file tokens and all boundServiceAccountToken minting: enforce-audience (default) or legacy (explicit insecure bypass). Legacy may expose Kubernetes API credentials and logs warnings at startup and on use.")
 	pflag.StringVar(&vaultKubernetesAuthTokenFile, "vault-kubernetes-auth-token-file", resolver.DefaultVaultKubernetesAuthTokenFile, "Dedicated projected token for the operator's Vault Kubernetes login. The kubelet mints and rotates this token; KEDA needs no TokenRequest permission for this path.")
 	opts := zap.Options{}
@@ -154,6 +157,7 @@ func main() {
 	pflag.Parse()
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
+	scaleLoopJitterMax = resolveScaleLoopJitterMaxOrDie(scaleLoopJitterMax, pflag.Lookup("scale-loop-jitter-max").Changed)
 	configureHTTPTransportOrDie(httpMaxIdleConns, httpMaxIdleConnsPerHost, httpIdleConnTimeout)
 
 	ctx := ctrl.SetupSignalHandler()
@@ -291,7 +295,7 @@ func main() {
 		SecretLister:    secretInformer.Lister(),
 	}
 
-	scaledHandler := scaling.NewScaleHandler(mgr.GetClient(), scaleClient, mgr.GetScheme(), globalHTTPTimeout, kubernetesAPITimeout, eventRecorder, authClientSet)
+	scaledHandler := scaling.NewScaleHandler(mgr.GetClient(), scaleClient, mgr.GetScheme(), globalHTTPTimeout, kubernetesAPITimeout, scaleLoopJitterMax, eventRecorder, authClientSet)
 	eventEmitter := eventemitter.NewEventEmitter(mgr.GetClient(), eventRecorder, k8sClusterName, authClientSet)
 
 	if err = (&kedacontrollers.ScaledObjectReconciler{
@@ -311,6 +315,7 @@ func main() {
 		Scheme:               mgr.GetScheme(),
 		GlobalHTTPTimeout:    globalHTTPTimeout,
 		KubernetesAPITimeout: kubernetesAPITimeout,
+		ScaleLoopJitterMax:   scaleLoopJitterMax,
 		EventEmitter:         eventEmitter,
 		AuthClientSet:        authClientSet,
 	}).SetupWithManager(mgr, controller.Options{
@@ -405,6 +410,32 @@ func main() {
 		setupLog.Error(err, "problem running manager")
 		os.Exit(1)
 	}
+}
+
+func resolveScaleLoopJitterMax(flagValue time.Duration, flagWasSet bool) (time.Duration, error) {
+	resolvedValue := flagValue
+	if !flagWasSet {
+		envValue, err := kedautil.ResolveOsEnvDuration("KEDA_SCALE_LOOP_JITTER_MAX")
+		if err != nil {
+			return 0, fmt.Errorf("invalid KEDA_SCALE_LOOP_JITTER_MAX: %w", err)
+		}
+		if envValue != nil {
+			resolvedValue = *envValue
+		}
+	}
+	if resolvedValue < 0 {
+		return 0, errors.New("scale loop jitter maximum must be non-negative")
+	}
+	return resolvedValue, nil
+}
+
+func resolveScaleLoopJitterMaxOrDie(flagValue time.Duration, flagWasSet bool) time.Duration {
+	resolvedValue, err := resolveScaleLoopJitterMax(flagValue, flagWasSet)
+	if err != nil {
+		setupLog.Error(err, "invalid scale loop jitter maximum")
+		os.Exit(1)
+	}
+	return resolvedValue
 }
 
 func resolveKubernetesAPITimeout() (time.Duration, error) {
