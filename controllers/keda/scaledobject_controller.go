@@ -83,8 +83,13 @@ type ScaledObjectReconciler struct {
 }
 
 type scaledObjectMetricsData struct {
-	namespace    string
-	triggerTypes []string
+	namespace         string
+	name              string
+	triggerTypes      []string
+	uid               types.UID
+	generation        int64
+	hasExternalScaler bool
+	paused            bool
 }
 
 var (
@@ -696,11 +701,62 @@ func (r *ScaledObjectReconciler) scaledObjectGenerationChanged(logger logr.Logge
 }
 
 func (r *ScaledObjectReconciler) updatePromMetrics(scaledObject *kedav1alpha1.ScaledObject, namespacedName string) {
+	paused := scaledObject.NeedToBePausedByAnnotation()
 	scaledObjectPromMetricsLock.Lock()
-	defer scaledObjectPromMetricsLock.Unlock()
 
 	metricsData, ok := scaledObjectPromMetricsMap[namespacedName]
+	if ok && metricsData.uid == scaledObject.UID && metricsData.generation == scaledObject.Generation {
+		needsReset := metricsData.hasExternalScaler || metricsData.paused != paused
+		metricsData.paused = paused
+		scaledObjectPromMetricsMap[namespacedName] = metricsData
+		scaledObjectPromMetricsLock.Unlock()
+		if !needsReset {
+			return
+		}
+	} else {
+		if ok {
+			metricscollector.DecrementCRDTotal(metricscollector.ScaledObjectResource, metricsData.namespace)
+			for _, triggerType := range metricsData.triggerTypes {
+				metricscollector.DecrementTriggerTotal(triggerType)
+			}
+		}
 
+		metricscollector.IncrementCRDTotal(metricscollector.ScaledObjectResource, scaledObject.Namespace)
+		metricsData.namespace = scaledObject.Namespace
+		metricsData.name = scaledObject.Name
+
+		triggerTypes := make([]string, 0, len(scaledObject.Spec.Triggers))
+		hasExternalScaler := false
+		for _, trigger := range scaledObject.Spec.Triggers {
+			metricscollector.IncrementTriggerTotal(trigger.Type)
+			triggerTypes = append(triggerTypes, trigger.Type)
+			if trigger.Type == "external" || trigger.Type == "external-push" {
+				hasExternalScaler = true
+			}
+		}
+		metricsData.triggerTypes = triggerTypes
+		metricsData.uid = scaledObject.UID
+		metricsData.generation = scaledObject.Generation
+		metricsData.hasExternalScaler = hasExternalScaler
+		metricsData.paused = paused
+
+		scaledObjectPromMetricsMap[namespacedName] = metricsData
+		scaledObjectPromMetricsLock.Unlock()
+	}
+
+	// Reconciles for one key are serialized by the controller workqueue.
+	// Metric vector scans do not need to hold the bookkeeping lock.
+	if paused {
+		metricscollector.PauseScaledObjectMetrics(scaledObject)
+	} else {
+		metricscollector.ResetScaledObjectMetrics(scaledObject)
+	}
+}
+
+func (r *ScaledObjectReconciler) updatePromMetricsOnDelete(namespacedName string) {
+	scaledObjectPromMetricsLock.Lock()
+
+	metricsData, ok := scaledObjectPromMetricsMap[namespacedName]
 	if ok {
 		metricscollector.DecrementCRDTotal(metricscollector.ScaledObjectResource, metricsData.namespace)
 		for _, triggerType := range metricsData.triggerTypes {
@@ -708,32 +764,12 @@ func (r *ScaledObjectReconciler) updatePromMetrics(scaledObject *kedav1alpha1.Sc
 		}
 	}
 
-	metricscollector.IncrementCRDTotal(metricscollector.ScaledObjectResource, scaledObject.Namespace)
-	metricsData.namespace = scaledObject.Namespace
-
-	metricscollector.DeleteScalerMetrics(scaledObject.Namespace, scaledObject.Name, true)
-	triggerTypes := make([]string, 0, len(scaledObject.Spec.Triggers))
-	for _, trigger := range scaledObject.Spec.Triggers {
-		metricscollector.IncrementTriggerTotal(trigger.Type)
-		triggerTypes = append(triggerTypes, trigger.Type)
-	}
-	metricsData.triggerTypes = triggerTypes
-
-	scaledObjectPromMetricsMap[namespacedName] = metricsData
-}
-
-func (r *ScaledObjectReconciler) updatePromMetricsOnDelete(namespacedName string) {
-	scaledObjectPromMetricsLock.Lock()
-	defer scaledObjectPromMetricsLock.Unlock()
-
-	if metricsData, ok := scaledObjectPromMetricsMap[namespacedName]; ok {
-		metricscollector.DecrementCRDTotal(metricscollector.ScaledObjectResource, metricsData.namespace)
-		for _, triggerType := range metricsData.triggerTypes {
-			metricscollector.DecrementTriggerTotal(triggerType)
-		}
-	}
-
 	delete(scaledObjectPromMetricsMap, namespacedName)
+	scaledObjectPromMetricsLock.Unlock()
+
+	if ok {
+		metricscollector.ForgetScaledObjectMetrics(metricsData.namespace, metricsData.name)
+	}
 }
 
 func (r *ScaledObjectReconciler) updateTriggerAuthenticationStatus(ctx context.Context, logger logr.Logger, scaledObject *kedav1alpha1.ScaledObject) (string, error) {

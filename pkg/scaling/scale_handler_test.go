@@ -1000,7 +1000,11 @@ func TestGetScaledObjectStateRecordsResourceScalerActiveMetric(t *testing.T) {
 		},
 	}
 
+	metricscollector.ResetScaledObjectMetrics(&scaledObject)
+	t.Cleanup(func() { metricscollector.ForgetScaledObjectMetrics(scaledObject.Namespace, scaledObject.Name) })
+
 	scalerCache := cache.ScalersCache{
+		MetricsRecorder: metricscollector.ForScaledObject(&scaledObject),
 		Scalers: []cache.ScalerBuilder{{
 			Scaler: scaler,
 			ScalerConfig: scalersconfig.ScalerConfig{
@@ -1084,7 +1088,11 @@ func TestGetScaledObjectStateSkipsResourceScalerActiveMetricWithModifiers(t *tes
 		},
 	}
 
+	metricscollector.ResetScaledObjectMetrics(&scaledObject)
+	t.Cleanup(func() { metricscollector.ForgetScaledObjectMetrics(scaledObject.Namespace, scaledObject.Name) })
+
 	scalerCache := cache.ScalersCache{
+		MetricsRecorder: metricscollector.ForScaledObject(&scaledObject),
 		Scalers: []cache.ScalerBuilder{{
 			Scaler: scaler,
 			ScalerConfig: scalersconfig.ScalerConfig{
