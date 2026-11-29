@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/gophercloud/gophercloud/v2"
@@ -110,8 +111,13 @@ func NewOpenstackSwiftScaler(ctx context.Context, config *scalersconfig.ScalerCo
 		}
 	}
 
-	provider, err := openstack.AuthenticatedClient(ctx, *authOpts)
+	provider, err := openstack.NewClient(authOpts.IdentityEndpoint)
 	if err != nil {
+		return nil, fmt.Errorf("error getting openstack client: %w", err)
+	}
+	// The timeout applies to the Keystone and the Swift requests.
+	provider.HTTPClient = *kedautil.CreateHTTPClient(time.Duration(openstackSwiftMetadata.HTTPClientTimeout)*time.Second, false)
+	if err := openstack.Authenticate(ctx, provider, *authOpts); err != nil {
 		return nil, fmt.Errorf("error getting openstack client: %w", err)
 	}
 

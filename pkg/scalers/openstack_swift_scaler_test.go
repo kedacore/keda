@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/gophercloud/gophercloud/v2"
@@ -329,4 +330,31 @@ func TestParseOpenstackSwiftMetadataObjectLimit(t *testing.T) {
 			assert.Equal(t, tc.want, meta.objectLimit)
 		})
 	}
+}
+
+// timeout bounds the requests to Keystone and Swift, as documented.
+func TestNewOpenstackSwiftScalerHonorsTimeout(t *testing.T) {
+	release := make(chan struct{})
+	keystone := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		case <-time.After(3 * time.Second):
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(func() {
+		close(release)
+		keystone.Close()
+	})
+
+	start := time.Now()
+	_, err := NewOpenstackSwiftScaler(context.Background(), &scalersconfig.ScalerConfig{
+		TriggerMetadata: map[string]string{"containerName": "work", "timeout": "1"},
+		AuthParams: map[string]string{
+			"authURL": keystone.URL + "/v3", "userID": "user", "password": "secret", "projectID": "project",
+		},
+	})
+	assert.Error(t, err)
+	assert.Less(t, time.Since(start), 2*time.Second, "the Keystone request didn't time out after 1s")
 }
