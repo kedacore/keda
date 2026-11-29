@@ -633,6 +633,13 @@ func TestBuildTemporalConnectionOptions(t *testing.T) {
 		assert.Nil(t, opts.TLS)
 		assert.True(t, opts.TLSDisabled, "TLSDisabled must be set, or the SDK enables TLS for the API key")
 	})
+	t.Run("no apiKey + enableTLS=false leaves TLSDisabled unset", func(t *testing.T) {
+		meta := &temporalMetadata{EnableTLS: false}
+		opts, err := buildTemporalConnectionOptions(meta, nil, logger)
+		assert.NoError(t, err)
+		assert.Nil(t, opts.TLS)
+		assert.False(t, opts.TLSDisabled)
+	})
 	t.Run("apiKey + enableTLS=true keeps TLS", func(t *testing.T) {
 		meta := &temporalMetadata{APIKey: "secret", EnableTLS: true}
 		opts, err := buildTemporalConnectionOptions(meta, nil, logger)
