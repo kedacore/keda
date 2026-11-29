@@ -557,6 +557,36 @@ func TestIsPollingIntervalRelevant(t *testing.T) {
 	}
 }
 
+func TestIsCooldownPeriodRelevant(t *testing.T) {
+	min0 := int32(0)
+	min2 := int32(2)
+	idle0 := int32(0)
+	idle1 := int32(1)
+
+	tests := []struct {
+		name         string
+		minReplicas  *int32
+		idleReplicas *int32
+		triggers     []ScaleTriggers
+		want         bool
+	}{
+		{name: "min replicas default to zero", want: true},
+		{name: "min replicas zero", minReplicas: &min0, want: true},
+		{name: "min replicas positive without idle and cached metrics", minReplicas: &min2, triggers: []ScaleTriggers{{Type: "kafka", UseCachedMetrics: true}}},
+		{name: "idle replicas zero", minReplicas: &min2, idleReplicas: &idle0, want: true},
+		{name: "idle replicas positive", minReplicas: &min2, idleReplicas: &idle1, want: true},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			so := &ScaledObject{Spec: ScaledObjectSpec{MinReplicaCount: test.minReplicas, IdleReplicaCount: test.idleReplicas, Triggers: test.triggers}}
+			if got := so.IsCooldownPeriodRelevant(); got != test.want {
+				t.Errorf("IsCooldownPeriodRelevant() = %v, want %v", got, test.want)
+			}
+		})
+	}
+}
+
 func TestUsesHPAObservations(t *testing.T) {
 	zero := int32(0)
 	one := int32(1)

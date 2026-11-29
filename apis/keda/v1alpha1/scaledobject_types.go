@@ -354,11 +354,7 @@ func (so *ScaledObject) IsUsingModifiers() bool {
 // Otherwise the HPA drives all scaling and the scale loop has nothing to contribute, so pollingInterval
 // has no effect.
 func (so *ScaledObject) IsPollingIntervalRelevant() bool {
-	minReplicas := int32(0)
-	if so.Spec.MinReplicaCount != nil {
-		minReplicas = *so.Spec.MinReplicaCount
-	}
-	if minReplicas == 0 || so.Spec.IdleReplicaCount != nil {
+	if so.IsCooldownPeriodRelevant() {
 		return true
 	}
 	for _, trigger := range so.Spec.Triggers {
@@ -367,6 +363,15 @@ func (so *ScaledObject) IsPollingIntervalRelevant() bool {
 		}
 	}
 	return false
+}
+
+// IsCooldownPeriodRelevant reports whether the ScaledObject can scale to zero or idle replicas.
+func (so *ScaledObject) IsCooldownPeriodRelevant() bool {
+	minReplicas := int32(0)
+	if so.Spec.MinReplicaCount != nil {
+		minReplicas = *so.Spec.MinReplicaCount
+	}
+	return minReplicas <= 0 || so.Spec.IdleReplicaCount != nil
 }
 
 // UsesHPAObservations reports whether the state of the ScaledObject may be derived from the metric
