@@ -109,6 +109,10 @@ type Config struct {
 	// ServiceAccountTokenAudiences permits file-token audiences. Entries with namespace
 	// and serviceAccountName also select the audience for Vault and generic BSAT minting.
 	ServiceAccountTokenAudiences []ServiceAccountTokenAudience
+	// CloudWorkloadIdentityAudiences maps exact namespace/serviceAccountName pairs to
+	// approved cloud federation audiences for workload service account pod identity.
+	// It is isolated from Vault file tokens and generic boundServiceAccountToken minting.
+	CloudWorkloadIdentityAudiences []CloudWorkloadIdentityAudience
 	// VaultKubernetesAuthTokenFile is the operator's dedicated projected token, read on each login.
 	VaultKubernetesAuthTokenFile string
 }
@@ -127,6 +131,9 @@ func (cfg *Config) Validate() error {
 		return fmt.Errorf("unsupported %s.hashiCorpVault.mode %q: expected off, warn, or enforce", OutboundFilterEnvVar, cfg.OutboundEndpointPolicy)
 	}
 	if err := cfg.validateServiceAccountTokenPolicy(); err != nil {
+		return err
+	}
+	if err := cfg.validateCloudWorkloadIdentityPolicy(); err != nil {
 		return err
 	}
 	for _, endpoint := range cfg.AllowedOutboundEndpoints {
@@ -344,6 +351,9 @@ func resolveAuthRef(ctx context.Context, client client.Client, logger logr.Logge
 		if err != nil {
 			logger.Error(err, "error getting triggerAuth", "triggerAuthRef.Name", triggerAuthRef.Name)
 		} else {
+			if err := triggerAuthSpec.ValidateServiceAccountSelection(); err != nil {
+				return nil, podIdentity, err
+			}
 			if triggerAuthSpec.PodIdentity != nil {
 				podIdentity = *triggerAuthSpec.PodIdentity
 			}

@@ -17,7 +17,16 @@ limitations under the License.
 package v1alpha1
 
 import (
+	"fmt"
+	"regexp"
+	"strings"
+
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
+)
+
+var (
+	gcpWorkloadServiceAccountEmailPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]*@([a-zA-Z0-9][a-zA-Z0-9.-]*\.iam\.gserviceaccount\.com|(?:developer|appspot)\.gserviceaccount\.com)$`)
 )
 
 // +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
@@ -135,11 +144,12 @@ type PodIdentityProvider string
 // PodIdentityProviderNone specifies the default state when there is no Identity Provider
 // PodIdentityProvider<IDENTITY_PROVIDER> specifies other available Identity providers
 const (
-	PodIdentityProviderNone          PodIdentityProvider = "none"
-	PodIdentityProviderAzureWorkload PodIdentityProvider = "azure-workload"
-	PodIdentityProviderGCP           PodIdentityProvider = "gcp"
-	PodIdentityProviderAwsEKS        PodIdentityProvider = "aws-eks"
-	PodIdentityProviderAws           PodIdentityProvider = "aws"
+	PodIdentityProviderNone                      PodIdentityProvider = "none"
+	PodIdentityProviderAzureWorkload             PodIdentityProvider = "azure-workload"
+	PodIdentityProviderGCP                       PodIdentityProvider = "gcp"
+	PodIdentityProviderGCPWorkloadServiceAccount PodIdentityProvider = "gcp-workload-service-account"
+	PodIdentityProviderAwsEKS                    PodIdentityProvider = "aws-eks"
+	PodIdentityProviderAws                       PodIdentityProvider = "aws"
 )
 
 // PodIdentityAnnotationEKS specifies aws role arn for aws-eks Identity Provider
@@ -150,11 +160,18 @@ const (
 // AuthPodIdentity allows users to select the platform native identity
 // mechanism
 type AuthPodIdentity struct {
-	// +kubebuilder:validation:Enum=azure-workload;gcp;aws;aws-eks;none
+	// +kubebuilder:validation:Enum=azure-workload;gcp;gcp-workload-service-account;aws;aws-eks;none
 	Provider PodIdentityProvider `json:"provider"`
 
+	// For gcp-workload-service-account, identityId is the optional IAM service account email to impersonate.
 	// +optional
 	IdentityID *string `json:"identityId,omitempty"`
+
+	// ServiceAccountName selects a Kubernetes service account in the ScaledObject or ScaledJob namespace.
+	// Required for provider gcp-workload-service-account in the top-level podIdentity. The operator must
+	// be configured with an approved audience and token-creation RBAC for this service account.
+	// +optional
+	ServiceAccountName *string `json:"serviceAccountName,omitempty"`
 
 	// +optional
 	// Set identityTenantId to override the default Azure tenant id. If this is set, then the IdentityID must also be set
@@ -176,6 +193,43 @@ type AuthPodIdentity struct {
 	// +optional
 	// IdentityOwner configures which identity has to be used during auto discovery, keda or the scaled workload. Mutually exclusive with roleArn
 	IdentityOwner *string `json:"identityOwner,omitempty"`
+}
+
+// ValidateServiceAccountSelection validates the workload service account pod
+// identity. Service account selection is only supported in the top-level podIdentity;
+// nested secret providers always use the operator identity.
+func (s *TriggerAuthenticationSpec) ValidateServiceAccountSelection() error {
+	if a := s.PodIdentity; a != nil {
+		if a.Provider != PodIdentityProviderGCPWorkloadServiceAccount {
+			if a.ServiceAccountName != nil {
+				return fmt.Errorf("podIdentity.serviceAccountName requires provider %s", PodIdentityProviderGCPWorkloadServiceAccount)
+			}
+		} else {
+			if a.ServiceAccountName == nil {
+				return fmt.Errorf("podIdentity.provider %s requires podIdentity.serviceAccountName", a.Provider)
+			}
+			if errs := validation.IsDNS1123Subdomain(*a.ServiceAccountName); len(errs) > 0 {
+				return fmt.Errorf("podIdentity.serviceAccountName must be a valid Kubernetes service account name: %s", strings.Join(errs, "; "))
+			}
+			if a.IdentityID != nil && !gcpWorkloadServiceAccountEmailPattern.MatchString(*a.IdentityID) {
+				return fmt.Errorf("podIdentity.identityId must be a valid Google service account email")
+			}
+		}
+	}
+	if s.AzureKeyVault != nil && selectsWorkloadServiceAccount(s.AzureKeyVault.PodIdentity) {
+		return fmt.Errorf("azureKeyVault.podIdentity does not support workload service account selection")
+	}
+	if s.AwsSecretManager != nil && selectsWorkloadServiceAccount(s.AwsSecretManager.PodIdentity) {
+		return fmt.Errorf("awsSecretManager.podIdentity does not support workload service account selection")
+	}
+	if s.GCPSecretManager != nil && selectsWorkloadServiceAccount(s.GCPSecretManager.PodIdentity) {
+		return fmt.Errorf("gcpSecretManager.podIdentity does not support workload service account selection")
+	}
+	return nil
+}
+
+func selectsWorkloadServiceAccount(a *AuthPodIdentity) bool {
+	return a != nil && (a.ServiceAccountName != nil || a.Provider == PodIdentityProviderGCPWorkloadServiceAccount)
 }
 
 func (a *AuthPodIdentity) GetIdentityID() string {
