@@ -285,10 +285,15 @@ func createRepeatingTestServer(t *testing.T, response []byte) {
 		defer conn.Close()
 		buf := make([]byte, 1024)
 		for {
-			if _, err := conn.Read(buf); err != nil {
-				return
+			// Read can return data together with an error (e.g. io.EOF), so
+			// answer any data before looking at the error.
+			n, err := conn.Read(buf)
+			if n > 0 {
+				if _, werr := conn.Write(response); werr != nil {
+					return
+				}
 			}
-			if _, err := conn.Write(response); err != nil {
+			if err != nil {
 				return
 			}
 		}
