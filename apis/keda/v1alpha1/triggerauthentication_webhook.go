@@ -162,10 +162,12 @@ func validateSpec(spec *TriggerAuthenticationSpec) (admission.Warnings, error) {
 	// Validate authentication providers that are independent of pod identity up
 	// front, so they are not skipped by the pod-identity switch below (whose
 	// default arm returns early).
-	if spec.AzureServicePrincipal != nil {
-		if err := validateAzureServicePrincipal(spec.AzureServicePrincipal); err != nil {
-			return nil, err
-		}
+	if err := spec.ValidateServiceAccountSelection(); err != nil {
+		return nil, err
+	}
+
+	if err := validateAzureServicePrincipal(spec.AzureServicePrincipal); err != nil {
+		return nil, err
 	}
 
 	if spec.PodIdentity != nil {
@@ -230,6 +232,9 @@ func validateSpec(spec *TriggerAuthenticationSpec) (admission.Warnings, error) {
 // via AZURE_ENVIRONMENT_FILEPATH, so an unknown name is only rejected at scaler
 // runtime by ParseActiveDirectoryEndpoint rather than at admission time.
 func validateAzureServicePrincipal(servicePrincipal *AzureServicePrincipal) error {
+	if servicePrincipal == nil {
+		return nil
+	}
 	if servicePrincipal.TenantID == "" {
 		return fmt.Errorf("azureServicePrincipal.tenantId is required when azureServicePrincipal is configured")
 	}
