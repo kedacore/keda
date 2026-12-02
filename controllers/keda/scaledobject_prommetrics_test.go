@@ -448,6 +448,8 @@ func TestUpdatePromMetricsSweepsWhilePaused(t *testing.T) {
 			r.updatePromMetrics(so, key)
 			recordPromScalerSeries(test.namespace, name, "prometheus", "queue", true)
 			metrics := metricscollector.ForScaledObject(so)
+			require.True(t, metrics.Activate(func() {}))
+			pending := metricscollector.ForScaledObject(so)
 
 			paused := so.DeepCopy()
 			paused.Annotations = test.annotations
@@ -468,7 +470,17 @@ func TestUpdatePromMetricsSweepsWhilePaused(t *testing.T) {
 			metrics.RecordLatency("prometheus", 0, "queue", time.Second)
 			metrics.RecordActive("prometheus", 0, "queue", true)
 			metrics.RecordError("prometheus", 0, "queue", errors.New("scaler response after resume"))
-			assertScalerSeriesPresence(t, labels, true, "reconcile after unpause")
+			assertScalerSeriesPresence(t, labels, !test.wantSweep, "pre-pause query completes after resume")
+			if test.wantSweep {
+				require.False(t, pending.Activate(func() {}), "pre-pause builds must stay invalid after resume")
+				metrics = metricscollector.ForScaledObject(so)
+				require.True(t, metrics.Activate(func() {}))
+				metrics.RecordMetric("prometheus", 0, "queue", 7)
+				metrics.RecordLatency("prometheus", 0, "queue", time.Second)
+				metrics.RecordActive("prometheus", 0, "queue", true)
+				metrics.RecordError("prometheus", 0, "queue", errors.New("resumed scaler response"))
+				assertScalerSeriesPresence(t, labels, true, "resumed cache records")
+			}
 		})
 	}
 }

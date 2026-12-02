@@ -35,10 +35,12 @@ func recordIdentityMetrics(metrics ScaledObjectMetrics, metric string) {
 	metrics.RecordError("prometheus", 0, metric, errors.New("backend unavailable"))
 }
 
-func activateIdentityMetrics(t *testing.T, object metav1.Object) {
+func activateIdentityMetrics(t *testing.T, object metav1.Object) ScaledObjectMetrics {
 	t.Helper()
 	ReconcileScaledObjectMetrics(object, false, false)
-	require.True(t, ForScaledObject(object).Activate(func() {}))
+	metrics := ForScaledObject(object)
+	require.True(t, metrics.Activate(func() {}))
+	return metrics
 }
 
 func assertIdentityMetrics(t *testing.T, object metav1.Object, metricName string) {
@@ -93,8 +95,7 @@ func TestScaledObjectMetricsRejectsPreviousIdentities(t *testing.T) {
 				ForgetScaledObjectMetrics(object.Namespace, object.Name)
 				collector.DeleteScalerMetrics(object.Namespace, object.Name, true)
 			})
-			activateIdentityMetrics(t, object)
-			oldMetrics := ForScaledObject(object)
+			oldMetrics := activateIdentityMetrics(t, object)
 			recordIdentityMetrics(oldMetrics, "old")
 			assertIdentityMetrics(t, object, "old")
 
@@ -103,9 +104,9 @@ func TestScaledObjectMetricsRejectsPreviousIdentities(t *testing.T) {
 			} else {
 				object.Generation++
 			}
-			activateIdentityMetrics(t, object)
+			current := activateIdentityMetrics(t, object)
 			recordIdentityMetrics(oldMetrics, "late")
-			recordIdentityMetrics(ForScaledObject(object), "current")
+			recordIdentityMetrics(current, "current")
 			assertIdentityMetrics(t, object, "current")
 		})
 	}
@@ -118,8 +119,7 @@ func TestScaledObjectMetricsRejectsObservationsAfterUnregister(t *testing.T) {
 		ForgetScaledObjectMetrics(object.Namespace, object.Name)
 		collector.DeleteScalerMetrics(object.Namespace, object.Name, true)
 	})
-	activateIdentityMetrics(t, object)
-	metrics := ForScaledObject(object)
+	metrics := activateIdentityMetrics(t, object)
 	recordIdentityMetrics(metrics, "existing")
 	ForgetScaledObjectMetrics(object.Namespace, object.Name)
 	ForgetScaledObjectMetrics(object.Namespace, object.Name)
@@ -127,9 +127,9 @@ func TestScaledObjectMetricsRejectsObservationsAfterUnregister(t *testing.T) {
 	assertIdentityMetrics(t, object, "existing")
 
 	object.UID = "replacement"
-	activateIdentityMetrics(t, object)
+	current := activateIdentityMetrics(t, object)
 	recordIdentityMetrics(metrics, "late-after-recreation")
-	recordIdentityMetrics(ForScaledObject(object), "current")
+	recordIdentityMetrics(current, "current")
 	assertIdentityMetrics(t, object, "current")
 }
 
@@ -137,15 +137,20 @@ func TestScaledObjectMetricsConcurrentResetAndRecording(t *testing.T) {
 	collector := withPromCollector(t)
 	object := &metav1.ObjectMeta{Namespace: t.Name(), Name: "sample", UID: "original", Generation: 1}
 	other := &metav1.ObjectMeta{Namespace: t.Name() + "-other", Name: "sample", UID: "other", Generation: 1}
+	var oldMetrics, otherMetrics ScaledObjectMetrics
 	for _, item := range []*metav1.ObjectMeta{object, other} {
 		t.Cleanup(func() {
 			ForgetScaledObjectMetrics(item.Namespace, item.Name)
 			collector.DeleteScalerMetrics(item.Namespace, item.Name, true)
 		})
-		activateIdentityMetrics(t, item)
+		metrics := activateIdentityMetrics(t, item)
+		if item == object {
+			oldMetrics = metrics
+		} else {
+			otherMetrics = metrics
+		}
 	}
-	recordIdentityMetrics(ForScaledObject(other), "unrelated")
-	oldMetrics := ForScaledObject(object)
+	recordIdentityMetrics(otherMetrics, "unrelated")
 
 	var workers sync.WaitGroup
 	started := make(chan struct{})
@@ -159,9 +164,9 @@ func TestScaledObjectMetricsConcurrentResetAndRecording(t *testing.T) {
 	}
 	close(started)
 	object.Generation++
-	activateIdentityMetrics(t, object)
+	current := activateIdentityMetrics(t, object)
 	workers.Wait()
-	recordIdentityMetrics(ForScaledObject(object), "current")
+	recordIdentityMetrics(current, "current")
 	assertIdentityMetrics(t, object, "current")
 	assertIdentityMetrics(t, other, "unrelated")
 }
@@ -173,8 +178,7 @@ func TestScaledObjectMetricsActivationWaitsForRecording(t *testing.T) {
 		ForgetScaledObjectMetrics(object.Namespace, object.Name)
 		collector.DeleteScalerMetrics(object.Namespace, object.Name, true)
 	})
-	activateIdentityMetrics(t, object)
-	oldMetrics := ForScaledObject(object)
+	oldMetrics := activateIdentityMetrics(t, object)
 	recording := make(chan struct{})
 	release := make(chan struct{})
 	var releaseOnce sync.Once
@@ -196,15 +200,25 @@ func TestScaledObjectMetricsActivationWaitsForRecording(t *testing.T) {
 	}
 	updated := object.DeepCopy()
 	updated.Generation++
+	replacement := ForScaledObject(updated)
 	published := make(chan struct{})
 	activated := make(chan bool, 1)
 	go func() {
-		activated <- ForScaledObject(updated).Activate(func() { close(published) })
+		activated <- replacement.Activate(func() { close(published) })
 	}()
+	// A pending writer prevents new readers from acquiring the lock, even while
+	// the existing observation holds its read lock.
+	require.Eventually(t, func() bool {
+		if oldMetrics.identity.mutex.TryRLock() {
+			oldMetrics.identity.mutex.RUnlock()
+			return false
+		}
+		return true
+	}, 5*time.Second, time.Millisecond, "activation must reach the recording lock")
 	select {
 	case <-published:
 		t.Error("cache published before the previous observation completed")
-	case <-time.After(100 * time.Millisecond):
+	default:
 	}
 	unblock()
 	<-recorded
@@ -214,8 +228,28 @@ func TestScaledObjectMetricsActivationWaitsForRecording(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for cache publication")
 	}
-	recordIdentityMetrics(ForScaledObject(updated), "current")
+	recordIdentityMetrics(replacement, "current")
 	assertIdentityMetrics(t, updated, "current")
+}
+
+func TestScaledObjectMetricsSameGenerationCacheHandoff(t *testing.T) {
+	collector := withPromCollector(t)
+	object := &metav1.ObjectMeta{Namespace: t.Name(), Name: "sample", UID: "original", Generation: 1}
+	t.Cleanup(func() {
+		ForgetScaledObjectMetrics(object.Namespace, object.Name)
+		collector.DeleteScalerMetrics(object.Namespace, object.Name, true)
+	})
+	ReconcileScaledObjectMetrics(object, false, false)
+	oldMetrics := ForScaledObject(object)
+	require.True(t, oldMetrics.Activate(func() {}))
+	replacement := ForScaledObject(object)
+	require.True(t, oldMetrics.IsActive(), "building a cache must preserve the installed owner")
+	require.False(t, replacement.IsActive(), "unpublished caches must not record")
+	require.True(t, replacement.Activate(func() {}))
+	require.False(t, oldMetrics.IsActive(), "publication must revoke the previous cache")
+	recordIdentityMetrics(replacement, "current")
+	recordIdentityMetrics(oldMetrics, "late")
+	assertIdentityMetrics(t, object, "current")
 }
 
 func TestScaledObjectMetricsRejectsSupersededCachePublication(t *testing.T) {
@@ -227,8 +261,7 @@ func TestScaledObjectMetricsRejectsSupersededCachePublication(t *testing.T) {
 				ForgetScaledObjectMetrics(object.Namespace, object.Name)
 				collector.DeleteScalerMetrics(object.Namespace, object.Name, true)
 			})
-			activateIdentityMetrics(t, object)
-			current := ForScaledObject(object)
+			current := activateIdentityMetrics(t, object)
 			candidateObject := object.DeepCopy()
 			candidateObject.Generation = 8
 			candidate := ForScaledObject(candidateObject)
@@ -239,8 +272,7 @@ func TestScaledObjectMetricsRejectsSupersededCachePublication(t *testing.T) {
 				ReconcileScaledObjectMetrics(updated, false, false)
 			case "newer active generation":
 				updated.Generation = 9
-				activateIdentityMetrics(t, updated)
-				current = ForScaledObject(updated)
+				current = activateIdentityMetrics(t, updated)
 			case "UID", "unregister", "unregister before capture":
 				if change != "UID" {
 					ForgetScaledObjectMetrics(object.Namespace, object.Name)
@@ -252,8 +284,7 @@ func TestScaledObjectMetricsRejectsSupersededCachePublication(t *testing.T) {
 					assert.False(t, published)
 				}
 				updated.UID = "replacement"
-				activateIdentityMetrics(t, updated)
-				current = ForScaledObject(updated)
+				current = activateIdentityMetrics(t, updated)
 			case "pause":
 				ReconcileScaledObjectMetrics(object, true, false)
 			}

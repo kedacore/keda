@@ -29,30 +29,44 @@ type scaledObjectMetricIdentity struct {
 	uid              types.UID
 	generation       int64
 	activeGeneration int64
+	activeOwner      *scaledObjectMetricOwner
+	epoch            uint64
 	registered       bool
 	paused           bool
 }
 
+type scaledObjectMetricOwner struct {
+	epoch uint64
+}
+
 var scaledObjectMetricIdentities sync.Map
 
-// ScaledObjectMetrics records scaler metrics only for the registered UID and generation.
+// ScaledObjectMetrics records scaler metrics only for the installed cache owner.
 type ScaledObjectMetrics struct {
 	key        types.NamespacedName
 	uid        types.UID
 	generation int64
 	identity   *scaledObjectMetricIdentity
+	owner      *scaledObjectMetricOwner
 }
 
-// ForScaledObject captures the identity of the object whose scaler is being queried.
+// ForScaledObject captures an object version and a distinct candidate cache owner.
 func ForScaledObject(object metav1.Object) ScaledObjectMetrics {
 	key := types.NamespacedName{Namespace: object.GetNamespace(), Name: object.GetName()}
 	value, _ := scaledObjectMetricIdentities.Load(key)
 	identity, _ := value.(*scaledObjectMetricIdentity)
+	var owner *scaledObjectMetricOwner
+	if identity != nil {
+		identity.mutex.RLock()
+		owner = &scaledObjectMetricOwner{epoch: identity.epoch}
+		identity.mutex.RUnlock()
+	}
 	return ScaledObjectMetrics{
 		key:        key,
 		uid:        object.GetUID(),
 		generation: object.GetGeneration(),
 		identity:   identity,
+		owner:      owner,
 	}
 }
 
@@ -61,27 +75,32 @@ func ForScaledObject(object metav1.Object) ScaledObjectMetrics {
 // a replacement scaler cache is published. UID and pause changes clear series
 // immediately; forceReset supports scalers whose metric names can change in place.
 func ReconcileScaledObjectMetrics(object metav1.Object, paused, forceReset bool) bool {
-	metrics := ForScaledObject(object)
-	value, _ := scaledObjectMetricIdentities.LoadOrStore(metrics.key, &scaledObjectMetricIdentity{})
+	key := types.NamespacedName{Namespace: object.GetNamespace(), Name: object.GetName()}
+	uid, generation := object.GetUID(), object.GetGeneration()
+	value, _ := scaledObjectMetricIdentities.LoadOrStore(key, &scaledObjectMetricIdentity{})
 	identity := value.(*scaledObjectMetricIdentity)
 	identity.mutex.Lock()
 	defer identity.mutex.Unlock()
 
-	if current, ok := scaledObjectMetricIdentities.Load(metrics.key); !ok || current != identity {
+	if current, ok := scaledObjectMetricIdentities.Load(key); !ok || current != identity {
 		return false
 	}
-	replaced := !identity.registered || identity.uid != metrics.uid
-	changed := replaced || identity.generation != metrics.generation
-	needsReset := replaced || identity.paused != paused || (forceReset && identity.activeGeneration == metrics.generation)
+	replaced := !identity.registered || identity.uid != uid
+	changed := replaced || identity.generation != generation
+	needsReset := replaced || identity.paused != paused || (forceReset && identity.activeGeneration == generation)
 	if replaced {
-		identity.activeGeneration = metrics.generation
+		identity.activeGeneration = generation
 	}
-	identity.uid = metrics.uid
-	identity.generation = metrics.generation
+	if replaced || identity.paused != paused {
+		identity.epoch++
+		identity.activeOwner = nil
+	}
+	identity.uid = uid
+	identity.generation = generation
 	identity.registered = true
 	identity.paused = paused
 	if needsReset {
-		DeleteScalerMetrics(metrics.key.Namespace, metrics.key.Name, true)
+		DeleteScalerMetrics(key.Namespace, key.Name, true)
 	}
 	return changed
 }
@@ -89,6 +108,11 @@ func ReconcileScaledObjectMetrics(object metav1.Object, paused, forceReset bool)
 // Matches identifies the immutable object version used to build a scaler cache.
 func (m ScaledObjectMetrics) Matches(object metav1.Object) bool {
 	return m.uid == object.GetUID() && m.generation == object.GetGeneration()
+}
+
+// ObjectVersion returns the immutable UID and generation used to build this cache.
+func (m ScaledObjectMetrics) ObjectVersion() (types.UID, int64) {
+	return m.uid, m.generation
 }
 
 // IsActive reports whether this cache still owns metric recording for the object.
@@ -104,12 +128,13 @@ func (m ScaledObjectMetrics) IsActive() bool {
 func (m ScaledObjectMetrics) isActive() bool {
 	current, ok := scaledObjectMetricIdentities.Load(m.key)
 	return ok && current == m.identity && m.identity.registered && !m.identity.paused &&
-		m.identity.uid == m.uid && m.identity.activeGeneration == m.generation
+		m.identity.uid == m.uid && m.identity.activeGeneration == m.generation &&
+		m.owner != nil && m.identity.activeOwner == m.owner
 }
 
 // Activate publishes a scaler cache while holding the same lock used by metric
 // recording. A generation change clears series before the new cache is visible.
-// Superseded builds and builds invalidated by object deletion are rejected.
+// Superseded builds and builds invalidated by deletion or pause transitions are rejected.
 func (m ScaledObjectMetrics) Activate(publish func()) bool {
 	identity := m.identity
 	if identity == nil {
@@ -120,13 +145,14 @@ func (m ScaledObjectMetrics) Activate(publish func()) bool {
 	if current, ok := scaledObjectMetricIdentities.Load(m.key); !ok || current != identity {
 		return false
 	}
-	if !identity.registered || identity.paused || identity.uid != m.uid || m.generation < identity.generation || m.generation < identity.activeGeneration {
+	if !identity.registered || identity.paused || identity.uid != m.uid || m.owner == nil || m.owner.epoch != identity.epoch || m.generation < identity.generation || m.generation < identity.activeGeneration {
 		return false
 	}
 	if identity.activeGeneration != m.generation {
 		DeleteScalerMetrics(m.key.Namespace, m.key.Name, true)
 	}
 	identity.activeGeneration = m.generation
+	identity.activeOwner = m.owner
 	publish()
 	return true
 }

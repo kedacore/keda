@@ -20,6 +20,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -36,9 +38,11 @@ import (
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/metrics/pkg/apis/external_metrics"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
 
@@ -66,7 +70,9 @@ func registeredMetricsRecorder(t *testing.T, object *kedav1alpha1.ScaledObject) 
 	t.Helper()
 	metricscollector.ReconcileScaledObjectMetrics(object, false, false)
 	t.Cleanup(func() { metricscollector.ForgetScaledObjectMetrics(object.Namespace, object.Name) })
-	return metricscollector.ForScaledObject(object)
+	metrics := metricscollector.ForScaledObject(object)
+	require.True(t, metrics.Activate(func() {}))
+	return metrics
 }
 
 func TestGetScalersCacheForScaledObjectChecksActiveIdentity(t *testing.T) {
@@ -101,7 +107,7 @@ func TestGetScalersCacheForScaledObjectChecksActiveIdentity(t *testing.T) {
 }
 
 func TestDeleteScalableObjectRejectsPendingCacheBuild(t *testing.T) {
-	for _, deletionPoint := range []string{"object lookup", "target lookup"} {
+	for _, deletionPoint := range []string{"object lookup", "target lookup", "paused target lookup"} {
 		t.Run(deletionPoint, func(t *testing.T) {
 			object := &kedav1alpha1.ScaledObject{
 				ObjectMeta: metav1.ObjectMeta{Namespace: t.Name(), Name: "sample", UID: "original", Generation: 7},
@@ -116,6 +122,11 @@ func TestDeleteScalableObjectRejectsPendingCacheBuild(t *testing.T) {
 				}},
 			}
 			registeredMetricsRecorder(t, object)
+			if deletionPoint == "paused target lookup" {
+				object.Annotations = map[string]string{kedav1alpha1.PausedAnnotation: "true"}
+				deleted := metav1.Now()
+				object.DeletionTimestamp = &deleted
+			}
 			mockClient := mock_client.NewMockClient(gomock.NewController(t))
 			h := &scaleHandler{client: mockClient, scaleLoopContexts: &sync.Map{}, scalerCachesLock: &sync.RWMutex{},
 				scalerCaches: map[string]*cache.ScalersCache{}, scaledObjectsMetricCache: metricscache.NewMetricsCache(),
@@ -130,7 +141,7 @@ func TestDeleteScalableObjectRejectsPendingCacheBuild(t *testing.T) {
 				})
 			mockClient.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.AssignableToTypeOf(&appsv1.Deployment{})).DoAndReturn(
 				func(ctx context.Context, _ types.NamespacedName, _ *appsv1.Deployment, _ ...interface{}) error {
-					if deletionPoint == "target lookup" {
+					if deletionPoint != "object lookup" {
 						require.NoError(t, h.DeleteScalableObject(ctx, object))
 					}
 					return nil
@@ -327,6 +338,61 @@ func TestGetScaledObjectMetrics_FromCache(t *testing.T) {
 
 	scaler.EXPECT().Close(gomock.Any())
 	scalerCache.Close(context.Background())
+}
+
+func TestGetScaledObjectMetricsRejectsCachedPreviousQuery(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		value := "7"
+		if r.URL.Query().Get("query") == "new_queue" {
+			value = "19"
+		}
+		_, _ = fmt.Fprintf(w, `{"status":"success","data":{"resultType":"vector","result":[{"metric":{},"value":[1,"%s"]}]}}`, value)
+	}))
+	t.Cleanup(server.Close)
+	object := &kedav1alpha1.ScaledObject{
+		ObjectMeta: metav1.ObjectMeta{Namespace: t.Name(), Name: "sample", UID: "original", Generation: 1},
+		Spec: kedav1alpha1.ScaledObjectSpec{
+			ScaleTargetRef: &kedav1alpha1.ScaleTarget{Name: "target"},
+			Triggers: []kedav1alpha1.ScaleTriggers{{Type: "prometheus", UseCachedMetrics: true, Metadata: map[string]string{
+				"serverAddress": server.URL, "query": "old_queue", "threshold": "1",
+			}}},
+		},
+		Status: kedav1alpha1.ScaledObjectStatus{ScaleTargetGVKR: &kedav1alpha1.GroupVersionKindResource{
+			Group: "apps", Version: "v1", Kind: "Deployment", Resource: "deployments",
+		}},
+	}
+	scheme := runtime.NewScheme()
+	require.NoError(t, kedav1alpha1.AddToScheme(scheme))
+	require.NoError(t, appsv1.AddToScheme(scheme))
+	deployment := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Namespace: object.Namespace, Name: "target"}}
+	kubeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(object, deployment).Build()
+	h := NewScaleHandler(kubeClient, nil, scheme, time.Second, time.Second, events.NewFakeRecorder(10), &authentication.AuthClientSet{}).(*scaleHandler)
+	t.Cleanup(func() {
+		_ = h.DeleteScalableObject(t.Context(), object)
+		metricscollector.DeleteScalerMetrics(object.Namespace, object.Name, true)
+	})
+	metricscollector.ReconcileScaledObjectMetrics(object, false, false)
+	oldCache, err := h.GetScalersCache(t.Context(), object)
+	require.NoError(t, err)
+	const metricName = "s0-prometheus"
+	specs, err := oldCache.GetMetricSpecForScalingForScaler(t.Context(), 0)
+	require.NoError(t, err)
+	require.Len(t, specs, 1)
+	require.Equal(t, metricName, specs[0].External.Metric.Name)
+	observed, err := h.observeMetric(t.Context(), log, object, oldCache, 0, "prometheus", specs[0], nil, RawMetricsPollingInterval)
+	require.NoError(t, err)
+	h.scaledObjectsMetricCache.StoreRecord(object.GenerateIdentifier(), metricName, observed)
+	updated := object.DeepCopy()
+	updated.Generation++
+	updated.Spec.Triggers[0].Metadata["query"] = "new_queue"
+	require.NoError(t, kubeClient.Update(t.Context(), updated))
+	metricscollector.ReconcileScaledObjectMetrics(updated, false, false)
+	_, err = h.GetScalersCache(t.Context(), updated)
+	require.NoError(t, err)
+	values, err := h.GetScaledObjectMetrics(t.Context(), object.Name, object.Namespace, metricName)
+	require.NoError(t, err)
+	require.Len(t, values.Items, 1)
+	assert.Equal(t, int64(19000), values.Items[0].Value.MilliValue(), "the new query must not replay the old query's cached value")
 }
 
 // TestGetScaledObjectMetrics_InParallel executes
@@ -1087,11 +1153,8 @@ func TestGetScaledObjectStateRecordsResourceScalerActiveMetric(t *testing.T) {
 		},
 	}
 
-	metricscollector.ReconcileScaledObjectMetrics(&scaledObject, false, false)
-	t.Cleanup(func() { metricscollector.ForgetScaledObjectMetrics(scaledObject.Namespace, scaledObject.Name) })
-
 	scalerCache := cache.ScalersCache{
-		MetricsRecorder: metricscollector.ForScaledObject(&scaledObject),
+		MetricsRecorder: registeredMetricsRecorder(t, &scaledObject),
 		Scalers: []cache.ScalerBuilder{{
 			Scaler: scaler,
 			ScalerConfig: scalersconfig.ScalerConfig{
@@ -1175,11 +1238,8 @@ func TestGetScaledObjectStateSkipsResourceScalerActiveMetricWithModifiers(t *tes
 		},
 	}
 
-	metricscollector.ReconcileScaledObjectMetrics(&scaledObject, false, false)
-	t.Cleanup(func() { metricscollector.ForgetScaledObjectMetrics(scaledObject.Namespace, scaledObject.Name) })
-
 	scalerCache := cache.ScalersCache{
-		MetricsRecorder: metricscollector.ForScaledObject(&scaledObject),
+		MetricsRecorder: registeredMetricsRecorder(t, &scaledObject),
 		Scalers: []cache.ScalerBuilder{{
 			Scaler: scaler,
 			ScalerConfig: scalersconfig.ScalerConfig{
@@ -2615,6 +2675,20 @@ func TestGetScaledObjectState_PollsWithoutUsableHPAObservation(t *testing.T) {
 	}{
 		{
 			name: "missing record",
+			expectHPA: func(mockClient *mock_client.MockClient) {
+				expectHPAScalingActive(mockClient, v1.ConditionTrue)
+			},
+		},
+		{
+			name:   "previous generation",
+			record: &metricscache.MetricsRecord{IsMetricActive: false, ObjectGeneration: -1},
+			expectHPA: func(mockClient *mock_client.MockClient) {
+				expectHPAScalingActive(mockClient, v1.ConditionTrue)
+			},
+		},
+		{
+			name:   "previous UID",
+			record: &metricscache.MetricsRecord{IsMetricActive: false, ObjectUID: "deleted-object"},
 			expectHPA: func(mockClient *mock_client.MockClient) {
 				expectHPAScalingActive(mockClient, v1.ConditionTrue)
 			},
