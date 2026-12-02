@@ -61,17 +61,18 @@ type Adapter struct {
 var setupLog = ctrl.Log.WithName("keda_metrics_adapter")
 
 var (
-	adapterClientRequestQPS      float32
-	adapterClientRequestBurst    int
-	metricsAPIServerPort         int
-	disableCompression           bool
+	adapterClientRequestQPS     float32
+	adapterClientRequestBurst   int
+	metricsAPIServerPort        int
+	disableCompression          bool
+	metricsServiceAddr          string
+	profilingAddr               string
+	metricsServiceGRPCAuthority string
+	logToSTDerr                 bool
+	verbosityLevel              int
+	stdErrThreshold             string
+
 	authorizationIgnoreSelectors bool
-	metricsServiceAddr           string
-	profilingAddr                string
-	metricsServiceGRPCAuthority  string
-	logToSTDerr                  bool
-	verbosityLevel               int
-	stdErrThreshold              string
 )
 
 func (a *Adapter) makeProvider(ctx context.Context) (provider.ExternalMetricsProvider, *metricsservice.GrpcClient, error) {
