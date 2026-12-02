@@ -20,6 +20,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -28,6 +30,7 @@ import (
 	"github.com/expr-lang/expr"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 	appsv1 "k8s.io/api/apps/v1"
 	v2 "k8s.io/api/autoscaling/v2"
@@ -35,9 +38,11 @@ import (
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/metrics/pkg/apis/external_metrics"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
 
@@ -60,6 +65,93 @@ const compositeMetricNameGlobal = "composite-metric"
 const testNameGlobal = "testName"
 
 var promMetricsCollectorOnce sync.Once
+
+func registeredMetricsRecorder(t *testing.T, object *kedav1alpha1.ScaledObject) metricscollector.ScaledObjectMetrics {
+	t.Helper()
+	metricscollector.ReconcileScaledObjectMetrics(object, false, false)
+	t.Cleanup(func() { metricscollector.ForgetScaledObjectMetrics(object.Namespace, object.Name) })
+	metrics := metricscollector.ForScaledObject(object)
+	require.True(t, metrics.Activate(func() {}))
+	return metrics
+}
+
+func TestGetScalersCacheForScaledObjectChecksActiveIdentity(t *testing.T) {
+	for _, replacement := range []bool{false, true} {
+		t.Run(map[bool]string{false: "pending generation", true: "replaced UID"}[replacement], func(t *testing.T) {
+			object := &kedav1alpha1.ScaledObject{ObjectMeta: metav1.ObjectMeta{
+				Namespace: t.Name(), Name: "sample", UID: "original", Generation: 7,
+			}}
+			oldCache := &cache.ScalersCache{ScaledObject: object, MetricsRecorder: registeredMetricsRecorder(t, object)}
+			updated := object.DeepCopy()
+			updated.Generation++
+			if replacement {
+				updated.UID = "replacement"
+			}
+			metricscollector.ReconcileScaledObjectMetrics(updated, false, false)
+			mockClient := mock_client.NewMockClient(gomock.NewController(t))
+			lookupFailed := errors.New("cache miss fetched object")
+			if replacement {
+				mockClient.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any()).Return(lookupFailed)
+			}
+			h := &scaleHandler{client: mockClient, scalerCachesLock: &sync.RWMutex{},
+				scalerCaches: map[string]*cache.ScalersCache{object.GenerateIdentifier(): oldCache}}
+			got, err := h.getScalersCacheForScaledObject(t.Context(), object.Name, object.Namespace)
+			if replacement {
+				require.ErrorIs(t, err, lookupFailed)
+			} else {
+				require.NoError(t, err)
+				require.Same(t, oldCache, got)
+			}
+		})
+	}
+}
+
+func TestDeleteScalableObjectRejectsPendingCacheBuild(t *testing.T) {
+	for _, deletionPoint := range []string{"object lookup", "target lookup", "paused target lookup"} {
+		t.Run(deletionPoint, func(t *testing.T) {
+			object := &kedav1alpha1.ScaledObject{
+				ObjectMeta: metav1.ObjectMeta{Namespace: t.Name(), Name: "sample", UID: "original", Generation: 7},
+				Spec: kedav1alpha1.ScaledObjectSpec{
+					ScaleTargetRef: &kedav1alpha1.ScaleTarget{Name: "target"},
+					Triggers: []kedav1alpha1.ScaleTriggers{{Type: "cron", Metadata: map[string]string{
+						"timezone": "UTC", "start": "0 0 * * *", "end": "0 1 * * *", "desiredReplicas": "2",
+					}}},
+				},
+				Status: kedav1alpha1.ScaledObjectStatus{ScaleTargetGVKR: &kedav1alpha1.GroupVersionKindResource{
+					Group: "apps", Version: "v1", Kind: "Deployment", Resource: "deployments",
+				}},
+			}
+			registeredMetricsRecorder(t, object)
+			if deletionPoint == "paused target lookup" {
+				object.Annotations = map[string]string{kedav1alpha1.PausedAnnotation: "true"}
+				deleted := metav1.Now()
+				object.DeletionTimestamp = &deleted
+			}
+			mockClient := mock_client.NewMockClient(gomock.NewController(t))
+			h := &scaleHandler{client: mockClient, scaleLoopContexts: &sync.Map{}, scalerCachesLock: &sync.RWMutex{},
+				scalerCaches: map[string]*cache.ScalersCache{}, scaledObjectsMetricCache: metricscache.NewMetricsCache(),
+				recorder: events.NewFakeRecorder(10), authClientSet: &authentication.AuthClientSet{}}
+			mockClient.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.AssignableToTypeOf(object)).DoAndReturn(
+				func(ctx context.Context, _ types.NamespacedName, target *kedav1alpha1.ScaledObject, _ ...interface{}) error {
+					object.DeepCopyInto(target)
+					if deletionPoint == "object lookup" {
+						require.NoError(t, h.DeleteScalableObject(ctx, object))
+					}
+					return nil
+				})
+			mockClient.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.AssignableToTypeOf(&appsv1.Deployment{})).DoAndReturn(
+				func(ctx context.Context, _ types.NamespacedName, _ *appsv1.Deployment, _ ...interface{}) error {
+					if deletionPoint != "object lookup" {
+						require.NoError(t, h.DeleteScalableObject(ctx, object))
+					}
+					return nil
+				})
+			_, err := h.getScalersCacheForScaledObject(t.Context(), object.Name, object.Namespace)
+			require.ErrorIs(t, err, cache.ErrCacheClosed)
+			require.Empty(t, h.scalerCaches, "deleted object must not publish a pending cache")
+		})
+	}
+}
 
 func TestGetScaledObjectMetrics_DirectCall(t *testing.T) {
 	scaledObjectName := testNameGlobal
@@ -109,7 +201,8 @@ func TestGetScaledObjectMetrics_DirectCall(t *testing.T) {
 	}
 
 	scalerCache := cache.ScalersCache{
-		ScaledObject: &scaledObject,
+		ScaledObject:    &scaledObject,
+		MetricsRecorder: registeredMetricsRecorder(t, &scaledObject),
 		Scalers: []cache.ScalerBuilder{{
 			Scaler:       scaler,
 			ScalerConfig: scalerConfig,
@@ -202,7 +295,8 @@ func TestGetScaledObjectMetrics_FromCache(t *testing.T) {
 	}
 
 	scalerCache := cache.ScalersCache{
-		ScaledObject: &scaledObject,
+		ScaledObject:    &scaledObject,
+		MetricsRecorder: registeredMetricsRecorder(t, &scaledObject),
 		Scalers: []cache.ScalerBuilder{{
 			Scaler:       scaler,
 			ScalerConfig: scalerConfig,
@@ -244,6 +338,61 @@ func TestGetScaledObjectMetrics_FromCache(t *testing.T) {
 
 	scaler.EXPECT().Close(gomock.Any())
 	scalerCache.Close(context.Background())
+}
+
+func TestGetScaledObjectMetricsRejectsCachedPreviousQuery(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		value := "7"
+		if r.URL.Query().Get("query") == "new_queue" {
+			value = "19"
+		}
+		_, _ = fmt.Fprintf(w, `{"status":"success","data":{"resultType":"vector","result":[{"metric":{},"value":[1,"%s"]}]}}`, value)
+	}))
+	t.Cleanup(server.Close)
+	object := &kedav1alpha1.ScaledObject{
+		ObjectMeta: metav1.ObjectMeta{Namespace: t.Name(), Name: "sample", UID: "original", Generation: 1},
+		Spec: kedav1alpha1.ScaledObjectSpec{
+			ScaleTargetRef: &kedav1alpha1.ScaleTarget{Name: "target"},
+			Triggers: []kedav1alpha1.ScaleTriggers{{Type: "prometheus", UseCachedMetrics: true, Metadata: map[string]string{
+				"serverAddress": server.URL, "query": "old_queue", "threshold": "1",
+			}}},
+		},
+		Status: kedav1alpha1.ScaledObjectStatus{ScaleTargetGVKR: &kedav1alpha1.GroupVersionKindResource{
+			Group: "apps", Version: "v1", Kind: "Deployment", Resource: "deployments",
+		}},
+	}
+	scheme := runtime.NewScheme()
+	require.NoError(t, kedav1alpha1.AddToScheme(scheme))
+	require.NoError(t, appsv1.AddToScheme(scheme))
+	deployment := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Namespace: object.Namespace, Name: "target"}}
+	kubeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(object, deployment).Build()
+	h := NewScaleHandler(kubeClient, nil, scheme, time.Second, time.Second, events.NewFakeRecorder(10), &authentication.AuthClientSet{}).(*scaleHandler)
+	t.Cleanup(func() {
+		_ = h.DeleteScalableObject(t.Context(), object)
+		metricscollector.DeleteScalerMetrics(object.Namespace, object.Name, true)
+	})
+	metricscollector.ReconcileScaledObjectMetrics(object, false, false)
+	oldCache, err := h.GetScalersCache(t.Context(), object)
+	require.NoError(t, err)
+	const metricName = "s0-prometheus"
+	specs, err := oldCache.GetMetricSpecForScalingForScaler(t.Context(), 0)
+	require.NoError(t, err)
+	require.Len(t, specs, 1)
+	require.Equal(t, metricName, specs[0].External.Metric.Name)
+	observed, err := h.observeMetric(t.Context(), log, object, oldCache, 0, "prometheus", specs[0], nil, RawMetricsPollingInterval)
+	require.NoError(t, err)
+	h.scaledObjectsMetricCache.StoreRecord(object.GenerateIdentifier(), metricName, observed)
+	updated := object.DeepCopy()
+	updated.Generation++
+	updated.Spec.Triggers[0].Metadata["query"] = "new_queue"
+	require.NoError(t, kubeClient.Update(t.Context(), updated))
+	metricscollector.ReconcileScaledObjectMetrics(updated, false, false)
+	_, err = h.GetScalersCache(t.Context(), updated)
+	require.NoError(t, err)
+	values, err := h.GetScaledObjectMetrics(t.Context(), object.Name, object.Namespace, metricName)
+	require.NoError(t, err)
+	require.Len(t, values.Items, 1)
+	assert.Equal(t, int64(19000), values.Items[0].Value.MilliValue(), "the new query must not replay the old query's cached value")
 }
 
 // TestGetScaledObjectMetrics_InParallel executes
@@ -325,9 +474,10 @@ func TestGetScaledObjectMetrics_InParallel(t *testing.T) {
 	}
 
 	scalerCache := cache.ScalersCache{
-		ScaledObject: &scaledObject,
-		Scalers:      []cache.ScalerBuilder{},
-		Recorder:     recorder,
+		ScaledObject:    &scaledObject,
+		MetricsRecorder: registeredMetricsRecorder(t, &scaledObject),
+		Scalers:         []cache.ScalerBuilder{},
+		Recorder:        recorder,
 	}
 	for i := range metricNames {
 		scalerCache.Scalers = append(scalerCache.Scalers, cache.ScalerBuilder{
@@ -689,9 +839,10 @@ func TestClearScalersCache_PreservesMetricsCacheRecords(t *testing.T) {
 	key := scaledObject.GenerateIdentifier()
 
 	scalerCache := &cache.ScalersCache{
-		ScaledObject: &scaledObject,
-		Scalers:      []cache.ScalerBuilder{{Scaler: scaler, Factory: factory}},
-		Recorder:     recorder,
+		ScaledObject:    &scaledObject,
+		MetricsRecorder: registeredMetricsRecorder(t, &scaledObject),
+		Scalers:         []cache.ScalerBuilder{{Scaler: scaler, Factory: factory}},
+		Recorder:        recorder,
 	}
 
 	metricCache := metricscache.NewMetricsCache()
@@ -757,6 +908,7 @@ func TestDeleteScalableObject_ClearsCaches(t *testing.T) {
 			})
 			scalerCache := &cache.ScalersCache{
 				ScaledObject:             &scaledObject,
+				MetricsRecorder:          registeredMetricsRecorder(t, &scaledObject),
 				ScalableObjectGeneration: scaledObject.Generation,
 				Scalers:                  []cache.ScalerBuilder{{Scaler: scaler}},
 				Recorder:                 recorder,
@@ -912,7 +1064,8 @@ func TestGetScaledObjectMetrics_ErrorDoesNotClearOtherTriggersCachedRecord(t *te
 	key := scaledObject.GenerateIdentifier()
 
 	scalerCache := &cache.ScalersCache{
-		ScaledObject: &scaledObject,
+		ScaledObject:    &scaledObject,
+		MetricsRecorder: registeredMetricsRecorder(t, &scaledObject),
 		Scalers: []cache.ScalerBuilder{
 			{Scaler: cachedScaler, ScalerConfig: cachedScalerConfig, Factory: cachedFactory},
 			{Scaler: failingScaler, ScalerConfig: failingScalerConfig, Factory: failingFactory},
@@ -1001,6 +1154,7 @@ func TestGetScaledObjectStateRecordsResourceScalerActiveMetric(t *testing.T) {
 	}
 
 	scalerCache := cache.ScalersCache{
+		MetricsRecorder: registeredMetricsRecorder(t, &scaledObject),
 		Scalers: []cache.ScalerBuilder{{
 			Scaler: scaler,
 			ScalerConfig: scalersconfig.ScalerConfig{
@@ -1085,6 +1239,7 @@ func TestGetScaledObjectStateSkipsResourceScalerActiveMetricWithModifiers(t *tes
 	}
 
 	scalerCache := cache.ScalersCache{
+		MetricsRecorder: registeredMetricsRecorder(t, &scaledObject),
 		Scalers: []cache.ScalerBuilder{{
 			Scaler: scaler,
 			ScalerConfig: scalersconfig.ScalerConfig{
@@ -1526,7 +1681,8 @@ func TestScalingModifiersFormula(t *testing.T) {
 	assert.Equal(t, err, nil)
 
 	scalerCache := cache.ScalersCache{
-		ScaledObject: &scaledObject,
+		ScaledObject:    &scaledObject,
+		MetricsRecorder: registeredMetricsRecorder(t, &scaledObject),
 		Scalers: []cache.ScalerBuilder{{
 			Scaler:       scaler1,
 			ScalerConfig: scalerConfig1,
@@ -2086,6 +2242,7 @@ func TestWatchMetricSpecUpdates_SkipsUnchangedSpecs(t *testing.T) {
 	streamer := &metricSpecWatcherTestPushScaler{specCh: make(chan []v2.MetricSpec, 3)}
 	scalersCache := &cache.ScalersCache{
 		ScaledObject:             scaledObject,
+		MetricsRecorder:          registeredMetricsRecorder(t, scaledObject),
 		ScalableObjectGeneration: scaledObject.Generation,
 		Scalers:                  []cache.ScalerBuilder{{Scaler: streamer}},
 	}
@@ -2121,6 +2278,7 @@ func TestWatchMetricSpecUpdates_UsesLatestCacheAfterInvalidation(t *testing.T) {
 	streamer := &metricSpecWatcherTestPushScaler{specCh: make(chan []v2.MetricSpec, 1)}
 	oldCache := &cache.ScalersCache{
 		ScaledObject:             scaledObject,
+		MetricsRecorder:          registeredMetricsRecorder(t, scaledObject),
 		ScalableObjectGeneration: generation,
 		Scalers: []cache.ScalerBuilder{{
 			Scaler:       streamer,
@@ -2132,6 +2290,7 @@ func TestWatchMetricSpecUpdates_UsesLatestCacheAfterInvalidation(t *testing.T) {
 	// replacement keeps the same UID and generation.
 	newCache := &cache.ScalersCache{
 		ScaledObject:             scaledObject,
+		MetricsRecorder:          registeredMetricsRecorder(t, scaledObject),
 		ScalableObjectGeneration: generation,
 		Scalers: []cache.ScalerBuilder{{
 			Scaler:       &metricSpecWatcherTestPushScaler{specCh: make(chan []v2.MetricSpec)},
@@ -2193,6 +2352,7 @@ func TestWatchMetricSpecUpdates_IgnoresStaleGeneration(t *testing.T) {
 	// for generation 1.
 	newGenCache := &cache.ScalersCache{
 		ScaledObject:             scaledObject,
+		MetricsRecorder:          registeredMetricsRecorder(t, scaledObject),
 		ScalableObjectGeneration: 2,
 		Scalers: []cache.ScalerBuilder{{
 			Scaler:       &metricSpecWatcherTestPushScaler{specCh: make(chan []v2.MetricSpec)},
@@ -2244,7 +2404,8 @@ func TestWatchMetricSpecUpdates_IgnoresRecreatedObject(t *testing.T) {
 
 	streamer := &metricSpecWatcherTestPushScaler{specCh: make(chan []v2.MetricSpec, 1)}
 	recreatedCache := &cache.ScalersCache{
-		ScaledObject: scaledObject,
+		ScaledObject:    scaledObject,
+		MetricsRecorder: registeredMetricsRecorder(t, scaledObject),
 		Scalers: []cache.ScalerBuilder{{
 			Scaler:       &metricSpecWatcherTestPushScaler{specCh: make(chan []v2.MetricSpec)},
 			ScalerConfig: scalersconfig.ScalerConfig{TriggerIndex: 0},
@@ -2372,9 +2533,10 @@ func TestEnqueueMetricSpecReconcile_RespectsContextCancellation(t *testing.T) {
 // newHPAObservationsHandler builds a scaleHandler with a single mocked scaler for the
 // given ScaledObject, wired the same way the production code wires it, for testing how
 // getScaledObjectState combines live scaler queries with HPA-observed metric records.
-func newHPAObservationsHandler(ctrl *gomock.Controller, scaledObject *kedav1alpha1.ScaledObject, scaler scalers.Scaler) (*scaleHandler, *cache.ScalersCache, *mock_client.MockClient) {
+func newHPAObservationsHandler(t *testing.T, ctrl *gomock.Controller, scaledObject *kedav1alpha1.ScaledObject, scaler scalers.Scaler) (*scaleHandler, *cache.ScalersCache, *mock_client.MockClient) {
 	scalerCache := &cache.ScalersCache{
-		ScaledObject: scaledObject,
+		ScaledObject:    scaledObject,
+		MetricsRecorder: registeredMetricsRecorder(t, scaledObject),
 		Scalers: []cache.ScalerBuilder{{
 			Scaler: scaler,
 			Factory: func(context.Context) (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
@@ -2485,7 +2647,7 @@ func TestGetScaledObjectState_UsesFreshHPAObservations(t *testing.T) {
 			scaler.EXPECT().GetMetricSpecForScaling(gomock.Any()).Return([]v2.MetricSpec{createMetricSpec(10, metricName)})
 			scaler.EXPECT().Close(gomock.Any()).AnyTimes()
 
-			sh, scalerCache, mockClient := newHPAObservationsHandler(ctrl, scaledObject, scaler)
+			sh, scalerCache, mockClient := newHPAObservationsHandler(t, ctrl, scaledObject, scaler)
 			expectHPAScalingActive(mockClient, v1.ConditionTrue)
 			sh.scaledObjectsMetricCache.StoreRecord(scaledObject.GenerateIdentifier(), metricName, test.record)
 
@@ -2518,6 +2680,20 @@ func TestGetScaledObjectState_PollsWithoutUsableHPAObservation(t *testing.T) {
 			},
 		},
 		{
+			name:   "previous generation",
+			record: &metricscache.MetricsRecord{IsMetricActive: false, ObjectGeneration: -1},
+			expectHPA: func(mockClient *mock_client.MockClient) {
+				expectHPAScalingActive(mockClient, v1.ConditionTrue)
+			},
+		},
+		{
+			name:   "previous UID",
+			record: &metricscache.MetricsRecord{IsMetricActive: false, ObjectUID: "deleted-object"},
+			expectHPA: func(mockClient *mock_client.MockClient) {
+				expectHPAScalingActive(mockClient, v1.ConditionTrue)
+			},
+		},
+		{
 			name:   "HPA not actively scaling",
 			record: record,
 			expectHPA: func(mockClient *mock_client.MockClient) {
@@ -2544,7 +2720,7 @@ func TestGetScaledObjectState_PollsWithoutUsableHPAObservation(t *testing.T) {
 			scaler.EXPECT().GetMetricsAndActivity(gomock.Any(), metricName).Return([]external_metrics.ExternalMetricValue{scalers.GenerateMetricInMili(metricName, float64(10))}, true, nil)
 			scaler.EXPECT().Close(gomock.Any()).AnyTimes()
 
-			sh, scalerCache, mockClient := newHPAObservationsHandler(ctrl, scaledObject, scaler)
+			sh, scalerCache, mockClient := newHPAObservationsHandler(t, ctrl, scaledObject, scaler)
 			test.expectHPA(mockClient)
 			if test.record != nil {
 				sh.scaledObjectsMetricCache.StoreRecord(scaledObject.GenerateIdentifier(), metricName, *test.record)
@@ -2577,7 +2753,7 @@ func TestGetScaledObjectState_PollsWhenPollingIsRelevant(t *testing.T) {
 	scaler.EXPECT().GetMetricsAndActivity(gomock.Any(), metricName).Return([]external_metrics.ExternalMetricValue{}, false, nil)
 	scaler.EXPECT().Close(gomock.Any()).AnyTimes()
 
-	sh, scalerCache, _ := newHPAObservationsHandler(ctrl, scaledObject, scaler)
+	sh, scalerCache, _ := newHPAObservationsHandler(t, ctrl, scaledObject, scaler)
 	sh.scaledObjectsMetricCache.StoreRecord(scaledObject.GenerateIdentifier(), metricName, metricscache.MetricsRecord{IsMetricActive: true})
 
 	isActive, isError, _, _, _, err := sh.getScaledObjectState(t.Context(), scaledObject)
@@ -2602,7 +2778,7 @@ func TestGetScaledObjectState_PushScalerUsesHPAObservation(t *testing.T) {
 	scaler.EXPECT().GetMetricSpecForScaling(gomock.Any()).Return([]v2.MetricSpec{createMetricSpec(10, metricName)})
 	scaler.EXPECT().Close(gomock.Any()).AnyTimes()
 
-	sh, scalerCache, mockClient := newHPAObservationsHandler(ctrl, scaledObject, scaler)
+	sh, scalerCache, mockClient := newHPAObservationsHandler(t, ctrl, scaledObject, scaler)
 	expectHPAScalingActive(mockClient, v1.ConditionTrue)
 	sh.scaledObjectsMetricCache.StoreRecord(scaledObject.GenerateIdentifier(), metricName, metricscache.MetricsRecord{
 		IsMetricActive: true,
@@ -2649,7 +2825,7 @@ func TestGetScaledObjectMetrics_StoresRecordsForTheScaleLoop(t *testing.T) {
 			scaler.EXPECT().GetMetricSpecForScaling(gomock.Any()).Return([]v2.MetricSpec{createMetricSpec(10, metricName)})
 			scaler.EXPECT().GetMetricsAndActivity(gomock.Any(), metricName).Return([]external_metrics.ExternalMetricValue{scalers.GenerateMetricInMili(metricName, float64(10))}, true, nil)
 
-			sh, scalerCache, _ := newHPAObservationsHandler(ctrl, scaledObject, scaler)
+			sh, scalerCache, _ := newHPAObservationsHandler(t, ctrl, scaledObject, scaler)
 
 			metrics, err := sh.GetScaledObjectMetrics(t.Context(), scaledObject.Name, scaledObject.Namespace, metricName)
 

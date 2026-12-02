@@ -26,6 +26,13 @@ import (
 	kedav1alpha1 "github.com/kedacore/keda/v2/apis/keda/v1alpha1"
 )
 
+const (
+	// ExternalScalerType is the trigger type for a pull-based external scaler.
+	ExternalScalerType = "external"
+	// ExternalPushScalerType is the trigger type for a push-based external scaler.
+	ExternalPushScalerType = "external-push"
+)
+
 // ScalerConfig contains config fields common for all scalers
 type ScalerConfig struct {
 	// ScalableObjectName specifies name of the ScaledObject/ScaledJob that owns this scaler
