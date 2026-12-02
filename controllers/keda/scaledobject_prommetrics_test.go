@@ -17,6 +17,7 @@ limitations under the License.
 package keda
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -25,15 +26,20 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
+	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
+	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	kedav1alpha1 "github.com/kedacore/keda/v2/apis/keda/v1alpha1"
@@ -178,6 +184,104 @@ func TestUpdatePromMetricsPreservesSeriesForUnchangedGeneration(t *testing.T) {
 	assertScalerSeriesPresence(t, labels, true, "unchanged generation")
 }
 
+func TestScalerMetricsAcrossFailedHPAReconcile(t *testing.T) {
+	setupPromMetrics(t)
+	for _, failure := range []string{"lookup", "scaler-build", "create"} {
+		t.Run(failure, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"vector","result":[{"metric":{},"value":[1,"7"]}]}}`))
+			}))
+			t.Cleanup(server.Close)
+			so := &kedav1alpha1.ScaledObject{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "metrics-failed-hpa-" + failure, Name: "sample", UID: "original", Generation: 7},
+				Spec: kedav1alpha1.ScaledObjectSpec{
+					ScaleTargetRef: &kedav1alpha1.ScaleTarget{Name: "target"},
+					Triggers: []kedav1alpha1.ScaleTriggers{{Type: "prometheus", Metadata: map[string]string{
+						"serverAddress": server.URL, "query": "queue_length", "threshold": "1",
+					}}},
+				},
+				Status: kedav1alpha1.ScaledObjectStatus{ScaleTargetGVKR: &kedav1alpha1.GroupVersionKindResource{
+					Group: "apps", Version: "v1", Kind: "Deployment", Resource: "deployments",
+				}},
+			}
+			scheme := runtime.NewScheme()
+			require.NoError(t, kedav1alpha1.AddToScheme(scheme))
+			require.NoError(t, appsv1.AddToScheme(scheme))
+			require.NoError(t, autoscalingv2.AddToScheme(scheme))
+			deployment := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Namespace: so.Namespace, Name: "target"},
+				Spec: appsv1.DeploymentSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{Name: "consumer", Image: "consumer"}},
+				}}}}
+			failed := errors.New("HPA API unavailable")
+			fail := true
+			kubeClient := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(so).WithObjects(so, deployment).WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*autoscalingv2.HorizontalPodAutoscaler); ok && fail && failure == "lookup" {
+						return failed
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+				Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					if _, ok := obj.(*autoscalingv2.HorizontalPodAutoscaler); ok && fail && failure == "create" {
+						return failed
+					}
+					return c.Create(ctx, obj, opts...)
+				},
+			}).Build()
+			handler := scaling.NewScaleHandler(kubeClient, nil, scheme, 10*time.Second, time.Second, events.NewFakeRecorder(10), &authentication.AuthClientSet{})
+			r := &ScaledObjectReconciler{Client: kubeClient, Scheme: scheme, ScaleHandler: handler}
+			key := so.Namespace + "/" + so.Name
+			t.Cleanup(func() {
+				_ = handler.DeleteScalableObject(t.Context(), so)
+				r.updatePromMetricsOnDelete(key)
+				metricscollector.DeleteScalerMetrics(so.Namespace, so.Name, true)
+			})
+			r.updatePromMetrics(so, key)
+			oldCache, err := handler.GetScalersCache(t.Context(), so)
+			require.NoError(t, err)
+			recordPromScalerSeries(so.Namespace, so.Name, "prometheus", "queue", true)
+			updated := so.DeepCopy()
+			updated.Generation = 8
+			if failure == "scaler-build" {
+				updated.Spec.Triggers[0].Metadata["threshold"] = "invalid"
+			}
+			require.NoError(t, kubeClient.Update(t.Context(), updated))
+			r.updatePromMetrics(updated, key)
+			_, err = r.ensureHPAForScaledObjectExists(t.Context(), logr.Discard(), updated, so.Status.ScaleTargetGVKR)
+			require.Error(t, err)
+			if failure != "scaler-build" {
+				require.ErrorIs(t, err, failed)
+			}
+			labels := prometheus.Labels{"namespace": so.Namespace, "scaledObject": so.Name, "metric": "queue", "type": "scaledobject"}
+			assertScalerSeriesPresence(t, labels, failure != "create", "failed HPA reconciliation")
+			oldCache.MetricsRecorder.RecordMetric("prometheus", 0, "queue", 9)
+			if failure != "create" {
+				value, present := metricValueWithLabels(t, "keda_scaler_metrics_value", labels)
+				require.True(t, present)
+				require.Equal(t, float64(9), value)
+			} else {
+				_, err = handler.GetScaledObjectMetrics(t.Context(), so.Name, so.Namespace, "s0-prometheus")
+				require.NoError(t, err)
+			}
+			fail = false
+			updated.Spec.Triggers[0].Metadata["threshold"] = "1"
+			require.NoError(t, kubeClient.Update(t.Context(), updated))
+			_, err = r.ensureHPAForScaledObjectExists(t.Context(), logr.Discard(), updated, so.Status.ScaleTargetGVKR)
+			require.NoError(t, err)
+			if failure != "create" {
+				_, err = handler.GetScaledObjectMetrics(t.Context(), so.Name, so.Namespace, "s0-prometheus")
+				require.NoError(t, err)
+			}
+			currentLabels := prometheus.Labels{"namespace": so.Namespace, "scaledObject": so.Name, "metric": "s0-prometheus", "type": "scaledobject"}
+			value, present := metricValueWithLabels(t, "keda_scaler_metrics_value", currentLabels)
+			require.True(t, present)
+			require.Equal(t, float64(7), value)
+			oldCache.MetricsRecorder.RecordMetric("prometheus", 0, "queue", 99)
+			assertScalerSeriesPresence(t, labels, false, "old observations after cache replacement")
+		})
+	}
+}
+
 func TestUpdatePromMetricsContinuesCleaningExternalScalerSeries(t *testing.T) {
 	setupPromMetrics(t)
 
@@ -210,7 +314,7 @@ func TestUpdatePromMetricsContinuesCleaningExternalScalerSeries(t *testing.T) {
 	}
 }
 
-func TestUpdatePromMetricsCleansOnGenerationAndUIDChanges(t *testing.T) {
+func TestUpdatePromMetricsCountsAcrossCacheAndUIDChanges(t *testing.T) {
 	setupPromMetrics(t)
 
 	const namespace = "metrics-generation-and-uid"
@@ -240,6 +344,7 @@ func TestUpdatePromMetricsCleansOnGenerationAndUIDChanges(t *testing.T) {
 	updated.Generation = 2
 	updated.Spec.Triggers = []kedav1alpha1.ScaleTriggers{{Type: "kafka"}}
 	r.updatePromMetrics(updated, key)
+	require.True(t, metricscollector.ForScaledObject(updated).Activate(func() {}))
 	assertScalerSeriesPresence(t, prometheus.Labels{
 		"namespace": namespace, "scaledObject": name, "scaler": "redis", "triggerIndex": "0", "metric": "s0-queue", "type": "scaledobject",
 	}, false, "generation changed")
@@ -519,7 +624,9 @@ func TestUpdatePromMetricsRejectsLateObservations(t *testing.T) {
 			}
 
 			updated := so.DeepCopy()
-			updated.Spec.Triggers = []kedav1alpha1.ScaleTriggers{{Type: "cpu"}}
+			updated.Spec.Triggers = []kedav1alpha1.ScaleTriggers{{Type: "cron", Metadata: map[string]string{
+				"timezone": "UTC", "start": "0 0 * * *", "end": "1 0 * * *", "desiredReplicas": "2",
+			}}}
 			if test.replacement {
 				updated.UID = "replacement"
 			} else {
@@ -529,6 +636,8 @@ func TestUpdatePromMetricsRejectsLateObservations(t *testing.T) {
 				t.Fatal(err)
 			}
 			r.updatePromMetrics(updated, key)
+			_, err := handler.GetScalersCache(t.Context(), updated)
+			require.NoError(t, err)
 			unblock()
 			select {
 			case err := <-finished:

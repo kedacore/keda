@@ -83,13 +83,9 @@ type ScaledObjectReconciler struct {
 }
 
 type scaledObjectMetricsData struct {
-	namespace         string
-	name              string
-	triggerTypes      []string
-	uid               types.UID
-	generation        int64
-	hasExternalScaler bool
-	paused            bool
+	namespace    string
+	name         string
+	triggerTypes []string
 }
 
 var (
@@ -701,56 +697,40 @@ func (r *ScaledObjectReconciler) scaledObjectGenerationChanged(logger logr.Logge
 }
 
 func (r *ScaledObjectReconciler) updatePromMetrics(scaledObject *kedav1alpha1.ScaledObject, namespacedName string) {
-	paused := scaledObject.NeedToBePausedByAnnotation()
+	hasExternalScaler := false
+	for _, trigger := range scaledObject.Spec.Triggers {
+		if trigger.Type == "external" || trigger.Type == "external-push" {
+			hasExternalScaler = true
+			break
+		}
+	}
+	changed := metricscollector.ReconcileScaledObjectMetrics(scaledObject, scaledObject.NeedToBePausedByAnnotation(), hasExternalScaler)
+	r.updatePromMetricsBookkeeping(scaledObject, namespacedName, changed)
+}
+
+func (r *ScaledObjectReconciler) updatePromMetricsBookkeeping(scaledObject *kedav1alpha1.ScaledObject, namespacedName string, changed bool) {
 	scaledObjectPromMetricsLock.Lock()
+	defer scaledObjectPromMetricsLock.Unlock()
 
 	metricsData, ok := scaledObjectPromMetricsMap[namespacedName]
-	if ok && metricsData.uid == scaledObject.UID && metricsData.generation == scaledObject.Generation {
-		needsReset := metricsData.hasExternalScaler || metricsData.paused != paused
-		metricsData.paused = paused
-		scaledObjectPromMetricsMap[namespacedName] = metricsData
-		scaledObjectPromMetricsLock.Unlock()
-		if !needsReset {
-			return
-		}
-	} else {
-		if ok {
-			metricscollector.DecrementCRDTotal(metricscollector.ScaledObjectResource, metricsData.namespace)
-			for _, triggerType := range metricsData.triggerTypes {
-				metricscollector.DecrementTriggerTotal(triggerType)
-			}
-		}
-
-		metricscollector.IncrementCRDTotal(metricscollector.ScaledObjectResource, scaledObject.Namespace)
-		metricsData.namespace = scaledObject.Namespace
-		metricsData.name = scaledObject.Name
-
-		triggerTypes := make([]string, 0, len(scaledObject.Spec.Triggers))
-		hasExternalScaler := false
-		for _, trigger := range scaledObject.Spec.Triggers {
-			metricscollector.IncrementTriggerTotal(trigger.Type)
-			triggerTypes = append(triggerTypes, trigger.Type)
-			if trigger.Type == "external" || trigger.Type == "external-push" {
-				hasExternalScaler = true
-			}
-		}
-		metricsData.triggerTypes = triggerTypes
-		metricsData.uid = scaledObject.UID
-		metricsData.generation = scaledObject.Generation
-		metricsData.hasExternalScaler = hasExternalScaler
-		metricsData.paused = paused
-
-		scaledObjectPromMetricsMap[namespacedName] = metricsData
-		scaledObjectPromMetricsLock.Unlock()
+	if ok && !changed {
+		return
 	}
-
-	// Reconciles for one key are serialized by the controller workqueue.
-	// Metric vector scans do not need to hold the bookkeeping lock.
-	if paused {
-		metricscollector.PauseScaledObjectMetrics(scaledObject)
-	} else {
-		metricscollector.ResetScaledObjectMetrics(scaledObject)
+	if ok {
+		metricscollector.DecrementCRDTotal(metricscollector.ScaledObjectResource, metricsData.namespace)
+		for _, triggerType := range metricsData.triggerTypes {
+			metricscollector.DecrementTriggerTotal(triggerType)
+		}
 	}
+	metricscollector.IncrementCRDTotal(metricscollector.ScaledObjectResource, scaledObject.Namespace)
+	metricsData.namespace = scaledObject.Namespace
+	metricsData.name = scaledObject.Name
+	metricsData.triggerTypes = make([]string, 0, len(scaledObject.Spec.Triggers))
+	for _, trigger := range scaledObject.Spec.Triggers {
+		metricscollector.IncrementTriggerTotal(trigger.Type)
+		metricsData.triggerTypes = append(metricsData.triggerTypes, trigger.Type)
+	}
+	scaledObjectPromMetricsMap[namespacedName] = metricsData
 }
 
 func (r *ScaledObjectReconciler) updatePromMetricsOnDelete(namespacedName string) {

@@ -254,6 +254,10 @@ func (h *scaleHandler) DeleteScalableObject(ctx context.Context, scalableObject 
 	}
 
 	key := withTriggers.GenerateIdentifier()
+	// Paused objects retain their paused identity to skip repeated series cleanup.
+	if obj, ok := scalableObject.(*kedav1alpha1.ScaledObject); ok && !obj.NeedToBePausedByAnnotation() {
+		metricscollector.ForgetScaledObjectMetrics(obj.Namespace, obj.Name)
+	}
 	result, hasScaleLoopContext := h.scaleLoopContexts.Load(key)
 	if hasScaleLoopContext {
 		cancel, isCancelFunc := result.(context.CancelFunc)
@@ -545,21 +549,23 @@ func (h *scaleHandler) getScalersCacheForScaledObject(ctx context.Context, scale
 // performGetScalersCache returns cache for input scalableObject, it is common code used by GetScalersCache() and getScalersCacheForScaledObject() methods
 func (h *scaleHandler) performGetScalersCache(ctx context.Context, key string, scalableObject kedav1alpha1.ScalableObject, scalableObjectGeneration *int64, scalableObjectKind, scalableObjectNamespace, scalableObjectName string) (*cache.ScalersCache, error) {
 	h.scalerCachesLock.RLock()
+	cached, ok := h.scalerCaches[key]
+	h.scalerCachesLock.RUnlock()
 
-	if cache, ok := h.scalerCaches[key]; ok {
+	if ok && (cached.ScaledObject == nil || cached.MetricsRecorder.IsActive()) {
 		// generation was specified -> let's include it in the check as well
 		if scalableObjectGeneration != nil {
-			if cache.ScalableObjectGeneration == *scalableObjectGeneration {
-				h.scalerCachesLock.RUnlock()
-				return cache, nil
+			matches := cached.ScalableObjectGeneration == *scalableObjectGeneration
+			if obj, ok := scalableObject.(*kedav1alpha1.ScaledObject); ok && cached.ScaledObject != nil {
+				matches = matches && cached.MetricsRecorder.Matches(obj)
+			}
+			if matches {
+				return cached, nil
 			}
 		} else {
-			h.scalerCachesLock.RUnlock()
-			return cache, nil
+			return cached, nil
 		}
 	}
-
-	h.scalerCachesLock.RUnlock()
 
 	if scalableObject == nil {
 		switch scalableObjectKind {
@@ -591,6 +597,10 @@ func (h *scaleHandler) performGetScalersCache(ctx context.Context, key string, s
 		return nil, err
 	}
 
+	var metricsRecorder metricscollector.ScaledObjectMetrics
+	if obj, ok := scalableObject.(*kedav1alpha1.ScaledObject); ok {
+		metricsRecorder = metricscollector.ForScaledObject(obj)
+	}
 	podTemplateSpec, containerName, err := resolver.ResolveScaleTargetPodSpec(ctx, h.client, scalableObject)
 	if err != nil {
 		return nil, err
@@ -626,23 +636,31 @@ func (h *scaleHandler) performGetScalersCache(ctx context.Context, key string, s
 			newCache.CompiledFormula = program
 		}
 		newCache.ScaledObject = obj
-		newCache.MetricsRecorder = metricscollector.ForScaledObject(obj)
+		newCache.MetricsRecorder = metricsRecorder
 	default:
 	}
 
-	h.scalerCachesLock.Lock()
-	defer h.scalerCachesLock.Unlock()
-
-	if oldCache, ok := h.scalerCaches[key]; ok {
-		// Scalers Close() could be impacted by timeouts, blocking the mutex
-		// until the timeout happens. Instead of locking the mutex, we take
-		// the old cache item and we close it in another goroutine, not locking
-		// the cache: https://github.com/kedacore/keda/issues/5083
-		go oldCache.Close(ctx)
+	publish := func() {
+		h.scalerCachesLock.Lock()
+		defer h.scalerCachesLock.Unlock()
+		if oldCache, ok := h.scalerCaches[key]; ok {
+			// Scalers Close() could be impacted by timeouts, blocking the mutex
+			// until the timeout happens. Instead of locking the mutex, we take
+			// the old cache item and we close it in another goroutine, not locking
+			// the cache: https://github.com/kedacore/keda/issues/5083
+			go oldCache.Close(ctx)
+		}
+		h.scalerCaches[key] = newCache
 	}
-
-	h.scalerCaches[key] = newCache
-	return h.scalerCaches[key], nil
+	if newCache.ScaledObject != nil {
+		if !newCache.MetricsRecorder.Activate(publish) {
+			go newCache.Close(ctx)
+			return nil, cache.ErrCacheClosed
+		}
+	} else {
+		publish()
+	}
+	return newCache, nil
 }
 
 // ClearScalersCache invalidates the scalers cache for the input scalableObject.
