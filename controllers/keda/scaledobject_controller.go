@@ -52,6 +52,7 @@ import (
 	"github.com/kedacore/keda/v2/pkg/fallback"
 	"github.com/kedacore/keda/v2/pkg/k8s"
 	"github.com/kedacore/keda/v2/pkg/metricscollector"
+	"github.com/kedacore/keda/v2/pkg/scalers/scalersconfig"
 	"github.com/kedacore/keda/v2/pkg/scaling"
 	kedastatus "github.com/kedacore/keda/v2/pkg/status"
 	"github.com/kedacore/keda/v2/pkg/util"
@@ -699,7 +700,7 @@ func (r *ScaledObjectReconciler) scaledObjectGenerationChanged(logger logr.Logge
 func (r *ScaledObjectReconciler) updatePromMetrics(scaledObject *kedav1alpha1.ScaledObject, namespacedName string) {
 	hasExternalScaler := false
 	for _, trigger := range scaledObject.Spec.Triggers {
-		if trigger.Type == "external" || trigger.Type == "external-push" {
+		if trigger.Type == scalersconfig.ExternalScalerType || trigger.Type == scalersconfig.ExternalPushScalerType {
 			hasExternalScaler = true
 			break
 		}
