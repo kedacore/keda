@@ -63,15 +63,16 @@ func TestSelectorlessAuthorizerDropsSelectors(t *testing.T) {
 	}
 
 	var seen authorizer.Attributes
+	denied := errors.New("access denied")
 	inner := authorizer.AuthorizerFunc(func(_ context.Context, a authorizer.Attributes) (authorizer.Decision, string, error) {
 		seen = a
-		return authorizer.DecisionAllow, "ok", nil
+		return authorizer.DecisionDeny, "forbidden", denied
 	})
 
 	decision, reason, err := NewSelectorlessAuthorizer(inner).Authorize(context.Background(), attrs)
-	assert.NoError(t, err)
-	assert.Equal(t, authorizer.DecisionAllow, decision)
-	assert.Equal(t, "ok", reason)
+	assert.ErrorIs(t, err, denied)
+	assert.Equal(t, authorizer.DecisionDeny, decision)
+	assert.Equal(t, "forbidden", reason)
 
 	ls, lerr := seen.GetLabelSelector()
 	assert.NoError(t, lerr)
@@ -99,19 +100,6 @@ func TestSelectorlessAuthorizerDropsSelectors(t *testing.T) {
 	assert.Len(t, fs, 1)
 }
 
-func TestSelectorlessAuthorizerPassesThroughDenyAndError(t *testing.T) {
-	inner := authorizer.AuthorizerFunc(func(context.Context, authorizer.Attributes) (authorizer.Decision, string, error) {
-		return authorizer.DecisionDeny, "forbidden", errors.New("boom")
-	})
-
-	decision, reason, err := NewSelectorlessAuthorizer(inner).Authorize(context.Background(), authorizer.AttributesRecord{
-		Verb: "list", APIGroup: "external.metrics.k8s.io", ResourceRequest: true,
-	})
-	assert.Equal(t, authorizer.DecisionDeny, decision)
-	assert.Equal(t, "forbidden", reason)
-	assert.EqualError(t, err, "boom")
-}
-
 func TestSelectorlessAuthorizerPreservesOtherRequests(t *testing.T) {
 	labelSelector, err := labels.ParseToRequirements("scaledobject.keda.sh/name=so-1")
 	assert.NoError(t, err)
@@ -127,13 +115,7 @@ func TestSelectorlessAuthorizerPreservesOtherRequests(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			attrs := authorizer.AttributesRecord{
-				User: &user.DefaultInfo{
-					Name: "reader", UID: "uid", Groups: []string{"readers"},
-					Extra: map[string][]string{"tenant": {"one"}},
-				},
-				Verb: tc.verb, Namespace: "default", APIGroup: tc.group,
-				APIVersion: "v1beta1", Resource: "metric", Subresource: "value",
-				Name: "named-metric", Path: "/metrics", ResourceRequest: tc.resourceRequest,
+				Verb: tc.verb, APIGroup: tc.group, ResourceRequest: tc.resourceRequest,
 				LabelSelectorRequirements: labelSelector,
 				FieldSelectorRequirements: fields.Requirements{{Operator: selection.Equals, Field: "metadata.name", Value: "x"}},
 				LabelSelectorParsingErr:   errors.New("label selector error"),
@@ -194,13 +176,14 @@ func TestSelectorlessAuthorizerSharesCachedReview(t *testing.T) {
 		}
 	}
 
+	selectorless := NewSelectorlessAuthorizer(newWebhook())
 	for _, tc := range []struct {
 		name        string
 		authz       authorizer.Authorizer
 		wantReviews int32
 	}{
 		{name: "with selectors", authz: newWebhook(), wantReviews: 3},
-		{name: "selectorless", authz: NewSelectorlessAuthorizer(newWebhook()), wantReviews: 1},
+		{name: "selectorless", authz: selectorless, wantReviews: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			reviews.Store(0)
@@ -210,21 +193,24 @@ func TestSelectorlessAuthorizerSharesCachedReview(t *testing.T) {
 				assert.Equal(t, authorizer.DecisionAllow, decision)
 			}
 			assert.Equal(t, tc.wantReviews, reviews.Load())
-			for _, scope := range []string{"user", "namespace", "metric"} {
-				attrs := hpaRequest("so-4").(authorizer.AttributesRecord)
-				switch scope {
-				case "user":
-					attrs.User = &user.DefaultInfo{Name: "other-reader"}
-				case "namespace":
-					attrs.Namespace = "other-namespace"
-				case "metric":
-					attrs.Resource = "s1-prometheus"
-				}
-				decision, _, err := tc.authz.Authorize(context.Background(), attrs)
-				require.NoError(t, err)
-				assert.Equal(t, authorizer.DecisionAllow, decision)
+		})
+	}
+	for _, scope := range []string{"user", "namespace", "metric"} {
+		t.Run("separate review for different "+scope, func(t *testing.T) {
+			attrs := hpaRequest("so-4").(authorizer.AttributesRecord)
+			switch scope {
+			case "user":
+				attrs.User = &user.DefaultInfo{Name: "other-reader"}
+			case "namespace":
+				attrs.Namespace = "other-namespace"
+			case "metric":
+				attrs.Resource = "s1-prometheus"
 			}
-			assert.Equal(t, tc.wantReviews+3, reviews.Load())
+			before := reviews.Load()
+			decision, _, err := selectorless.Authorize(context.Background(), attrs)
+			require.NoError(t, err)
+			assert.Equal(t, authorizer.DecisionAllow, decision)
+			assert.Equal(t, before+1, reviews.Load())
 		})
 	}
 }

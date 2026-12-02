@@ -18,7 +18,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -38,7 +37,6 @@ func TestConfigureMetricsAuthorization(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			called := false
-			denied := errors.New("access denied")
 			config := &genericapiserver.Config{}
 			config.Authorization.Authorizer = authorizer.AuthorizerFunc(func(_ context.Context, attrs authorizer.Attributes) (authorizer.Decision, string, error) {
 				called = true
@@ -49,17 +47,15 @@ func TestConfigureMetricsAuthorization(t *testing.T) {
 				} else {
 					assert.Equal(t, labels.Requirements(requirements), got)
 				}
-				return authorizer.DecisionDeny, "forbidden", denied
+				return authorizer.DecisionAllow, "", nil
 			})
 			configureMetricsAuthorization(config, ignoreSelectors)
-			decision, reason, err := config.Authorization.Authorizer.Authorize(context.Background(), authorizer.AttributesRecord{
+			_, _, err := config.Authorization.Authorizer.Authorize(context.Background(), authorizer.AttributesRecord{
 				Verb: "list", APIGroup: "external.metrics.k8s.io", ResourceRequest: true,
 				LabelSelectorRequirements: requirements,
 			})
 			assert.True(t, called)
-			assert.Equal(t, authorizer.DecisionDeny, decision)
-			assert.Equal(t, "forbidden", reason)
-			assert.ErrorIs(t, err, denied)
+			assert.NoError(t, err)
 		})
 	}
 }
