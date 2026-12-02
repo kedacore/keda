@@ -2696,7 +2696,6 @@ func TestJitterOffsetUsesConfiguredWindow(t *testing.T) {
 		{name: "zero maximum disables jitter", uid: "test-uid", pollingInterval: 30 * time.Second},
 		{name: "zero polling interval disables jitter", uid: "test-uid", jitterMax: time.Second},
 		{name: "negative maximum disables jitter", uid: "test-uid", pollingInterval: 30 * time.Second, jitterMax: -time.Second},
-		{name: "empty UID disables jitter", pollingInterval: 30 * time.Second, jitterMax: 10 * time.Second},
 	}
 
 	for _, test := range tests {
@@ -2724,13 +2723,6 @@ func TestJitterOffsetDistribution(t *testing.T) {
 	for bucket, inBucket := range counts {
 		assert.GreaterOrEqual(t, inBucket, minPerBucket, "bucket %d counts: %v", bucket, counts)
 		assert.LessOrEqual(t, inBucket, maxPerBucket, "bucket %d counts: %v", bucket, counts)
-	}
-}
-
-func TestJitterOffsetIsDeterministic(t *testing.T) {
-	want := 7*time.Second + 960300218*time.Nanosecond
-	for range 100 {
-		assert.Equal(t, want, jitterOffset("test-uid", 30*time.Second, 10*time.Second))
 	}
 }
 

@@ -131,9 +131,9 @@ func NewScaleHandler(client client.Client, scaleClient k8s.ScalesGetter, reconci
 
 // jitterOffset returns the delay before the first poll of a scale loop: a stable value in
 // [0, min(pollingInterval, jitterMax)) derived from the UID of the object. It returns zero when
-// jitter is disabled (jitterMax <= 0) or the UID or pollingInterval is unusable.
+// jitter is disabled (jitterMax <= 0) or pollingInterval <= 0.
 func jitterOffset(uid types.UID, pollingInterval, jitterMax time.Duration) time.Duration {
-	if uid == "" || pollingInterval <= 0 || jitterMax <= 0 {
+	if pollingInterval <= 0 || jitterMax <= 0 {
 		return 0
 	}
 	window := min(pollingInterval, jitterMax)
