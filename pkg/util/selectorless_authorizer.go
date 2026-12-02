@@ -24,14 +24,10 @@ import (
 	"k8s.io/apiserver/pkg/authorization/authorizer"
 )
 
-// NewSelectorlessAuthorizer wraps inner so that it authorizes requests
-// without their label and field selectors. Every HPA's external-metrics request carries its own selector
-// (scaledobject.keda.sh/name=<so>), and the delegated authorizer puts the
-// selector into its SubjectAccessReview and its cache key, so each HPA misses
-// the cache and costs a SubjectAccessReview. Those go through a client capped
-// at 200 QPS, which then caps the whole cluster at ~200 metric reads/s per
-// metrics-server pod. RBAC ignores selectors, so dropping them leaves the
-// decision unchanged and lets one cached review serve every HPA.
+// NewSelectorlessAuthorizer omits label and field selectors when authorizing
+// external-metric list requests, allowing HPAs to share cached access reviews.
+// Only use this with authorization policies that do not depend on selectors.
+// Request selectors still reach the metrics provider for filtering.
 func NewSelectorlessAuthorizer(inner authorizer.Authorizer) authorizer.Authorizer {
 	return selectorlessAuthorizer{inner}
 }
@@ -41,6 +37,9 @@ type selectorlessAuthorizer struct {
 }
 
 func (a selectorlessAuthorizer) Authorize(ctx context.Context, attrs authorizer.Attributes) (authorizer.Decision, string, error) {
+	if !attrs.IsResourceRequest() || attrs.GetAPIGroup() != "external.metrics.k8s.io" || attrs.GetVerb() != "list" {
+		return a.Authorizer.Authorize(ctx, attrs)
+	}
 	return a.Authorizer.Authorize(ctx, selectorlessAttributes{attrs})
 }
 

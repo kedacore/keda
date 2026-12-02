@@ -30,6 +30,7 @@ import (
 	"google.golang.org/grpc/connectivity"
 	appsv1 "k8s.io/api/apps/v1"
 	apimetrics "k8s.io/apiserver/pkg/endpoints/metrics"
+	genericapiserver "k8s.io/apiserver/pkg/server"
 	"k8s.io/apiserver/pkg/server/healthz"
 	"k8s.io/client-go/kubernetes/scheme"
 	kubemetrics "k8s.io/component-base/metrics"
@@ -60,16 +61,17 @@ type Adapter struct {
 var setupLog = ctrl.Log.WithName("keda_metrics_adapter")
 
 var (
-	adapterClientRequestQPS     float32
-	adapterClientRequestBurst   int
-	metricsAPIServerPort        int
-	disableCompression          bool
-	metricsServiceAddr          string
-	profilingAddr               string
-	metricsServiceGRPCAuthority string
-	logToSTDerr                 bool
-	verbosityLevel              int
-	stdErrThreshold             string
+	adapterClientRequestQPS      float32
+	adapterClientRequestBurst    int
+	metricsAPIServerPort         int
+	disableCompression           bool
+	authorizationIgnoreSelectors bool
+	metricsServiceAddr           string
+	profilingAddr                string
+	metricsServiceGRPCAuthority  string
+	logToSTDerr                  bool
+	verbosityLevel               int
+	stdErrThreshold              string
 )
 
 func (a *Adapter) makeProvider(ctx context.Context) (provider.ExternalMetricsProvider, *metricsservice.GrpcClient, error) {
@@ -245,6 +247,7 @@ func main() {
 	cmd.Flags().Float32Var(&adapterClientRequestQPS, "kube-api-qps", 20.0, "Set the QPS rate for throttling requests sent to the apiserver")
 	cmd.Flags().IntVar(&adapterClientRequestBurst, "kube-api-burst", 30, "Set the burst for throttling requests sent to the apiserver")
 	cmd.Flags().BoolVar(&disableCompression, "disable-compression", true, "Disable response compression for k8s restAPI in client-go. ")
+	cmd.Flags().BoolVar(&authorizationIgnoreSelectors, "authorization-ignore-selectors", false, "Omit label and field selectors from external-metric authorization reviews. Only enable when authorization policies do not depend on selectors.")
 
 	// legacy klogr flags handled for backwards compatibility. Default set to -1 so it doesn't override values set via zap options
 	cmd.Flags().IntVar(&verbosityLevel, "v", -1, "Logging level for Metrics Server. (DEPRECATED)")
@@ -314,6 +317,13 @@ func main() {
 	}
 	cmd.WithExternalMetrics(kedaProvider)
 
+	config, err := cmd.Config()
+	if err != nil {
+		setupLog.Error(err, "building adapter server config")
+		return
+	}
+	configureMetricsAuthorization(config.GenericConfig, authorizationIgnoreSelectors)
+
 	// Register a readiness check that reflects the state of the gRPC connection
 	// to the KEDA metrics service (keda-operator). Without it the adapter keeps
 	// reporting Ready even when this connection is down, so the APIService keeps
@@ -324,21 +334,19 @@ func main() {
 		return
 	}
 
-	config, err := cmd.Config()
-	if err != nil {
-		setupLog.Error(err, "building adapter server config")
-		return
-	}
-	if config.GenericConfig.Authorization.Authorizer != nil {
-		config.GenericConfig.Authorization.Authorizer = kedautil.NewSelectorlessAuthorizer(config.GenericConfig.Authorization.Authorizer)
-	}
-
 	setupLog.Info(cmd.Message)
 
 	RunMetricsServer(ctx)
 
 	if err = cmd.Run(ctx); err != nil {
 		return
+	}
+}
+
+// configureMetricsAuthorization must run before Server captures the authorizer.
+func configureMetricsAuthorization(config *genericapiserver.Config, ignoreSelectors bool) {
+	if ignoreSelectors && config.Authorization.Authorizer != nil {
+		config.Authorization.Authorizer = kedautil.NewSelectorlessAuthorizer(config.Authorization.Authorizer)
 	}
 }
 

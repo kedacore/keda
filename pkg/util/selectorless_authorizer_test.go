@@ -22,11 +22,12 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/atomic"
 	authorizationv1 "k8s.io/api/authorization/v1"
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/labels"
@@ -41,13 +42,21 @@ import (
 
 func TestSelectorlessAuthorizerDropsSelectors(t *testing.T) {
 	req, err := labels.NewRequirement("scaledobject.keda.sh/name", selection.Equals, []string{"so-1"})
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	attrs := authorizer.AttributesRecord{
-		User:                      &user.DefaultInfo{Name: "system:serviceaccount:kube-system:horizontal-pod-autoscaler"},
+		User: &user.DefaultInfo{
+			Name: "system:serviceaccount:kube-system:horizontal-pod-autoscaler",
+			UID:  "hpa-uid", Groups: []string{"system:serviceaccounts"},
+			Extra: map[string][]string{"tenant": {"one"}},
+		},
 		Verb:                      "list",
 		Namespace:                 "default",
 		APIGroup:                  "external.metrics.k8s.io",
+		APIVersion:                "v1beta1",
 		Resource:                  "s0-prometheus",
+		Subresource:               "value",
+		Name:                      "named-metric",
+		Path:                      "/apis/external.metrics.k8s.io/v1beta1/namespaces/default/s0-prometheus",
 		ResourceRequest:           true,
 		LabelSelectorRequirements: labels.Requirements{*req},
 		FieldSelectorRequirements: fields.Requirements{{Operator: selection.Equals, Field: "metadata.name", Value: "x"}},
@@ -59,7 +68,7 @@ func TestSelectorlessAuthorizerDropsSelectors(t *testing.T) {
 		return authorizer.DecisionAllow, "ok", nil
 	})
 
-	decision, reason, err := selectorlessAuthorizer{inner}.Authorize(context.Background(), attrs)
+	decision, reason, err := NewSelectorlessAuthorizer(inner).Authorize(context.Background(), attrs)
 	assert.NoError(t, err)
 	assert.Equal(t, authorizer.DecisionAllow, decision)
 	assert.Equal(t, "ok", reason)
@@ -74,7 +83,20 @@ func TestSelectorlessAuthorizerDropsSelectors(t *testing.T) {
 	assert.Equal(t, "list", seen.GetVerb())
 	assert.Equal(t, "default", seen.GetNamespace())
 	assert.Equal(t, "s0-prometheus", seen.GetResource())
-	assert.Equal(t, attrs.User.GetName(), seen.GetUser().GetName())
+	assert.Equal(t, attrs.User, seen.GetUser())
+	assert.Equal(t, attrs.APIGroup, seen.GetAPIGroup())
+	assert.Equal(t, attrs.APIVersion, seen.GetAPIVersion())
+	assert.Equal(t, attrs.Subresource, seen.GetSubresource())
+	assert.Equal(t, attrs.Name, seen.GetName())
+	assert.Equal(t, attrs.Path, seen.GetPath())
+	assert.True(t, seen.IsResourceRequest())
+	assert.True(t, seen.IsReadOnly())
+	ls, err = attrs.GetLabelSelector()
+	assert.NoError(t, err)
+	assert.Len(t, ls, 1)
+	fs, err = attrs.GetFieldSelector()
+	assert.NoError(t, err)
+	assert.Len(t, fs, 1)
 }
 
 func TestSelectorlessAuthorizerPassesThroughDenyAndError(t *testing.T) {
@@ -82,10 +104,56 @@ func TestSelectorlessAuthorizerPassesThroughDenyAndError(t *testing.T) {
 		return authorizer.DecisionDeny, "forbidden", errors.New("boom")
 	})
 
-	decision, reason, err := selectorlessAuthorizer{inner}.Authorize(context.Background(), authorizer.AttributesRecord{Verb: "list"})
+	decision, reason, err := NewSelectorlessAuthorizer(inner).Authorize(context.Background(), authorizer.AttributesRecord{
+		Verb: "list", APIGroup: "external.metrics.k8s.io", ResourceRequest: true,
+	})
 	assert.Equal(t, authorizer.DecisionDeny, decision)
 	assert.Equal(t, "forbidden", reason)
 	assert.EqualError(t, err, "boom")
+}
+
+func TestSelectorlessAuthorizerPreservesOtherRequests(t *testing.T) {
+	labelSelector, err := labels.ParseToRequirements("scaledobject.keda.sh/name=so-1")
+	assert.NoError(t, err)
+	for _, tc := range []struct {
+		name            string
+		group           string
+		verb            string
+		resourceRequest bool
+	}{
+		{name: "other API group", group: "apps", verb: "list", resourceRequest: true},
+		{name: "other verb", group: "external.metrics.k8s.io", verb: "get", resourceRequest: true},
+		{name: "non-resource request", group: "external.metrics.k8s.io", verb: "list"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			attrs := authorizer.AttributesRecord{
+				User: &user.DefaultInfo{
+					Name: "reader", UID: "uid", Groups: []string{"readers"},
+					Extra: map[string][]string{"tenant": {"one"}},
+				},
+				Verb: tc.verb, Namespace: "default", APIGroup: tc.group,
+				APIVersion: "v1beta1", Resource: "metric", Subresource: "value",
+				Name: "named-metric", Path: "/metrics", ResourceRequest: tc.resourceRequest,
+				LabelSelectorRequirements: labelSelector,
+				FieldSelectorRequirements: fields.Requirements{{Operator: selection.Equals, Field: "metadata.name", Value: "x"}},
+				LabelSelectorParsingErr:   errors.New("label selector error"),
+				FieldSelectorParsingErr:   errors.New("field selector error"),
+			}
+			inner := authorizer.AuthorizerFunc(func(_ context.Context, got authorizer.Attributes) (authorizer.Decision, string, error) {
+				labelRequirements, labelErr := got.GetLabelSelector()
+				assert.Equal(t, attrs.LabelSelectorRequirements, labelRequirements)
+				assert.ErrorIs(t, labelErr, attrs.LabelSelectorParsingErr)
+				fieldRequirements, fieldErr := got.GetFieldSelector()
+				assert.Equal(t, attrs.FieldSelectorRequirements, fieldRequirements)
+				assert.ErrorIs(t, fieldErr, attrs.FieldSelectorParsingErr)
+				return authorizer.DecisionNoOpinion, "unchanged", nil
+			})
+			decision, reason, err := NewSelectorlessAuthorizer(inner).Authorize(context.Background(), attrs)
+			assert.NoError(t, err)
+			assert.Equal(t, authorizer.DecisionNoOpinion, decision)
+			assert.Equal(t, "unchanged", reason)
+		})
+	}
 }
 
 // With the real webhook authorizer (cache on, selectors in the review), HPAs
@@ -97,22 +165,24 @@ func TestSelectorlessAuthorizerSharesCachedReview(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		reviews.Add(1)
 		var sar authorizationv1.SubjectAccessReview
-		_ = json.NewDecoder(r.Body).Decode(&sar)
+		if !assert.NoError(t, json.NewDecoder(r.Body).Decode(&sar)) {
+			return
+		}
 		sar.Status = authorizationv1.SubjectAccessReviewStatus{Allowed: true}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(sar)
+		assert.NoError(t, json.NewEncoder(w).Encode(sar))
 	}))
 	defer srv.Close()
 
 	newWebhook := func() authorizer.Authorizer {
 		a, err := webhook.New(&rest.Config{Host: srv.URL}, "v1", time.Minute, time.Minute,
 			wait.Backoff{Steps: 1}, authorizer.DecisionDeny, nil, "test", webhookmetrics.NoopAuthorizerMetrics{}, nil)
-		assert.NoError(t, err)
+		require.NoError(t, err)
 		return a
 	}
 	hpaRequest := func(so string) authorizer.Attributes {
 		req, err := labels.NewRequirement("scaledobject.keda.sh/name", selection.Equals, []string{so})
-		assert.NoError(t, err)
+		require.NoError(t, err)
 		return authorizer.AttributesRecord{
 			User:                      &user.DefaultInfo{Name: "system:serviceaccount:kube-system:horizontal-pod-autoscaler"},
 			Verb:                      "list",
@@ -130,7 +200,7 @@ func TestSelectorlessAuthorizerSharesCachedReview(t *testing.T) {
 		wantReviews int32
 	}{
 		{name: "with selectors", authz: newWebhook(), wantReviews: 3},
-		{name: "selectorless", authz: selectorlessAuthorizer{newWebhook()}, wantReviews: 1},
+		{name: "selectorless", authz: NewSelectorlessAuthorizer(newWebhook()), wantReviews: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			reviews.Store(0)
@@ -140,6 +210,21 @@ func TestSelectorlessAuthorizerSharesCachedReview(t *testing.T) {
 				assert.Equal(t, authorizer.DecisionAllow, decision)
 			}
 			assert.Equal(t, tc.wantReviews, reviews.Load())
+			for _, scope := range []string{"user", "namespace", "metric"} {
+				attrs := hpaRequest("so-4").(authorizer.AttributesRecord)
+				switch scope {
+				case "user":
+					attrs.User = &user.DefaultInfo{Name: "other-reader"}
+				case "namespace":
+					attrs.Namespace = "other-namespace"
+				case "metric":
+					attrs.Resource = "s1-prometheus"
+				}
+				decision, _, err := tc.authz.Authorize(context.Background(), attrs)
+				require.NoError(t, err)
+				assert.Equal(t, authorizer.DecisionAllow, decision)
+			}
+			assert.Equal(t, tc.wantReviews+3, reviews.Load())
 		})
 	}
 }
