@@ -485,6 +485,14 @@ func (h *scaleHandler) checkScalers(ctx context.Context, scalableObject kedav1al
 		fallbackStatus := obj.Status.Conditions.GetFallbackCondition().Status
 		isActive, isError, metricsRecords, activeTriggers, isFallbackActive, err := h.getScaledObjectState(ctx, obj)
 		if err != nil {
+			if errors.Is(err, cache.ErrCacheClosed) {
+				// The scalers cache was closed while its state was being
+				// collected (e.g. the ScaledObject is being deleted), so this
+				// tick has no usable state. Skip it quietly instead of
+				// logging an error, matching the ScaledJob and HPA paths.
+				log.V(1).Info("discarding scale decision, scalers cache is closed", "scaledObject.Namespace", obj.Namespace, "scaledObject.Name", obj.Name)
+				return
+			}
 			log.Error(err, "error getting state of scaledObject", "scaledObject.Namespace", obj.Namespace, "scaledObject.Name", obj.Name)
 			return
 		}
@@ -978,7 +986,7 @@ func (h *scaleHandler) getScaledObjectState(ctx context.Context, scaledObject *k
 	// no matter if any scaler raises error or is active
 	allScalers, scalerConfigs := scalersCache.GetScalers()
 	if len(allScalers) == 0 {
-		return false, true, map[string]metricscache.MetricsRecord{}, []string{}, false, fmt.Errorf("no scalers found in scalers cache for ScaledObject %s/%s", scaledObject.Namespace, scaledObject.Name)
+		return false, true, map[string]metricscache.MetricsRecord{}, []string{}, false, fmt.Errorf("no scalers found in scalers cache for ScaledObject %s/%s: %w", scaledObject.Namespace, scaledObject.Name, cache.ErrCacheClosed)
 	}
 	results := make(chan scalerState, len(allScalers))
 	wg := sync.WaitGroup{}
@@ -1017,7 +1025,11 @@ func (h *scaleHandler) getScaledObjectState(ctx context.Context, scaledObject *k
 		maps.Copy(metricTriggerPairList, result.Pairs)
 		maps.Copy(metricsRecord, result.Records)
 
-		metricscollector.RecordScaledObjectError(scaledObject.Namespace, scaledObject.Name, result.Err)
+		// A closed cache is not a scaler error: the ScaledObject is going
+		// away, so don't count it towards scaled_object_errors.
+		if !errors.Is(result.Err, cache.ErrCacheClosed) {
+			metricscollector.RecordScaledObjectError(scaledObject.Namespace, scaledObject.Name, result.Err)
+		}
 	}
 
 	if cacheClosed {

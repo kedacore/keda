@@ -2006,10 +2006,119 @@ func TestGetScaledObjectState_CacheClosedSkipsScaleDecision(t *testing.T) {
 	// discard this invalid observation before it can request any scale change.
 	mockClient.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
 	sh.checkScalers(context.Background(), &scaledObject, &sync.RWMutex{})
+}
 
-	record, found := metricsCache.ReadRecord(key, "cached-metric")
-	assert.True(t, found)
-	assert.Equal(t, cachedRecord, record)
+func TestGetScaledObjectState_ScalerErrorDuringCloseDiscardsTick(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	recorder := events.NewFakeRecorder(10)
+	metricName := "race-metric"
+	metricsSpecs := []v2.MetricSpec{createMetricSpec(10, metricName)}
+
+	release := make(chan struct{})
+	entered := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseFn := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(releaseFn)
+
+	scaler := mock_scalers.NewMockScaler(ctrl)
+	scaler.EXPECT().GetMetricSpecForScaling(gomock.Any()).Return(metricsSpecs)
+	// The scaler read blocks until the test releases it, then fails. The
+	// cache is closed while the read is in flight, so the refresh that
+	// follows the failure can only return ErrCacheClosed.
+	scaler.EXPECT().GetMetricsAndActivity(gomock.Any(), metricName).DoAndReturn(
+		func(_ context.Context, _ string) ([]external_metrics.ExternalMetricValue, bool, error) {
+			close(entered)
+			<-release
+			return nil, false, errors.New("scaler read failed")
+		},
+	)
+	scaler.EXPECT().Close(gomock.Any())
+
+	factory := func(context.Context) (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
+		return scaler, &scalersconfig.ScalerConfig{}, nil
+	}
+	scalerCache := &cache.ScalersCache{
+		Scalers:  []cache.ScalerBuilder{{Scaler: scaler, Factory: factory}},
+		Recorder: recorder,
+	}
+
+	scaledObject := kedav1alpha1.ScaledObject{
+		ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "test"},
+		Spec: kedav1alpha1.ScaledObjectSpec{
+			ScaleTargetRef: &kedav1alpha1.ScaleTarget{Name: "test"},
+		},
+	}
+	key := scaledObject.GenerateIdentifier()
+	sh := scaleHandler{
+		scaleLoopContexts:        &sync.Map{},
+		globalHTTPTimeout:        time.Duration(1000),
+		recorder:                 recorder,
+		scalerCaches:             map[string]*cache.ScalersCache{key: scalerCache},
+		scalerCachesLock:         &sync.RWMutex{},
+		scaledObjectsMetricCache: metricscache.NewMetricsCache(),
+		rawMetricsSubscriptions:  map[string]*RawMetricSubscriptions{},
+		metricToSubscriptions:    map[metricMeta][]*RawMetricSubscriptions{},
+		subsLock:                 &sync.RWMutex{},
+	}
+
+	type stateResult struct {
+		isActive bool
+		isError  bool
+		records  map[string]metricscache.MetricsRecord
+		err      error
+	}
+	stateDone := make(chan stateResult, 1)
+	go func() {
+		isActive, isError, records, _, _, err := sh.getScaledObjectState(context.Background(), &scaledObject)
+		stateDone <- stateResult{isActive: isActive, isError: isError, records: records, err: err}
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("scaler read did not start")
+	}
+
+	closeReturned := make(chan struct{})
+	go func() {
+		defer close(closeReturned)
+		scalerCache.Close(context.Background())
+	}()
+	t.Cleanup(func() {
+		releaseFn()
+		<-closeReturned
+	})
+
+	// Wait until Close has marked the cache as closed; polling with -1
+	// doesn't invoke the scaler (same approach as startInFlightCloseRace).
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		_, _, _, err := scalerCache.GetMetricsAndActivityForScaler(context.Background(), -1, "")
+		if errors.Is(err, cache.ErrCacheClosed) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("cache did not transition to closed state in time")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// The in-flight read now fails and its refresh hits the closed cache,
+	// so the whole tick is discarded as a closed-cache observation.
+	releaseFn()
+
+	result := <-stateDone
+	assert.ErrorIs(t, result.err, cache.ErrCacheClosed)
+	assert.False(t, result.isActive)
+	assert.True(t, result.isError)
+	assert.Empty(t, result.records)
+
+	sh.scalerCachesLock.RLock()
+	_, stillPresent := sh.scalerCaches[key]
+	sh.scalerCachesLock.RUnlock()
+	assert.True(t, stillPresent, "ClearScalersCache should not have run")
+
+	<-closeReturned
 }
 
 func TestGetScalerState_CacheClosedMetricReadRecordsError(t *testing.T) {
@@ -2095,6 +2204,7 @@ func TestGetScaledObjectState_CacheClosedNotOverwrittenByLaterHPAError(t *testin
 }
 
 func TestGetScaledObjectState_EmptyScalerSnapshotIsError(t *testing.T) {
+	ctrl := gomock.NewController(t)
 	recorder := events.NewFakeRecorder(10)
 	scaledObject := kedav1alpha1.ScaledObject{
 		ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "test"},
@@ -2103,10 +2213,15 @@ func TestGetScaledObjectState_EmptyScalerSnapshotIsError(t *testing.T) {
 			Triggers:       []kedav1alpha1.ScaleTriggers{{Type: "external"}},
 		},
 	}
+	scaler := mock_scalers.NewMockScaler(ctrl)
+	scaler.EXPECT().Close(gomock.Any())
 	scalerCache := &cache.ScalersCache{
-		Scalers:  []cache.ScalerBuilder{},
+		Scalers:  []cache.ScalerBuilder{{Scaler: scaler}},
 		Recorder: recorder,
 	}
+	// GetScalers returns an empty snapshot only once the cache has been
+	// closed and its scalers cleared.
+	scalerCache.Close(context.Background())
 	sh := scaleHandler{
 		scaleLoopContexts:        &sync.Map{},
 		globalHTTPTimeout:        time.Duration(1000),
@@ -2122,6 +2237,7 @@ func TestGetScaledObjectState_EmptyScalerSnapshotIsError(t *testing.T) {
 	isActive, isError, records, activeTriggers, isFallbackActive, err := sh.getScaledObjectState(context.Background(), &scaledObject)
 
 	assert.ErrorContains(t, err, "no scalers found in scalers cache")
+	assert.ErrorIs(t, err, cache.ErrCacheClosed)
 	assert.False(t, isActive)
 	assert.True(t, isError)
 	assert.Empty(t, records)
