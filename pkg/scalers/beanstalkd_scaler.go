@@ -94,8 +94,6 @@ func parseBeanstalkdMetadata(config *scalersconfig.ScalerConfig) (*BeanstalkdMet
 }
 
 func (s *BeanstalkdScaler) getTubeStats(ctx context.Context) (*tubeStats, error) {
-	// Buffered, and the goroutine sends exactly once: if the select below has
-	// already returned (on an error or ctx.Done), the send must not block forever.
 	errCh := make(chan error, 1)
 	statsCh := make(chan *tubeStats, 1)
 
