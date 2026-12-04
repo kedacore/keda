@@ -327,7 +327,7 @@ func TestParseOpenstackSwiftMetadataObjectLimit(t *testing.T) {
 				return
 			}
 			assert.NoError(t, err)
-			assert.Equal(t, tc.want, meta.objectLimit)
+			assert.Equal(t, tc.want, meta.ObjectLimit)
 		})
 	}
 }

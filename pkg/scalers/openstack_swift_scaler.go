@@ -3,7 +3,6 @@ package scalers
 import (
 	"context"
 	"fmt"
-	"strconv"
 	"strings"
 	"time"
 
@@ -27,7 +26,7 @@ type openstackSwiftMetadata struct {
 	ActivationObjectCount int64  `keda:"name=activationObjectCount, order=triggerMetadata, default=0"`
 	ObjectPrefix          string `keda:"name=objectPrefix,          order=triggerMetadata, optional"`
 	ObjectDelimiter       string `keda:"name=objectDelimiter,       order=triggerMetadata, optional"`
-	ObjectLimit           string `keda:"name=objectLimit,           order=triggerMetadata, optional"`
+	ObjectLimit           int    `keda:"name=objectLimit,           order=triggerMetadata, optional"`
 	HTTPClientTimeout     int    `keda:"name=timeout,               order=triggerMetadata, default=30"`
 	OnlyFiles             bool   `keda:"name=onlyFiles,             order=triggerMetadata, optional"`
 
@@ -41,11 +40,14 @@ type openstackSwiftMetadata struct {
 	RegionName          string `keda:"name=regionName,          order=authParams, optional"`
 
 	metricName   string
-	objectLimit  int
 	triggerIndex int
 }
 
 func (m *openstackSwiftMetadata) Validate() error {
+	if m.ObjectLimit < 0 {
+		return fmt.Errorf("objectLimit must be greater than or equal to zero")
+	}
+
 	if m.UserID != "" {
 		if m.Password == "" {
 			return fmt.Errorf("password must be specified when using userID")
@@ -150,14 +152,6 @@ func parseOpenstackSwiftMetadata(config *scalersconfig.ScalerConfig) (*openstack
 		return nil, err
 	}
 
-	if meta.ObjectLimit != "" {
-		limit, err := strconv.Atoi(meta.ObjectLimit)
-		if err != nil || limit < 0 {
-			return nil, fmt.Errorf("objectLimit must be a non-negative integer, got %q", meta.ObjectLimit)
-		}
-		meta.objectLimit = limit
-	}
-
 	var metricName string
 	if meta.ObjectPrefix != "" {
 		metricName = fmt.Sprintf("%s-%s", meta.ContainerName, meta.ObjectPrefix)
@@ -205,7 +199,7 @@ func (s *openstackSwiftScaler) getObjectCount(ctx context.Context) (int64, error
 
 	opts := objects.ListOpts{Prefix: meta.ObjectPrefix, Delimiter: meta.ObjectDelimiter}
 	if !meta.OnlyFiles {
-		opts.Limit = meta.objectLimit
+		opts.Limit = meta.ObjectLimit
 	}
 
 	var count int64
@@ -228,8 +222,8 @@ func (s *openstackSwiftScaler) getObjectCount(ctx context.Context) (int64, error
 		return 0, err
 	}
 
-	if meta.OnlyFiles && meta.objectLimit > 0 && count > int64(meta.objectLimit) {
-		count = int64(meta.objectLimit)
+	if meta.OnlyFiles && meta.ObjectLimit > 0 && count > int64(meta.ObjectLimit) {
+		count = int64(meta.ObjectLimit)
 	}
 	return count, nil
 }
