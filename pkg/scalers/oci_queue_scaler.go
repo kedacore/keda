@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 
 	"github.com/go-logr/logr"
+	"github.com/oracle/oci-go-sdk/v65/common"
+	ociqueue "github.com/oracle/oci-go-sdk/v65/queue"
 	v2 "k8s.io/api/autoscaling/v2"
 	"k8s.io/metrics/pkg/apis/external_metrics"
 
@@ -59,7 +62,7 @@ type ociQueueStatsClient interface {
 }
 
 // NewOCIQueueScaler creates a new ociQueueScaler
-func NewOCIQueueScaler(_ context.Context, config *scalersconfig.ScalerConfig) (Scaler, error) {
+func NewOCIQueueScaler(ctx context.Context, config *scalersconfig.ScalerConfig) (Scaler, error) {
 	metricType, err := GetMetricTargetType(config)
 	if err != nil {
 		return nil, fmt.Errorf("error getting scaler metric type: %w", err)
@@ -72,7 +75,7 @@ func NewOCIQueueScaler(_ context.Context, config *scalersconfig.ScalerConfig) (S
 		return nil, fmt.Errorf("error parsing OCI queue metadata: %w", err)
 	}
 
-	client, err := newOCIQueueStatsClient(meta)
+	client, err := newOCIQueueStatsClient(ctx, meta, config)
 	if err != nil {
 		return nil, fmt.Errorf("error creating OCI queue client: %w", err)
 	}
@@ -94,10 +97,101 @@ func parseOCIQueueMetadata(config *scalersconfig.ScalerConfig) (*ociQueueMetadat
 	return meta, nil
 }
 
+// ociQueueGetter abstracts the OCI Queue control plane call used to resolve the messages endpoint
+type ociQueueGetter interface {
+	GetQueue(ctx context.Context, request ociqueue.GetQueueRequest) (ociqueue.GetQueueResponse, error)
+}
+
+// ociQueueSDKClient implements ociQueueStatsClient on top of the OCI SDK
+type ociQueueSDKClient struct {
+	client     ociqueue.QueueClient
+	httpClient *http.Client
+}
+
 // newOCIQueueStatsClient creates the OCI Queue data plane client
-func newOCIQueueStatsClient(_ *ociQueueMetadata) (ociQueueStatsClient, error) {
-	// TODO: authenticate (API key) and resolve the messages endpoint
-	return nil, errors.New("not implemented")
+func newOCIQueueStatsClient(ctx context.Context, meta *ociQueueMetadata, config *scalersconfig.ScalerConfig) (ociQueueStatsClient, error) {
+	provider, err := ociutils.GetConfigurationProvider(meta.Region, config.PodIdentity, meta.CredentialsMetadata)
+	if err != nil {
+		return nil, err
+	}
+
+	httpClient := kedautil.CreateHTTPClient(config.GlobalHTTPTimeout, false)
+
+	endpoint := meta.MessagesEndpoint
+	if endpoint == "" {
+		adminClient, err := ociqueue.NewQueueAdminClientWithConfigurationProvider(provider)
+		if err != nil {
+			return nil, fmt.Errorf("error creating OCI queue admin client: %w", err)
+		}
+		ociutils.ConfigureClient(&adminClient.BaseClient, httpClient)
+
+		endpoint, err = resolveOCIQueueMessagesEndpoint(ctx, adminClient, meta.QueueID)
+		if err != nil {
+			httpClient.CloseIdleConnections()
+			return nil, err
+		}
+	}
+
+	client, err := newOCIQueueSDKClient(provider, endpoint, httpClient)
+	if err != nil {
+		httpClient.CloseIdleConnections()
+		return nil, err
+	}
+	return client, nil
+}
+
+func newOCIQueueSDKClient(provider common.ConfigurationProvider, endpoint string, httpClient *http.Client) (*ociQueueSDKClient, error) {
+	client, err := ociqueue.NewQueueClientWithConfigurationProvider(provider)
+	if err != nil {
+		return nil, fmt.Errorf("error creating OCI queue client: %w", err)
+	}
+	ociutils.ConfigureClient(&client.BaseClient, httpClient)
+	// The data plane API must be called on the queue specific messages endpoint
+	client.Host = endpoint
+
+	return &ociQueueSDKClient{client: client, httpClient: httpClient}, nil
+}
+
+// resolveOCIQueueMessagesEndpoint looks up the messages endpoint of the queue through the control plane API
+func resolveOCIQueueMessagesEndpoint(ctx context.Context, getter ociQueueGetter, queueID string) (string, error) {
+	resp, err := getter.GetQueue(ctx, ociqueue.GetQueueRequest{QueueId: common.String(queueID)})
+	if err != nil {
+		return "", fmt.Errorf("error resolving messages endpoint of OCI queue %s: %w", queueID, err)
+	}
+	if resp.MessagesEndpoint == nil || *resp.MessagesEndpoint == "" {
+		return "", fmt.Errorf("OCI queue %s has no messages endpoint", queueID)
+	}
+	return *resp.MessagesEndpoint, nil
+}
+
+func (c *ociQueueSDKClient) GetStats(ctx context.Context, queueID, channelID string) (ociQueueStats, error) {
+	request := ociqueue.GetStatsRequest{QueueId: common.String(queueID)}
+	if channelID != "" {
+		request.ChannelId = common.String(channelID)
+	}
+
+	resp, err := c.client.GetStats(ctx, request)
+	if err != nil {
+		return ociQueueStats{}, err
+	}
+	if resp.Queue == nil {
+		return ociQueueStats{}, fmt.Errorf("OCI queue %s stats response has no queue stats", queueID)
+	}
+
+	var stats ociQueueStats
+	if resp.Queue.VisibleMessages != nil {
+		stats.VisibleMessages = *resp.Queue.VisibleMessages
+	}
+	if resp.Queue.InFlightMessages != nil {
+		stats.InFlightMessages = *resp.Queue.InFlightMessages
+	}
+	return stats, nil
+}
+
+func (c *ociQueueSDKClient) Close() {
+	if c.httpClient != nil {
+		c.httpClient.CloseIdleConnections()
+	}
 }
 
 func (s *ociQueueScaler) Close(context.Context) error {
