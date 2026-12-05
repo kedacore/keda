@@ -4,8 +4,10 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/pem"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/oracle/oci-go-sdk/v65/common"
@@ -15,9 +17,12 @@ import (
 	"github.com/kedacore/keda/v2/pkg/scalers/scalersconfig"
 )
 
-const testPrivateKey = `-----BEGIN PRIVATE KEY-----
-MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7
------END PRIVATE KEY-----`
+// testInvalidPrivateKeyBody is not a valid key. The PEM block is built at runtime so that
+// no private key marker is committed to the repository.
+const testInvalidPrivateKeyBody = "not-a-valid-private-key"
+
+// TypedConfig trims surrounding whitespace, so the trailing newline is dropped here as well.
+var testPrivateKey = strings.TrimSpace(string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: []byte(testInvalidPrivateKeyBody)})))
 
 // testMetadata embeds CredentialsMetadata the same way scaler metadata structs do
 type testMetadata struct {
@@ -199,7 +204,8 @@ func TestGetConfigurationProviderErrorDoesNotLeakPrivateKey(t *testing.T) {
 	}
 	_, err := GetConfigurationProvider("us-ashburn-1", kedav1alpha1.AuthPodIdentity{}, creds)
 	assert.Error(t, err)
-	assert.NotContains(t, err.Error(), "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7")
+	assert.NotContains(t, err.Error(), testPrivateKey)
+	assert.NotContains(t, err.Error(), base64.StdEncoding.EncodeToString([]byte(testInvalidPrivateKeyBody)))
 }
 
 func TestConfigureClient(t *testing.T) {

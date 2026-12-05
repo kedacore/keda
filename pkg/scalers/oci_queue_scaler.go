@@ -228,7 +228,16 @@ func (s *ociQueueScaler) GetMetricsAndActivity(ctx context.Context, metricName s
 	return []external_metrics.ExternalMetricValue{metric}, queueLength > s.metadata.ActivationQueueLength, nil
 }
 
-func (s *ociQueueScaler) getQueueLength(_ context.Context) (int64, error) {
-	// TODO: call GetStats and compute visible (+ in-flight) messages
-	return -1, errors.New("not implemented")
+// getQueueLength returns the number of visible messages, plus in-flight messages when includeInFlight is set
+func (s *ociQueueScaler) getQueueLength(ctx context.Context) (int64, error) {
+	stats, err := s.client.GetStats(ctx, s.metadata.QueueID, s.metadata.ChannelID)
+	if err != nil {
+		return -1, err
+	}
+
+	queueLength := stats.VisibleMessages
+	if s.metadata.IncludeInFlight {
+		queueLength += stats.InFlightMessages
+	}
+	return queueLength, nil
 }

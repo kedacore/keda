@@ -9,7 +9,6 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,6 +16,7 @@ import (
 	"github.com/oracle/oci-go-sdk/v65/common"
 	ociqueue "github.com/oracle/oci-go-sdk/v65/queue"
 	"github.com/stretchr/testify/assert"
+	"go.uber.org/atomic"
 
 	kedav1alpha1 "github.com/kedacore/keda/v2/apis/keda/v1alpha1"
 	ociutils "github.com/kedacore/keda/v2/pkg/scalers/oci"
@@ -344,9 +344,9 @@ func TestOCIQueueSDKClientGetStats(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			var calls atomic.Int32
+			calls := atomic.NewInt32(0)
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				calls.Add(1)
+				calls.Inc()
 				assert.Equal(t, http.MethodGet, r.Method)
 				assert.Equal(t, "/20210201/queues/"+testOCIQueueID+"/stats", r.URL.Path)
 				assert.Equal(t, tc.channelID, r.URL.Query().Get("channelId"))
@@ -380,4 +380,131 @@ func TestOCIQueueSDKClientGetStats(t *testing.T) {
 			assert.Equal(t, tc.expected, stats)
 		})
 	}
+}
+
+type mockOCIQueueStatsClient struct {
+	stats     ociQueueStats
+	err       error
+	queueID   string
+	channelID string
+	closed    bool
+}
+
+func (m *mockOCIQueueStatsClient) GetStats(_ context.Context, queueID, channelID string) (ociQueueStats, error) {
+	m.queueID = queueID
+	m.channelID = channelID
+	return m.stats, m.err
+}
+
+func (m *mockOCIQueueStatsClient) Close() {
+	m.closed = true
+}
+
+func TestOCIQueueGetMetricsAndActivity(t *testing.T) {
+	testCases := []struct {
+		name           string
+		metadata       map[string]string
+		stats          ociQueueStats
+		err            error
+		expectedValue  int64
+		expectedActive bool
+		isError        bool
+	}{
+		{
+			name:           "visible messages only",
+			metadata:       map[string]string{},
+			stats:          ociQueueStats{VisibleMessages: 12, InFlightMessages: 3},
+			expectedValue:  12,
+			expectedActive: true,
+		},
+		{
+			name:           "include in-flight messages",
+			metadata:       map[string]string{"includeInFlight": "true"},
+			stats:          ociQueueStats{VisibleMessages: 12, InFlightMessages: 3},
+			expectedValue:  15,
+			expectedActive: true,
+		},
+		{
+			name:           "only in-flight messages without includeInFlight is inactive",
+			metadata:       map[string]string{},
+			stats:          ociQueueStats{InFlightMessages: 3},
+			expectedValue:  0,
+			expectedActive: false,
+		},
+		{
+			name:           "only in-flight messages with includeInFlight is active",
+			metadata:       map[string]string{"includeInFlight": "true"},
+			stats:          ociQueueStats{InFlightMessages: 3},
+			expectedValue:  3,
+			expectedActive: true,
+		},
+		{
+			name:           "empty queue is inactive",
+			metadata:       map[string]string{},
+			stats:          ociQueueStats{},
+			expectedValue:  0,
+			expectedActive: false,
+		},
+		{
+			name:           "queue length equal to activation threshold is inactive",
+			metadata:       map[string]string{"activationQueueLength": "10"},
+			stats:          ociQueueStats{VisibleMessages: 10},
+			expectedValue:  10,
+			expectedActive: false,
+		},
+		{
+			name:           "queue length above activation threshold is active",
+			metadata:       map[string]string{"activationQueueLength": "10"},
+			stats:          ociQueueStats{VisibleMessages: 11},
+			expectedValue:  11,
+			expectedActive: true,
+		},
+		{
+			name:     "API error",
+			metadata: map[string]string{},
+			err:      errors.New("NotAuthorizedOrNotFound"),
+			isError:  true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			triggerMetadata := map[string]string{"queueId": testOCIQueueID, "region": testOCIQueueRegion, "channelId": testOCIChannelID}
+			for k, v := range tc.metadata {
+				triggerMetadata[k] = v
+			}
+			meta, err := parseOCIQueueMetadata(&scalersconfig.ScalerConfig{TriggerMetadata: triggerMetadata})
+			assert.NoError(t, err)
+
+			client := &mockOCIQueueStatsClient{stats: tc.stats, err: tc.err}
+			scaler := ociQueueScaler{metadata: meta, client: client, logger: logr.Discard()}
+
+			metrics, active, err := scaler.GetMetricsAndActivity(context.Background(), "s0-oci-queue")
+			assert.Equal(t, testOCIQueueID, client.queueID)
+			assert.Equal(t, testOCIChannelID, client.channelID)
+			if tc.isError {
+				assert.ErrorContains(t, err, "NotAuthorizedOrNotFound")
+				assert.False(t, active)
+				assert.Empty(t, metrics)
+				return
+			}
+			assert.NoError(t, err)
+			assert.Equal(t, tc.expectedActive, active)
+			if assert.Len(t, metrics, 1) {
+				assert.Equal(t, "s0-oci-queue", metrics[0].MetricName)
+				assert.Equal(t, tc.expectedValue, metrics[0].Value.Value())
+			}
+		})
+	}
+}
+
+func TestOCIQueueClose(t *testing.T) {
+	client := &mockOCIQueueStatsClient{}
+	scaler := ociQueueScaler{client: client, logger: logr.Discard()}
+
+	assert.NoError(t, scaler.Close(context.Background()))
+	assert.True(t, client.closed)
+
+	nilClientScaler := ociQueueScaler{logger: logr.Discard()}
+	assert.NoError(t, nilClientScaler.Close(context.Background()))
 }
