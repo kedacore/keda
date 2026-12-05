@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"net/http"
@@ -353,7 +354,7 @@ func TestOCIQueueSDKClientGetStats(t *testing.T) {
 				assert.Contains(t, r.Header.Get("Authorization"), `keyId="ocid1.tenancy.oc1..example/ocid1.user.oc1..example/aa:bb:cc"`)
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(tc.statusCode)
-				_, _ = w.Write([]byte(tc.body))
+				_ = json.NewEncoder(w).Encode(json.RawMessage(tc.body))
 			}))
 			defer server.Close()
 
