@@ -2,7 +2,14 @@ package scalers
 
 import (
 	"context"
+	"encoding/json"
+	"maps"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/gophercloud/gophercloud/v2"
@@ -154,4 +161,200 @@ func TestParseOpenstackSwiftAuthenticationMetadataForInvalidCases(t *testing.T) 
 			assert.NotNil(t, err)
 		})
 	}
+}
+
+// newFakeSwiftContainer serves a container holding names: HEAD reports the
+// object count, and GET lists the objects the way Swift does, applying the
+// prefix, delimiter and limit query parameters.
+func newFakeSwiftContainer(t *testing.T, container string, names []string) (*httptest.Server, *[]string) {
+	t.Helper()
+	var requests []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests = append(requests, r.Method+" "+r.URL.RequestURI())
+		if r.URL.Path != "/v1/AUTH_test/"+container {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if r.Method == http.MethodHead {
+			w.Header().Set("X-Container-Object-Count", strconv.Itoa(len(names)))
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+
+		query := r.URL.Query()
+		prefix, delimiter := query.Get("prefix"), query.Get("delimiter")
+		limit, _ := strconv.Atoi(query.Get("limit"))
+		var entries []map[string]string
+		seen := map[string]bool{}
+		for _, name := range names {
+			if !strings.HasPrefix(name, prefix) {
+				continue
+			}
+			entry := map[string]string{"name": name}
+			if i := strings.Index(name[len(prefix):], delimiter); delimiter != "" && i >= 0 {
+				subdir := name[:len(prefix)+i+len(delimiter)]
+				if seen[subdir] {
+					continue
+				}
+				seen[subdir] = true
+				entry = map[string]string{"subdir": subdir}
+			}
+			if limit > 0 && len(entries) == limit {
+				break
+			}
+			entries = append(entries, entry)
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		assert.NoError(t, json.NewEncoder(w).Encode(entries))
+	}))
+	t.Cleanup(server.Close)
+	return server, &requests
+}
+
+func TestOpenstackSwiftGetMetricsAndActivity(t *testing.T) {
+	names := []string{
+		"jobs/", "jobs/a", "jobs/b",
+		"logs/2026/1.log", "logs/2026/2.log",
+		"readme.txt", "setup.sh", "tmp/", "z1", "z2",
+	}
+
+	for name, tc := range map[string]struct {
+		metadata map[string]string
+		want     int64
+		request  string
+	}{
+		"no filter counts the whole container": {
+			want:    10,
+			request: "HEAD /v1/AUTH_test/work",
+		},
+		"objectPrefix": {
+			metadata: map[string]string{"objectPrefix": "jobs/"},
+			want:     3,
+			request:  "GET /v1/AUTH_test/work?prefix=jobs%2F",
+		},
+		"objectPrefix and onlyFiles": {
+			metadata: map[string]string{"objectPrefix": "jobs/", "onlyFiles": "true"},
+			want:     2,
+			request:  "GET /v1/AUTH_test/work?prefix=jobs%2F",
+		},
+		"objectDelimiter": {
+			metadata: map[string]string{"objectDelimiter": "/"},
+			want:     7,
+			request:  "GET /v1/AUTH_test/work?delimiter=%2F",
+		},
+		"objectDelimiter and onlyFiles": {
+			metadata: map[string]string{"objectDelimiter": "/", "onlyFiles": "true"},
+			want:     4,
+			request:  "GET /v1/AUTH_test/work?delimiter=%2F",
+		},
+		"objectPrefix and objectDelimiter": {
+			metadata: map[string]string{"objectPrefix": "logs/", "objectDelimiter": "/"},
+			want:     1,
+			request:  "GET /v1/AUTH_test/work?delimiter=%2F&prefix=logs%2F",
+		},
+		"objectPrefix and objectLimit": {
+			metadata: map[string]string{"objectPrefix": "jobs/", "objectLimit": "2"},
+			want:     2,
+			request:  "GET /v1/AUTH_test/work?limit=2&prefix=jobs%2F",
+		},
+		"onlyFiles applies objectLimit to the files": {
+			metadata: map[string]string{"onlyFiles": "true", "objectLimit": "3"},
+			want:     3,
+			request:  "GET /v1/AUTH_test/work",
+		},
+		"objectLimit alone keeps the container count": {
+			metadata: map[string]string{"objectLimit": "3"},
+			want:     10,
+			request:  "HEAD /v1/AUTH_test/work",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			server, requests := newFakeSwiftContainer(t, "work", names)
+
+			metadata := map[string]string{"containerName": "work"}
+			maps.Copy(metadata, tc.metadata)
+			meta, err := parseOpenstackSwiftMetadata(&scalersconfig.ScalerConfig{
+				TriggerMetadata: metadata,
+				AuthParams: map[string]string{
+					"authURL": "http://keystone:5000/v3", "userID": "user", "password": "secret", "projectID": "project",
+				},
+			})
+			assert.NoError(t, err)
+
+			scaler := &openstackSwiftScaler{
+				metadata: meta,
+				swiftClient: &gophercloud.ServiceClient{
+					ProviderClient: &gophercloud.ProviderClient{HTTPClient: *server.Client()},
+					Endpoint:       server.URL + "/v1/AUTH_test/",
+				},
+				logger: logr.Discard(),
+			}
+
+			metrics, active, err := scaler.GetMetricsAndActivity(context.Background(), "s0-openstack-swift-work")
+			assert.NoError(t, err)
+			assert.Len(t, metrics, 1)
+			assert.Equal(t, tc.want, metrics[0].Value.Value())
+			assert.True(t, active)
+			assert.Equal(t, []string{tc.request}, *requests)
+		})
+	}
+}
+
+func TestParseOpenstackSwiftMetadataObjectLimit(t *testing.T) {
+	for name, tc := range map[string]struct {
+		objectLimit string
+		want        int
+		wantErr     bool
+	}{
+		"unset":        {want: 0},
+		"positive":     {objectLimit: "1000", want: 1000},
+		"not a number": {objectLimit: "ten", wantErr: true},
+		"negative":     {objectLimit: "-1", wantErr: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			metadata := map[string]string{"containerName": "work"}
+			if tc.objectLimit != "" {
+				metadata["objectLimit"] = tc.objectLimit
+			}
+			meta, err := parseOpenstackSwiftMetadata(&scalersconfig.ScalerConfig{
+				TriggerMetadata: metadata,
+				AuthParams: map[string]string{
+					"authURL": "http://keystone:5000/v3", "userID": "user", "password": "secret", "projectID": "project",
+				},
+			})
+			if tc.wantErr {
+				assert.ErrorContains(t, err, "objectLimit")
+				return
+			}
+			assert.NoError(t, err)
+			assert.Equal(t, tc.want, meta.ObjectLimit)
+		})
+	}
+}
+
+// timeout bounds the requests to Keystone and Swift, as documented.
+func TestNewOpenstackSwiftScalerHonorsTimeout(t *testing.T) {
+	release := make(chan struct{})
+	keystone := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		case <-time.After(3 * time.Second):
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(func() {
+		close(release)
+		keystone.Close()
+	})
+
+	start := time.Now()
+	_, err := NewOpenstackSwiftScaler(context.Background(), &scalersconfig.ScalerConfig{
+		TriggerMetadata: map[string]string{"containerName": "work", "timeout": "1"},
+		AuthParams: map[string]string{
+			"authURL": keystone.URL + "/v3", "userID": "user", "password": "secret", "projectID": "project",
+		},
+	})
+	assert.Error(t, err)
+	assert.Less(t, time.Since(start), 2*time.Second, "the Keystone request didn't time out after 1s")
 }
