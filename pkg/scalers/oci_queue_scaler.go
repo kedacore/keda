@@ -178,14 +178,19 @@ func (c *ociQueueSDKClient) GetStats(ctx context.Context, queueID, channelID str
 		return ociQueueStats{}, fmt.Errorf("OCI queue %s stats response has no queue stats", queueID)
 	}
 
-	var stats ociQueueStats
-	if resp.Queue.VisibleMessages != nil {
-		stats.VisibleMessages = *resp.Queue.VisibleMessages
+	// Both counters are mandatory in the API. A missing counter must not be read as an empty
+	// queue, as that would scale the workload in, so it is reported as an error instead.
+	if resp.Queue.VisibleMessages == nil {
+		return ociQueueStats{}, fmt.Errorf("OCI queue %s stats response has no visibleMessages", queueID)
 	}
-	if resp.Queue.InFlightMessages != nil {
-		stats.InFlightMessages = *resp.Queue.InFlightMessages
+	if resp.Queue.InFlightMessages == nil {
+		return ociQueueStats{}, fmt.Errorf("OCI queue %s stats response has no inFlightMessages", queueID)
 	}
-	return stats, nil
+
+	return ociQueueStats{
+		VisibleMessages:  *resp.Queue.VisibleMessages,
+		InFlightMessages: *resp.Queue.InFlightMessages,
+	}, nil
 }
 
 func (c *ociQueueSDKClient) Close() {

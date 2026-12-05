@@ -304,6 +304,7 @@ func TestOCIQueueSDKClientGetStats(t *testing.T) {
 		expected      ociQueueStats
 		expectedCalls int
 		isError       bool
+		errContains   string
 	}{
 		{
 			name:          "queue stats",
@@ -321,11 +322,25 @@ func TestOCIQueueSDKClientGetStats(t *testing.T) {
 			expectedCalls: 1,
 		},
 		{
-			name:          "missing counters are treated as zero",
+			name:          "zero counters",
 			statusCode:    http.StatusOK,
-			body:          `{"queue":{},"dlq":{}}`,
+			body:          `{"queue":{"visibleMessages":0,"inFlightMessages":0},"dlq":{"visibleMessages":0,"inFlightMessages":0}}`,
 			expected:      ociQueueStats{},
 			expectedCalls: 1,
+		},
+		{
+			name:          "missing visibleMessages is an error",
+			statusCode:    http.StatusOK,
+			body:          `{"queue":{"inFlightMessages":3},"dlq":{}}`,
+			expectedCalls: 1,
+			errContains:   "no visibleMessages",
+		},
+		{
+			name:          "missing inFlightMessages is an error",
+			statusCode:    http.StatusOK,
+			body:          `{"queue":{"visibleMessages":12},"dlq":{}}`,
+			expectedCalls: 1,
+			errContains:   "no inFlightMessages",
 		},
 		{
 			name:          "missing queue stats",
@@ -373,6 +388,10 @@ func TestOCIQueueSDKClientGetStats(t *testing.T) {
 
 			stats, err := client.GetStats(context.Background(), testOCIQueueID, tc.channelID)
 			assert.Equal(t, tc.expectedCalls, int(calls.Load()))
+			if tc.errContains != "" {
+				assert.ErrorContains(t, err, tc.errContains)
+				return
+			}
 			if tc.isError {
 				assert.Error(t, err)
 				return

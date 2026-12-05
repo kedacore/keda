@@ -158,8 +158,8 @@ func TestOCIQueueScaler(t *testing.T) {
 	adminClient, err := ociqueue.NewQueueAdminClientWithConfigurationProvider(provider)
 	require.NoErrorf(t, err, "cannot create OCI queue admin client - %s", err)
 
+	// createQueue registers the queue deletion with t.Cleanup
 	queueID, messagesEndpoint := createQueue(t, adminClient)
-	defer deleteQueue(t, adminClient, queueID)
 
 	queueClient, err := ociqueue.NewQueueClientWithConfigurationProvider(provider)
 	require.NoErrorf(t, err, "cannot create OCI queue client - %s", err)
@@ -217,7 +217,8 @@ func addMessages(t *testing.T, queueClient ociqueue.QueueClient, queueID string,
 	assert.NoErrorf(t, err, "cannot put messages - %s", err)
 }
 
-// createQueue creates a queue and waits until it is active, returning its OCID and messages endpoint
+// createQueue creates a queue and waits until it is active, returning its OCID and messages endpoint.
+// The queue is deleted when the test finishes.
 func createQueue(t *testing.T, adminClient ociqueue.QueueAdminClient) (string, string) {
 	t.Log("--- creating OCI queue ---")
 	resp, err := adminClient.CreateQueue(context.Background(), ociqueue.CreateQueueRequest{
@@ -256,6 +257,10 @@ func createQueue(t *testing.T, adminClient ociqueue.QueueAdminClient) (string, s
 		}
 	}, 5*time.Second)
 	require.NoErrorf(t, err, "queue was not created - %s", err)
+
+	// Register the deletion as soon as the queue exists, so it is removed even if a later step fails.
+	// t.Cleanup runs after the test's deferred calls, i.e. after the Kubernetes resources are deleted.
+	t.Cleanup(func() { deleteQueue(t, adminClient, queueID) })
 
 	q, err := adminClient.GetQueue(context.Background(), ociqueue.GetQueueRequest{QueueId: common.String(queueID)})
 	require.NoErrorf(t, err, "cannot get queue - %s", err)
