@@ -116,7 +116,6 @@ body:
     options:
       - "Yes"
       - "No"
-      - "Maybe"
   validations:
     required: false
 - type: textarea
