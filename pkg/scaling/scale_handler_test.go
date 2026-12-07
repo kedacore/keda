@@ -18,6 +18,7 @@ package scaling
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -346,7 +347,17 @@ func TestGetScaledObjectMetricsRejectsCachedPreviousQuery(t *testing.T) {
 		if r.URL.Query().Get("query") == "new_queue" {
 			value = "19"
 		}
-		_, _ = fmt.Fprintf(w, `{"status":"success","data":{"resultType":"vector","result":[{"metric":{},"value":[1,"%s"]}]}}`, value)
+		w.Header().Set("Content-Type", "application/json")
+		assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{
+			"status": "success",
+			"data": map[string]any{
+				"resultType": "vector",
+				"result": []map[string]any{{
+					"metric": map[string]string{},
+					"value":  []any{1, value},
+				}},
+			},
+		}))
 	}))
 	t.Cleanup(server.Close)
 	object := &kedav1alpha1.ScaledObject{
