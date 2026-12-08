@@ -482,6 +482,56 @@ var _ = Describe("ScaledObjectController", func() {
 			Expect(hpa2.Spec.Metrics[0].External.Metric.Name).To(Equal("s0-cron-CET-0xxxx-1xxxx"))
 		})
 
+		It("deletes the metrics of a deleted ScaledObject", func() {
+			soName := "metrics-cleanup"
+			keptName := soName + "-kept"
+
+			// Create the scaling target.
+			err := k8sClient.Create(context.Background(), generateDeployment(soName))
+			Expect(err).ToNot(HaveOccurred())
+
+			so := &kedav1alpha1.ScaledObject{
+				ObjectMeta: metav1.ObjectMeta{Name: soName, Namespace: "default"},
+				Spec: kedav1alpha1.ScaledObjectSpec{
+					ScaleTargetRef: &kedav1alpha1.ScaleTarget{
+						Name: soName,
+					},
+					Triggers: []kedav1alpha1.ScaleTriggers{
+						{
+							Type: "cron",
+							Metadata: map[string]string{
+								"timezone":        "UTC",
+								"start":           "0 * * * *",
+								"end":             "1 * * * *",
+								"desiredReplicas": "1",
+							},
+						},
+					},
+				},
+			}
+			err = k8sClient.Create(context.Background(), so)
+			Expect(err).ToNot(HaveOccurred())
+
+			Eventually(func() metav1.ConditionStatus {
+				err = k8sClient.Get(context.Background(), types.NamespacedName{Name: soName, Namespace: "default"}, so)
+				Expect(err).ToNot(HaveOccurred())
+				return so.Status.Conditions.GetReadyCondition().Status
+			}).WithTimeout(30 * time.Second).WithPolling(time.Second).Should(Equal(metav1.ConditionTrue))
+
+			recordObjectMetrics(soName, true)
+			recordObjectMetrics(keptName, true)
+			Expect(objectMetrics(soName)).ToNot(BeEmpty())
+			kept := objectMetrics(keptName)
+
+			// Delete the ScaledObject, its series go and the others stay.
+			err = k8sClient.Delete(context.Background(), so)
+			Expect(err).ToNot(HaveOccurred())
+			Eventually(func() []string {
+				return objectMetrics(soName)
+			}).WithTimeout(30 * time.Second).WithPolling(time.Second).Should(BeEmpty())
+			Expect(objectMetrics(keptName)).To(Equal(kept))
+		})
+
 		It("deploys ScaledObject and creates HPA, when IdleReplicaCount, MinReplicaCount and MaxReplicaCount is defined", func() {
 
 			deploymentName := "idleminmax"

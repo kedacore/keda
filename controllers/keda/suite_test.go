@@ -18,7 +18,11 @@ package keda
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"net/http"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -33,10 +37,12 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
+	"sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	kedav1alpha1 "github.com/kedacore/keda/v2/apis/keda/v1alpha1"
 	"github.com/kedacore/keda/v2/pkg/eventemitter"
 	"github.com/kedacore/keda/v2/pkg/k8s"
+	"github.com/kedacore/keda/v2/pkg/metricscollector"
 	"github.com/kedacore/keda/v2/pkg/scalers/authentication"
 	"github.com/kedacore/keda/v2/pkg/scaling"
 )
@@ -125,6 +131,9 @@ var _ = BeforeSuite(func() {
 
 	ctx, cancel = context.WithCancel(context.Background())
 
+	// Record the operator's Prometheus metrics, so that tests can check what the controllers leave behind
+	metricscollector.NewMetricsCollectors(metricscollector.Options{EnablePrometheusMetrics: true})
+
 	k8sManager, err := ctrl.NewManager(cfg, ctrl.Options{
 		Scheme: scheme.Scheme,
 	})
@@ -182,3 +191,51 @@ var _ = AfterSuite(func() {
 	err := testEnv.Stop()
 	Expect(err).ToNot(HaveOccurred())
 })
+
+// recordObjectMetrics records a series of every operator metric that carries the name of a ScaledObject or ScaledJob in the default namespace
+func recordObjectMetrics(name string, isScaledObject bool) {
+	namespace := "default"
+	metricscollector.RecordScalerMetric(namespace, name, "cronScaler", 0, "s0-cron", isScaledObject, 1)
+	metricscollector.RecordScalerLatency(namespace, name, "cronScaler", 0, "s0-cron", isScaledObject, time.Second)
+	metricscollector.RecordScalerActive(namespace, name, "cronScaler", 0, "s0-cron", isScaledObject, true)
+	metricscollector.RecordScalerError(namespace, name, "cronScaler", 0, "s0-cron", isScaledObject, nil)
+	metricscollector.RecordScalableObjectLatency(namespace, name, isScaledObject, time.Second)
+	metricscollector.RecordHTTPClientRequest(0.1, http.StatusOK, false, "cronScaler", "trigger", "s0-cron", namespace, name)
+	if isScaledObject {
+		metricscollector.RecordScaledObjectError(namespace, name, errors.New("test error"))
+		metricscollector.RecordScaledObjectPaused(namespace, name, false)
+		metricscollector.RecordEmptyUpstreamResponse(namespace, name, "trigger", "s0-cron", "ScaledObject", false)
+	} else {
+		metricscollector.RecordScaledJobError(namespace, name, errors.New("test error"))
+		metricscollector.RecordEmptyUpstreamResponse(namespace, name, "trigger", "s0-cron", "ScaledJob", false)
+	}
+}
+
+// objectMetrics returns the operator's Prometheus series that carry the name of a ScaledObject or ScaledJob in the default namespace
+func objectMetrics(name string) []string {
+	metricFamilies, err := metrics.Registry.Gather()
+	Expect(err).ToNot(HaveOccurred())
+
+	var series []string
+	for _, family := range metricFamilies {
+		if !strings.HasPrefix(family.GetName(), "keda_") {
+			continue
+		}
+		for _, metric := range family.GetMetric() {
+			labels := make(map[string]string, len(metric.GetLabel()))
+			for _, pair := range metric.GetLabel() {
+				labels[pair.GetName()] = pair.GetValue()
+			}
+			if labels["namespace"] != "default" {
+				continue
+			}
+			for _, key := range []string{"scaledObject", "scaledJob", "resource", "scaledResource", "scaled_resource"} {
+				if labels[key] == name {
+					series = append(series, fmt.Sprintf("%s%v", family.GetName(), labels))
+					break
+				}
+			}
+		}
+	}
+	return series
+}

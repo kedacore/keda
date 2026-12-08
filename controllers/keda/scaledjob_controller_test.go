@@ -307,6 +307,54 @@ var _ = Describe("ScaledJobController", func() {
 			Expect(err).ToNot(HaveOccurred())
 			Expect(sj.Spec.MaxReplicaCount).To(BeNil())
 		})
+
+		It("deletes the metrics of a deleted ScaledJob", func() {
+			jobName := "metrics-cleanup"
+			sjName := "sj-" + jobName
+			keptName := sjName + "-kept"
+
+			sj := &kedav1alpha1.ScaledJob{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      sjName,
+					Namespace: "default",
+				},
+				Spec: kedav1alpha1.ScaledJobSpec{
+					JobTargetRef: generateJobSpec(jobName),
+					Triggers: []kedav1alpha1.ScaleTriggers{
+						{
+							Type: "cron",
+							Metadata: map[string]string{
+								"timezone":        "UTC",
+								"start":           "0 * * * *",
+								"end":             "1 * * * *",
+								"desiredReplicas": "1",
+							},
+						},
+					},
+				},
+			}
+			err := k8sClient.Create(context.Background(), sj)
+			Expect(err).ToNot(HaveOccurred())
+
+			Eventually(func() metav1.ConditionStatus {
+				err = k8sClient.Get(context.Background(), types.NamespacedName{Name: sjName, Namespace: "default"}, sj)
+				Expect(err).ToNot(HaveOccurred())
+				return sj.Status.Conditions.GetReadyCondition().Status
+			}).WithTimeout(30 * time.Second).WithPolling(time.Second).Should(Equal(metav1.ConditionTrue))
+
+			recordObjectMetrics(sjName, false)
+			recordObjectMetrics(keptName, false)
+			Expect(objectMetrics(sjName)).ToNot(BeEmpty())
+			kept := objectMetrics(keptName)
+
+			// Delete the ScaledJob, its series go and the others stay.
+			err = k8sClient.Delete(context.Background(), sj)
+			Expect(err).ToNot(HaveOccurred())
+			Eventually(func() []string {
+				return objectMetrics(sjName)
+			}).WithTimeout(30 * time.Second).WithPolling(time.Second).Should(BeEmpty())
+			Expect(objectMetrics(keptName)).To(Equal(kept))
+		})
 	})
 })
 
