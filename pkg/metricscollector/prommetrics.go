@@ -23,6 +23,7 @@ import (
 	"time"
 
 	grpcprom "github.com/grpc-ecosystem/go-grpc-middleware/providers/prometheus"
+	"github.com/grpc-ecosystem/go-grpc-middleware/v2/interceptors"
 	"github.com/prometheus/client_golang/prometheus"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
@@ -211,21 +212,53 @@ func NewPromMetrics(enableHighCardinalityLabels bool) *PromMetrics {
 	}
 }
 
-func newPromClientMetrics(enableHighCardinalityLabels bool) *grpcprom.ClientMetrics {
-	contextLabels := []string{"scaler"}
-	if enableHighCardinalityLabels {
-		contextLabels = append(contextLabels, "namespace", "scaled_resource", "trigger_name", "metric_name")
-	}
+type promGRPCClientMetrics struct {
+	counters                    *grpcprom.ClientMetrics
+	duration                    *prometheus.HistogramVec
+	enableHighCardinalityLabels bool
+}
 
-	clientMetrics := grpcprom.NewClientMetrics(
+func newPromClientMetrics(enableHighCardinalityLabels bool) *promGRPCClientMetrics {
+	resourceLabels := []string{"namespace", "scaled_resource", "trigger_name", "metric_name"}
+	counters := grpcprom.NewClientMetrics(
 		grpcprom.WithClientCounterOptions(grpcprom.WithNamespace(DefaultPromMetricsNamespace)),
-		grpcprom.WithClientHandlingTimeHistogram(
-			grpcprom.WithHistogramNamespace(DefaultPromMetricsNamespace),
-		),
-		grpcprom.WithClientContextLabels(contextLabels...),
+		grpcprom.WithClientContextLabels(append([]string{"scaler"}, resourceLabels...)...),
 	)
-	metrics.Registry.MustRegister(clientMetrics)
-	return clientMetrics
+
+	// The middleware applies the same context labels to all its instruments.
+	// Record duration separately so resource labels are optional on the histogram.
+	durationLabels := []string{"grpc_type", "grpc_service", "grpc_method", "scaler"}
+	if enableHighCardinalityLabels {
+		durationLabels = append(durationLabels, resourceLabels...)
+	}
+	duration := prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Namespace: DefaultPromMetricsNamespace,
+		Name:      "grpc_client_handling_seconds",
+		Help:      "Histogram of response latency (seconds) of the gRPC until it is finished by the application.",
+		Buckets:   prometheus.DefBuckets,
+	}, durationLabels)
+
+	metrics.Registry.MustRegister(counters, duration)
+	return &promGRPCClientMetrics{counters: counters, duration: duration, enableHighCardinalityLabels: enableHighCardinalityLabels}
+}
+
+func (m *promGRPCClientMetrics) ClientReporter(ctx context.Context, call interceptors.CallMeta) (interceptors.Reporter, context.Context) {
+	labels, _ := scalerRequestLabelsFromContext(ctx)
+	values := []string{string(call.Typ), call.Service, call.Method, labels.scaler}
+	if m.enableHighCardinalityLabels {
+		values = append(values, labels.namespace, labels.scaledResource, labels.triggerName, labels.metricName)
+	}
+	return promGRPCClientDurationReporter{histogram: m.duration, labelValues: values}, ctx
+}
+
+type promGRPCClientDurationReporter struct {
+	interceptors.NoopReporter
+	histogram   *prometheus.HistogramVec
+	labelValues []string
+}
+
+func (r promGRPCClientDurationReporter) PostCall(_ error, duration time.Duration) {
+	r.histogram.WithLabelValues(r.labelValues...).Observe(duration.Seconds())
 }
 
 func grpcPromLabelsFromContext(ctx context.Context) prometheus.Labels {
