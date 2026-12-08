@@ -32,6 +32,7 @@ import (
 	v2 "k8s.io/api/autoscaling/v2"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -757,7 +758,11 @@ func (h *scaleHandler) GetScaledObjectMetrics(ctx context.Context, scaledObjectN
 	var fallbackMetrics []external_metrics.ExternalMetricValue
 
 	scalersCache, err := h.getScalersCacheForScaledObject(ctx, scaledObjectName, scaledObjectNamespace)
-	metricscollector.RecordScaledObjectError(scaledObjectNamespace, scaledObjectName, err)
+	// The HPA of a deleted ScaledObject can still ask for its metrics until it is garbage collected,
+	// don't bring back the error series that the delete removed
+	if !apierrors.IsNotFound(err) {
+		metricscollector.RecordScaledObjectError(scaledObjectNamespace, scaledObjectName, err)
+	}
 
 	if err != nil {
 		return nil, fmt.Errorf("error getting scalers %w", err)

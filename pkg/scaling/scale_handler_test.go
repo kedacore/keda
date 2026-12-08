@@ -33,8 +33,10 @@ import (
 	v2 "k8s.io/api/autoscaling/v2"
 	batchv1 "k8s.io/api/batch/v1"
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/metrics/pkg/apis/external_metrics"
@@ -1125,6 +1127,74 @@ func TestGetScaledObjectStateSkipsResourceScalerActiveMetricWithModifiers(t *tes
 		"metric":       "cpu",
 		"type":         "scaledobject",
 	})
+}
+
+func TestGetScaledObjectMetricsRecordsErrorUnlessScaledObjectIsNotFound(t *testing.T) {
+	promMetricsCollectorOnce.Do(func() {
+		metricscollector.NewMetricsCollectors(metricscollector.Options{EnablePrometheusMetrics: true})
+	})
+
+	const namespace = "get-metrics-error-namespace"
+	tests := []struct {
+		name         string
+		getErr       error
+		wantRecorded bool
+	}{
+		{
+			name:   "deleted",
+			getErr: apierrors.NewNotFound(schema.GroupResource{Group: "keda.sh", Resource: "scaledobjects"}, "deleted"),
+		},
+		{
+			name:         "unavailable",
+			getErr:       errors.New("apiserver unavailable"),
+			wantRecorded: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			mockClient := mock_client.NewMockClient(ctrl)
+			mockClient.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any()).Return(tt.getErr)
+
+			sh := scaleHandler{
+				client:           mockClient,
+				scalerCaches:     map[string]*cache.ScalersCache{},
+				scalerCachesLock: &sync.RWMutex{},
+			}
+
+			_, err := sh.GetScaledObjectMetrics(t.Context(), tt.name, namespace, "test-metric")
+			assert.ErrorIs(t, err, tt.getErr)
+
+			labels := map[string]string{"namespace": namespace, "scaledObject": tt.name}
+			if tt.wantRecorded {
+				assertPromCounterWithLabels(t, "keda_scaled_object_errors_total", labels, 1)
+			} else {
+				assertPromMetricWithLabelsNotFound(t, "keda_scaled_object_errors_total", labels)
+			}
+		})
+	}
+}
+
+func assertPromCounterWithLabels(t *testing.T, name string, labels map[string]string, value float64) {
+	t.Helper()
+
+	metricFamilies, err := metrics.Registry.Gather()
+	assert.NoError(t, err)
+
+	for _, family := range metricFamilies {
+		if family.GetName() != name {
+			continue
+		}
+
+		for _, metric := range family.GetMetric() {
+			if metric.GetCounter().GetValue() == value && hasLabels(metric.GetLabel(), labels) {
+				return
+			}
+		}
+	}
+
+	t.Fatalf("counter %q with labels %#v and value %v not found", name, labels, value)
 }
 
 func assertPromMetricWithLabels(t *testing.T, name string, labels map[string]string, value float64) {
