@@ -750,6 +750,16 @@ func triggerNameForScaler(scaler scalers.Scaler, scalerConfig scalersconfig.Scal
 	return strings.Replace(fmt.Sprintf("%T", scaler), "*scalers.", "", 1)
 }
 
+// isScaledObjectNotFound reports whether err is a NotFound for the ScaledObject itself,
+// and not for something it refers to, such as its scale target
+func (h *scaleHandler) isScaledObjectNotFound(ctx context.Context, err error, scaledObjectName, scaledObjectNamespace string) bool {
+	if !apierrors.IsNotFound(err) {
+		return false
+	}
+	getErr := h.client.Get(ctx, types.NamespacedName{Name: scaledObjectName, Namespace: scaledObjectNamespace}, &kedav1alpha1.ScaledObject{})
+	return apierrors.IsNotFound(getErr)
+}
+
 // GetScaledObjectMetrics returns metrics for specified metric name for a ScaledObject identified by its name and namespace.
 // It could either query the metric value directly from the scaler or from a cache, that's being stored for the scaler.
 func (h *scaleHandler) GetScaledObjectMetrics(ctx context.Context, scaledObjectName, scaledObjectNamespace, metricsName string) (*external_metrics.ExternalMetricValueList, error) {
@@ -760,7 +770,7 @@ func (h *scaleHandler) GetScaledObjectMetrics(ctx context.Context, scaledObjectN
 	scalersCache, err := h.getScalersCacheForScaledObject(ctx, scaledObjectName, scaledObjectNamespace)
 	// The HPA of a deleted ScaledObject can still ask for its metrics until it is garbage collected,
 	// don't bring back the error series that the delete removed
-	if !apierrors.IsNotFound(err) {
+	if !h.isScaledObjectNotFound(ctx, err, scaledObjectName, scaledObjectNamespace) {
 		metricscollector.RecordScaledObjectError(scaledObjectNamespace, scaledObjectName, err)
 	}
 
