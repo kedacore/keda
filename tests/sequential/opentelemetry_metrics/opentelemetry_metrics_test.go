@@ -1874,7 +1874,7 @@ func testHighCardinalityLabelsDisabled(t *testing.T, kc *kubernetes.Clientset, d
 	// the flag disabled exports. The request counter has these labels whatever the flag is set to,
 	// and the collector keeps series for 5 minutes, so on a retry the counter from the previous
 	// attempt satisfies a wait before the restarted operator has exported anything.
-	families := waitForCollectorMetric(t, "keda_scaler_http_request_duration_seconds", func(family *prommodel.MetricFamily) bool {
+	waitForCollectorMetric(t, "keda_scaler_http_request_duration_seconds", func(family *prommodel.MetricFamily) bool {
 		for _, metric := range family.GetMetric() {
 			labels := metric.GetLabel()
 			if ExtractPrometheusLabelValue("scaler", labels) == "prometheus" &&
@@ -1889,12 +1889,14 @@ func testHighCardinalityLabelsDisabled(t *testing.T, kc *kubernetes.Clientset, d
 		return false
 	})
 
-	var found bool
-	for _, metric := range families["keda_scaler_http_requests_count_total"].GetMetric() {
-		if matchLabels(metric.GetLabel()) && metric.GetCounter().GetValue() >= 1 {
-			found = true
-			break
+	// A label-less histogram retained from an earlier test can end the wait above before this
+	// ScaledObject has been polled, so wait for its request counter as well.
+	waitForCollectorMetric(t, "keda_scaler_http_requests_count_total", func(family *prommodel.MetricFamily) bool {
+		for _, metric := range family.GetMetric() {
+			if matchLabels(metric.GetLabel()) && metric.GetCounter().GetValue() >= 1 {
+				return true
+			}
 		}
-	}
-	assert.True(t, found, "expected keda_scaler_http_requests_count_total with high-cardinality labels")
+		return false
+	})
 }
