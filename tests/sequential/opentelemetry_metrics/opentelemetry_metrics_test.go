@@ -958,26 +958,36 @@ func waitForCollectorMetric(t *testing.T, metricToWaitFor string, familyValidato
 	return families
 }
 
-func testScalerMetricValue(t *testing.T) {
-	t.Log("--- testing scaler metric value ---")
-	family := fetchAndParsePrometheusMetrics(t, fmt.Sprintf("curl --insecure %s", kedaOperatorCollectorPrometheusExportURL))
+// isTestScalableObject reports whether a series belongs to this test's ScaledObject or ScaledJob.
+func isTestScalableObject(labels []*prommodel.LabelPair) bool {
+	return ExtractPrometheusLabelValue(labelScaledObject, labels) == scaledObjectName ||
+		ExtractPrometheusLabelValue(labelScaledJob, labels) == scaledJobName
+}
 
-	val, ok := family["keda_scaler_metrics_value"]
-	assert.True(t, ok, "keda_scaler_metrics_value not available")
-	if ok {
-		var found bool
-		metrics := val.GetMetric()
-		for _, metric := range metrics {
-			labels := metric.GetLabel()
-			for _, label := range labels {
-				if (*label.Name == labelScaledObject && *label.Value == scaledObjectName) ||
-					(*label.Name == labelScaledJob && *label.Value == scaledJobName) {
-					assert.Equal(t, float64(4), *metric.Gauge.Value)
-					found = true
-				}
+// waitForTestScalableObjectSeries waits until the collector has a series of the metric for this
+// test's ScaledObject or ScaledJob. The operator was just restarted and the collector still holds
+// series of other tests, so the family alone being present doesn't mean the new operator has
+// exported this test's values yet.
+func waitForTestScalableObjectSeries(t *testing.T, metricName string) *prommodel.MetricFamily {
+	families := waitForCollectorMetric(t, metricName, func(family *prommodel.MetricFamily) bool {
+		for _, metric := range family.GetMetric() {
+			if isTestScalableObject(metric.GetLabel()) {
+				return true
 			}
 		}
-		assert.Equal(t, true, found)
+		return false
+	})
+	return families[metricName]
+}
+
+func testScalerMetricValue(t *testing.T) {
+	t.Log("--- testing scaler metric value ---")
+	family := waitForTestScalableObjectSeries(t, "keda_scaler_metrics_value")
+
+	for _, metric := range family.GetMetric() {
+		if isTestScalableObject(metric.GetLabel()) {
+			assert.Equal(t, float64(4), metric.GetGauge().GetValue())
+		}
 	}
 }
 
@@ -1110,43 +1120,18 @@ func getErrorMetricsValue(val *prommodel.MetricFamily) float64 {
 func testScalerMetricLatency(t *testing.T) {
 	t.Log("--- testing scaler metric latency ---")
 
-	family := fetchAndParsePrometheusMetrics(t, fmt.Sprintf("curl --insecure %s", kedaOperatorCollectorPrometheusExportURL))
-
-	val, ok := family["keda_scaler_metrics_latency"]
-	assert.True(t, ok, "keda_scaler_metrics_latency not available")
-	if ok {
-		var found bool
-		metrics := val.GetMetric()
-		for _, metric := range metrics {
-			t.Log("--- latency metric detail info ---", "metric", metric)
-			labels := metric.GetLabel()
-			for _, label := range labels {
-				if (*label.Name == labelScaledObject && *label.Value == scaledObjectName) ||
-					(*label.Name == labelScaledJob && *label.Value == scaledJobName) {
-					assert.Equal(t, float64(0), *metric.Gauge.Value)
-					found = true
-				}
-			}
+	family := waitForTestScalableObjectSeries(t, "keda_scaler_metrics_latency")
+	for _, metric := range family.GetMetric() {
+		if isTestScalableObject(metric.GetLabel()) {
+			assert.Equal(t, float64(0), metric.GetGauge().GetValue())
 		}
-		assert.Equal(t, true, found)
 	}
-	val, ok = family["keda_scaler_metrics_latency_seconds"]
-	assert.True(t, ok, "keda_scaler_metrics_latency_seconds not available")
-	if ok {
-		var found bool
-		metrics := val.GetMetric()
-		for _, metric := range metrics {
-			t.Log("--- latency metric detail info ---", "metric", metric)
-			labels := metric.GetLabel()
-			for _, label := range labels {
-				if (*label.Name == labelScaledObject && *label.Value == scaledObjectName) ||
-					(*label.Name == labelScaledJob && *label.Value == scaledJobName) {
-					assert.InDelta(t, float64(0), *metric.Gauge.Value, 0.001)
-					found = true
-				}
-			}
+
+	family = waitForTestScalableObjectSeries(t, "keda_scaler_metrics_latency_seconds")
+	for _, metric := range family.GetMetric() {
+		if isTestScalableObject(metric.GetLabel()) {
+			assert.InDelta(t, float64(0), metric.GetGauge().GetValue(), 0.001)
 		}
-		assert.Equal(t, true, found)
 	}
 }
 
@@ -1885,32 +1870,31 @@ func testHighCardinalityLabelsDisabled(t *testing.T, kc *kubernetes.Clientset, d
 			ExtractPrometheusLabelValue("metric_name", labels) == "s0-prometheus"
 	}
 
-	families := waitForCollectorMetric(t, "keda_scaler_http_requests_count_total", func(family *prommodel.MetricFamily) bool {
-		for _, metric := range family.GetMetric() {
-			if matchLabels(metric.GetLabel()) && metric.GetCounter().GetValue() >= 1 {
-				return true
-			}
-		}
-		return false
-	})
-
-	family, ok := families["keda_scaler_http_request_duration_seconds"]
-	assert.True(t, ok, "keda_scaler_http_request_duration_seconds should be emitted when high-cardinality labels are disabled")
-	if ok {
-		var found bool
+	// Wait for the histogram without high-cardinality labels, which only an operator running with
+	// the flag disabled exports. The request counter has these labels whatever the flag is set to,
+	// and the collector keeps series for 5 minutes, so on a retry the counter from the previous
+	// attempt satisfies a wait before the restarted operator has exported anything.
+	families := waitForCollectorMetric(t, "keda_scaler_http_request_duration_seconds", func(family *prommodel.MetricFamily) bool {
 		for _, metric := range family.GetMetric() {
 			labels := metric.GetLabel()
 			if ExtractPrometheusLabelValue("scaler", labels) == "prometheus" &&
 				ExtractPrometheusLabelValue("namespace", labels) == "" &&
 				ExtractPrometheusLabelValue("scaled_resource", labels) == "" &&
 				ExtractPrometheusLabelValue("trigger_name", labels) == "" &&
-				ExtractPrometheusLabelValue("metric_name", labels) == "" {
-				assert.Greater(t, metric.GetHistogram().GetSampleCount(), uint64(0),
-					"keda_scaler_http_request_duration_seconds sample count should be > 0")
-				found = true
-				break
+				ExtractPrometheusLabelValue("metric_name", labels) == "" &&
+				metric.GetHistogram().GetSampleCount() > 0 {
+				return true
 			}
 		}
-		assert.True(t, found, "expected keda_scaler_http_request_duration_seconds histogram without high-cardinality labels")
+		return false
+	})
+
+	var found bool
+	for _, metric := range families["keda_scaler_http_requests_count_total"].GetMetric() {
+		if matchLabels(metric.GetLabel()) && metric.GetCounter().GetValue() >= 1 {
+			found = true
+			break
+		}
 	}
+	assert.True(t, found, "expected keda_scaler_http_requests_count_total with high-cardinality labels")
 }
