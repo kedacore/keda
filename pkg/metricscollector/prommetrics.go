@@ -277,6 +277,26 @@ func (p *PromMetrics) DeleteScalerMetrics(namespace string, scaledResource strin
 	scalerMetricsLatency.DeletePartialMatch(prometheus.Labels{"namespace": namespace, "scaledObject": scaledResource, "type": getResourceType(isScaledObject)})
 }
 
+// DeleteScalableObjectMetrics deletes all series of a deleted ScaledObject or ScaledJob, which would otherwise be exported until the operator restarts
+func (p *PromMetrics) DeleteScalableObjectMetrics(namespace string, name string, isScaledObject bool) {
+	p.DeleteScalerMetrics(namespace, name, isScaledObject)
+	internalLoopLatency.Delete(prometheus.Labels{"namespace": namespace, "type": getResourceType(isScaledObject), "resource": name})
+	if isScaledObject {
+		scaledObjectPaused.Delete(prometheus.Labels{"namespace": namespace, "scaledObject": name})
+		scaledObjectErrors.Delete(prometheus.Labels{"namespace": namespace, "scaledObject": name})
+		emptyUpstreamResponse.DeletePartialMatch(prometheus.Labels{"namespace": namespace, "scaledResource": name, "resourceType": "ScaledObject"})
+	} else {
+		scaledJobErrors.Delete(prometheus.Labels{"namespace": namespace, "scaledJob": name})
+		emptyUpstreamResponse.DeletePartialMatch(prometheus.Labels{"namespace": namespace, "scaledResource": name, "resourceType": "ScaledJob"})
+	}
+
+	// The scaler HTTP series have no resource type, so a ScaledObject and a ScaledJob with the same name share them
+	httpClientRequestsTotal.DeletePartialMatch(prometheus.Labels{"namespace": namespace, "scaled_resource": name})
+	if p.enableHighCardinalityLabels {
+		p.httpClientRequestDuration.DeletePartialMatch(prometheus.Labels{"namespace": namespace, "scaled_resource": name})
+	}
+}
+
 // RecordScalerLatency create a measurement of the latency to external metric
 func (p *PromMetrics) RecordScalerLatency(namespace string, scaledResource string, scaler string, triggerIndex int, metric string, isScaledObject bool, value time.Duration) {
 	scalerMetricsLatency.With(getLabels(namespace, scaledResource, scaler, triggerIndex, metric, isScaledObject)).Set(value.Seconds())

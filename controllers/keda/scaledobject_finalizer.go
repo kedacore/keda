@@ -29,6 +29,7 @@ import (
 	kedav1alpha1 "github.com/kedacore/keda/v2/apis/keda/v1alpha1"
 	"github.com/kedacore/keda/v2/pkg/common/message"
 	"github.com/kedacore/keda/v2/pkg/eventreason"
+	"github.com/kedacore/keda/v2/pkg/metricscollector"
 )
 
 const (
@@ -85,6 +86,7 @@ func (r *ScaledObjectReconciler) finalizeScaledObject(ctx context.Context, logge
 			logger.Error(err, "Failed to update TriggerAuthentication Status after removing a finalizer")
 		}
 		r.updatePromMetricsOnDelete(namespacedName)
+		metricscollector.DeleteScalableObjectMetrics(scaledObject.Namespace, scaledObject.Name, true)
 	}
 
 	logger.Info("Successfully finalized ScaledObject")

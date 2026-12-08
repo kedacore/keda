@@ -116,6 +116,7 @@ func (r *ScaledJobReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	if err != nil {
 		if errors.IsNotFound(err) {
 			r.updatePromMetricsOnDelete(req.String())
+			metricscollector.DeleteScalableObjectMetrics(req.Namespace, req.Name, false)
 			return ctrl.Result{}, nil
 		}
 		// Error reading the object - requeue the request.

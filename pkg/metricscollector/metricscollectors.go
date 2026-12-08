@@ -53,6 +53,9 @@ type MetricsCollector interface {
 
 	DeleteScalerMetrics(namespace string, scaledResource string, isScaledObject bool)
 
+	// DeleteScalableObjectMetrics deletes all metrics of a deleted ScaledObject or ScaledJob
+	DeleteScalableObjectMetrics(namespace string, name string, isScaledObject bool)
+
 	// RecordScalerLatency create a measurement of the latency to external metric
 	RecordScalerLatency(namespace string, scaledResource string, scaler string, triggerIndex int, metric string, isScaledObject bool, value time.Duration)
 
@@ -134,6 +137,13 @@ func RecordScalerMetric(namespace string, scaledObject string, scaler string, tr
 func DeleteScalerMetrics(namespace string, scaledObject string, isScaledObject bool) {
 	for _, element := range collectors {
 		element.DeleteScalerMetrics(namespace, scaledObject, isScaledObject)
+	}
+}
+
+// DeleteScalableObjectMetrics deletes all metrics of a deleted ScaledObject or ScaledJob, which would otherwise be exported until the operator restarts
+func DeleteScalableObjectMetrics(namespace string, name string, isScaledObject bool) {
+	for _, element := range collectors {
+		element.DeleteScalableObjectMetrics(namespace, name, isScaledObject)
 	}
 }
 

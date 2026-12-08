@@ -336,6 +336,11 @@ func (o *OtelMetrics) DeleteScalerMetrics(string, string, bool) {
 	// noop for OTel
 }
 
+func (o *OtelMetrics) DeleteScalableObjectMetrics(string, string, bool) {
+	// noop for OTel: the gauges only report what was recorded since the last collection,
+	// and the OpenTelemetry API has no way to remove an attribute set from a counter
+}
+
 // ScalerMetricsLatencyCallback reports the buffered keda.scaler.metrics.latency.seconds measurements and clears the buffer.
 func ScalerMetricsLatencyCallback(_ context.Context, obsrv api.Float64Observer) error {
 	otelValsMu.Lock()
