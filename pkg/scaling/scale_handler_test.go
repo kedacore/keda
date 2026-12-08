@@ -26,8 +26,10 @@ import (
 	"time"
 
 	"github.com/expr-lang/expr"
+	"github.com/go-logr/logr"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 	appsv1 "k8s.io/api/apps/v1"
 	v2 "k8s.io/api/autoscaling/v2"
@@ -60,6 +62,287 @@ const compositeMetricNameGlobal = "composite-metric"
 const testNameGlobal = "testName"
 
 var promMetricsCollectorOnce sync.Once
+
+func TestGetScaledObjectMetrics_CachedScalingModifiersFallback(t *testing.T) {
+	const primaryMetric = "s1-prometheus"
+	const backupMetric = "s0-prometheus"
+	tests := []struct {
+		name         string
+		literal      string
+		failPrimary  bool
+		failBackup   bool
+		primaryValue float64
+		want         float64
+	}{
+		{name: "formula order wins", primaryValue: 30, want: 30},
+		{name: "failed primary uses backup", failPrimary: true, want: 25},
+		{name: "both failed use fallback replicas", failPrimary: true, failBackup: true, want: 20},
+		{name: "both failed use final literal", literal: " ?? 8", failPrimary: true, failBackup: true, want: 8},
+		{name: "a real zero does not select the backup", primaryValue: 0, want: 0},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			client := mock_client.NewMockClient(ctrl)
+			statusWriter := mock_client.NewMockStatusWriter(ctrl)
+			primaryFailures, backupFailures := int32(1), int32(1)
+			pollingSO := &kedav1alpha1.ScaledObject{
+				ObjectMeta: metav1.ObjectMeta{Name: testNameGlobal, Namespace: testNamespaceGlobal},
+				Spec: kedav1alpha1.ScaledObjectSpec{
+					Fallback: &kedav1alpha1.Fallback{
+						FailureThreshold: 1,
+						Replicas:         2,
+						Behavior:         kedav1alpha1.FallbackBehaviorScalingModifiers,
+					},
+					Advanced: &kedav1alpha1.AdvancedConfig{
+						ScalingModifiers: kedav1alpha1.ScalingModifiers{
+							Formula:    "primary ?? backup" + tt.literal,
+							Target:     "10",
+							MetricType: v2.AverageValueMetricType,
+						},
+					},
+					Triggers: []kedav1alpha1.ScaleTriggers{
+						{Name: "backup", Type: "prometheus", UseCachedMetrics: true},
+						{Name: "primary", Type: "prometheus", UseCachedMetrics: true},
+					},
+				},
+				Status: kedav1alpha1.ScaledObjectStatus{
+					ExternalMetricNames: []string{backupMetric, primaryMetric},
+					Health: map[string]kedav1alpha1.HealthStatus{
+						primaryMetric: {NumberOfFailures: &primaryFailures, Status: kedav1alpha1.HealthStatusFailing},
+						backupMetric:  {NumberOfFailures: &backupFailures, Status: kedav1alpha1.HealthStatusFailing},
+					},
+				},
+			}
+			compiled, err := kedav1alpha1.ValidateAndCompileScalingModifiers(pollingSO)
+			require.NoError(t, err)
+			cachedSO := pollingSO.DeepCopy() // Deliberately does not see pollingSO's health updates.
+			if !tt.failPrimary {
+				health := cachedSO.Status.Health[primaryMetric]
+				*health.NumberOfFailures = 2 // Stale failure state must not hide a real observation.
+			}
+
+			primary := mock_scalers.NewMockScaler(ctrl)
+			backup := mock_scalers.NewMockScaler(ctrl)
+			primarySpec := createMetricSpec(10, primaryMetric)
+			backupSpec := createMetricSpec(10, backupMetric)
+			primaryConfig := scalersconfig.ScalerConfig{TriggerName: "primary", TriggerIndex: 1, TriggerUseCachedMetrics: true}
+			backupConfig := scalersconfig.ScalerConfig{TriggerName: "backup", TriggerIndex: 0, TriggerUseCachedMetrics: true}
+			primaryBuilder := cache.ScalerBuilder{
+				Scaler:       primary,
+				ScalerConfig: primaryConfig,
+				Factory: func(context.Context) (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
+					return primary, &primaryConfig, nil
+				},
+			}
+			backupBuilder := cache.ScalerBuilder{
+				Scaler:       backup,
+				ScalerConfig: backupConfig,
+				Factory: func(context.Context) (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
+					return backup, &backupConfig, nil
+				},
+			}
+			primary.EXPECT().GetMetricSpecForScaling(gomock.Any()).Return([]v2.MetricSpec{primarySpec}).Times(2)
+			backup.EXPECT().GetMetricSpecForScaling(gomock.Any()).Return([]v2.MetricSpec{backupSpec}).Times(2)
+			for _, input := range []struct {
+				scaler *mock_scalers.MockScaler
+				metric string
+				fail   bool
+				value  float64
+			}{
+				{primary, primaryMetric, tt.failPrimary, tt.primaryValue},
+				{backup, backupMetric, tt.failBackup, 25},
+			} {
+				if input.fail {
+					input.scaler.EXPECT().Close(gomock.Any()).Return(nil).Times(1)
+					input.scaler.EXPECT().GetMetricsAndActivity(gomock.Any(), input.metric).
+						Return(nil, false, errors.New("upstream timeout")).Times(2)
+				} else {
+					input.scaler.EXPECT().GetMetricsAndActivity(gomock.Any(), input.metric).
+						Return([]external_metrics.ExternalMetricValue{scalers.GenerateMetricInMili(input.metric, input.value)}, true, nil).Times(1)
+				}
+			}
+			client.EXPECT().Status().Return(statusWriter).Times(2)
+			statusWriter.EXPECT().Patch(gomock.Any(), pollingSO, gomock.Any()).Return(nil).Times(2)
+
+			scalerCache := &cache.ScalersCache{
+				ScaledObject:    cachedSO,
+				CompiledFormula: compiled,
+				Scalers: []cache.ScalerBuilder{
+					backupBuilder,
+					primaryBuilder,
+				},
+			}
+			key := pollingSO.GenerateIdentifier()
+			sh := scaleHandler{
+				client:                   client,
+				scalerCaches:             map[string]*cache.ScalersCache{key: scalerCache},
+				scalerCachesLock:         &sync.RWMutex{},
+				scaledObjectsMetricCache: metricscache.NewMetricsCache(),
+				subsLock:                 &sync.RWMutex{},
+			}
+
+			// Observe each trigger once on the polling path, then serve the same batch twice to HPA.
+			backupRecord, err := sh.observeMetric(t.Context(), logr.Discard(), pollingSO, scalerCache, 0, "backup", backupSpec, nil, RawMetricsPollingInterval)
+			require.NoError(t, err)
+			require.NoError(t, backupRecord.ScalerError)
+			primaryRecord, err := sh.observeMetric(t.Context(), logr.Discard(), pollingSO, scalerCache, 1, "primary", primarySpec, nil, RawMetricsPollingInterval)
+			require.NoError(t, err)
+			require.NoError(t, primaryRecord.ScalerError)
+			sh.scaledObjectsMetricCache.StoreRecords(key, map[string]metricscache.MetricsRecord{
+				primaryMetric: primaryRecord,
+				backupMetric:  backupRecord,
+			})
+			healthBefore := cachedSO.Status.DeepCopy().Health
+			for range 2 {
+				metrics, err := sh.GetScaledObjectMetrics(t.Context(), cachedSO.Name, cachedSO.Namespace, compositeMetricNameGlobal)
+				require.NoError(t, err)
+				require.NotNil(t, metrics)
+				require.Len(t, metrics.Items, 1)
+				assert.Equal(t, tt.want, metrics.Items[0].Value.AsApproximateFloat64())
+				assert.Equal(t, healthBefore, cachedSO.Status.Health)
+			}
+		})
+	}
+}
+
+func TestObserveMetric_CachedFailureDoesNotAdvanceThreshold(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	const metricName = "s0-prometheus"
+	failures := int32(1)
+	so := &kedav1alpha1.ScaledObject{
+		Spec: kedav1alpha1.ScaledObjectSpec{
+			Fallback: &kedav1alpha1.Fallback{
+				FailureThreshold: 2,
+				Replicas:         2,
+				Behavior:         kedav1alpha1.FallbackBehaviorStatic,
+			},
+		},
+		Status: kedav1alpha1.ScaledObjectStatus{
+			Health: map[string]kedav1alpha1.HealthStatus{
+				metricName: {NumberOfFailures: &failures, Status: kedav1alpha1.HealthStatusFailing},
+			},
+		},
+	}
+	sh := scaleHandler{client: mock_client.NewMockClient(ctrl)} // No status writes are allowed.
+	cached := metricscache.MetricsRecord{ScalerError: errors.New("upstream timeout")}
+	scalersCache := &cache.ScalersCache{ScaledObject: so}
+	for range 2 {
+		got, err := sh.observeMetric(t.Context(), logr.Discard(), so, scalersCache, 0, "primary", createMetricSpec(10, metricName), &cached, RawMetricsHPA)
+		require.NoError(t, err)
+		assert.Equal(t, cached, got)
+		assert.Equal(t, int32(1), *so.Status.Health[metricName].NumberOfFailures)
+	}
+}
+
+func TestObserveMetric_FailureThresholdCachedReadsAndRecovery(t *testing.T) {
+	ctrl := gomock.NewController(t)
+
+	const metricName = "s0-prometheus"
+	scaledObject := &kedav1alpha1.ScaledObject{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "fallback-lifecycle",
+			Namespace: "default",
+		},
+		Spec: kedav1alpha1.ScaledObjectSpec{
+			Fallback: &kedav1alpha1.Fallback{
+				FailureThreshold: 2,
+				Replicas:         2,
+				Behavior:         kedav1alpha1.FallbackBehaviorStatic,
+			},
+		},
+	}
+
+	client := mock_client.NewMockClient(ctrl)
+	statusWriter := mock_client.NewMockStatusWriter(ctrl)
+	client.EXPECT().Status().Return(statusWriter).AnyTimes()
+	statusWriter.EXPECT().
+		Patch(gomock.Any(), gomock.Any(), gomock.Any()).
+		Return(nil).
+		AnyTimes()
+
+	scaler := mock_scalers.NewMockScaler(ctrl)
+	config := scalersconfig.ScalerConfig{TriggerName: "primary"}
+
+	scalerCache := &cache.ScalersCache{
+		ScaledObject: scaledObject,
+		Scalers: []cache.ScalerBuilder{{
+			Scaler:       scaler,
+			ScalerConfig: config,
+			Factory: func(context.Context) (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
+				return scaler, &config, nil
+			},
+		}},
+	}
+
+	sh := scaleHandler{
+		client:   client,
+		subsLock: &sync.RWMutex{},
+	}
+	spec := createMetricSpec(10, metricName)
+	spec.External.Target.Type = v2.AverageValueMetricType
+	upstreamErr := errors.New("upstream timeout")
+
+	// Each failed observation makes an initial query and one retry.
+	scaler.EXPECT().
+		GetMetricsAndActivity(gomock.Any(), metricName).
+		Return(nil, false, upstreamErr).
+		Times(6)
+	scaler.EXPECT().Close(gomock.Any()).Return(nil).Times(3)
+
+	for failure := int32(1); failure <= 3; failure++ {
+		record, err := sh.observeMetric(
+			t.Context(), logr.Discard(), scaledObject, scalerCache,
+			0, "primary", spec, nil, RawMetricsPollingInterval,
+		)
+		require.NoError(t, err)
+		require.Equal(t, failure, *scaledObject.Status.Health[metricName].NumberOfFailures)
+
+		if failure <= 2 {
+			require.ErrorIs(t, record.ScalerError, upstreamErr)
+			require.False(t, record.FallbackActive)
+		} else {
+			require.NoError(t, record.ScalerError)
+			require.True(t, record.FallbackActive)
+			require.Len(t, record.Metric, 1)
+			assert.Equal(t, 20.0, record.Metric[0].Value.AsApproximateFloat64())
+		}
+
+		// Repeated reads must not turn one observation into multiple failures.
+		for range 2 {
+			cached, err := sh.observeMetric(
+				t.Context(), logr.Discard(), scaledObject, scalerCache,
+				0, "primary", spec, &record, RawMetricsHPA,
+			)
+			require.NoError(t, err)
+			assert.Equal(t, record, cached)
+			assert.Equal(t, failure, *scaledObject.Status.Health[metricName].NumberOfFailures)
+		}
+	}
+
+	scaler.EXPECT().
+		GetMetricsAndActivity(gomock.Any(), metricName).
+		Return(
+			[]external_metrics.ExternalMetricValue{
+				scalers.GenerateMetricInMili(metricName, 7),
+			},
+			true,
+			nil,
+		).
+		Times(1)
+
+	recovered, err := sh.observeMetric(
+		t.Context(), logr.Discard(), scaledObject, scalerCache,
+		0, "primary", spec, nil, RawMetricsPollingInterval,
+	)
+	require.NoError(t, err)
+	require.NoError(t, recovered.ScalerError)
+	require.False(t, recovered.FallbackActive)
+	require.Len(t, recovered.Metric, 1)
+	assert.Equal(t, 7.0, recovered.Metric[0].Value.AsApproximateFloat64())
+	assert.Equal(t, int32(0), *scaledObject.Status.Health[metricName].NumberOfFailures)
+}
 
 func TestGetScaledObjectMetrics_DirectCall(t *testing.T) {
 	scaledObjectName := testNameGlobal

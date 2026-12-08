@@ -689,6 +689,77 @@ func TestUpdateStatusConcurrency(t *testing.T) {
 	wg.Wait()
 }
 
+func TestConcurrentFailuresSameMetric(t *testing.T) {
+	ctrl := gomock.NewController(t)
+
+	client := mock_client.NewMockClient(ctrl)
+	statusWriter := mock_client.NewMockStatusWriter(ctrl)
+	client.EXPECT().Status().Return(statusWriter).AnyTimes()
+	statusWriter.EXPECT().
+		Patch(gomock.Any(), gomock.Any(), gomock.Any()).
+		Return(nil).
+		AnyTimes()
+
+	const observations = 200
+	so := &kedav1alpha1.ScaledObject{
+		ObjectMeta: metav1.ObjectMeta{Name: "concurrent", Namespace: "default"},
+		Spec: kedav1alpha1.ScaledObjectSpec{
+			Fallback: &kedav1alpha1.Fallback{
+				FailureThreshold: observations + 1,
+				Replicas:         2,
+				Behavior:         kedav1alpha1.FallbackBehaviorStatic,
+			},
+		},
+	}
+
+	handler := ScaledObjectHandler{
+		Ctx:          t.Context(),
+		KubeClient:   client,
+		UpdateLock:   &sync.RWMutex{},
+		ScaledObject: so,
+	}
+	spec := createMetricSpec(10)
+	upstreamErr := errors.New("upstream timeout")
+
+	var wg sync.WaitGroup
+	wg.Add(observations)
+	for range observations {
+		go func() {
+			defer wg.Done()
+			_, mode, err := GetMetricsWithFallbackMode(
+				handler, nil, upstreamErr, metricName, spec,
+			)
+			if mode != MetricFallbackNone || !errors.Is(err, upstreamErr) {
+				t.Errorf("got mode %v and error %v; want no fallback and upstream error", mode, err)
+			}
+		}()
+	}
+	wg.Wait()
+
+	health, ok := so.Status.Health[metricName]
+	if !ok || health.NumberOfFailures == nil {
+		t.Fatal("missing failure count")
+	}
+	if got := *health.NumberOfFailures; got != observations {
+		t.Errorf("failure count = %d, want %d", got, observations)
+	}
+}
+
+func TestIncrementFailureReturnsIndependentCount(t *testing.T) {
+	so := &kedav1alpha1.ScaledObject{}
+	handler := newHandler(nil, nil, so)
+
+	first := handler.IncrementFailure(metricName)
+	second := handler.IncrementFailure(metricName)
+
+	if first != 1 {
+		t.Fatalf("first observation: got %d, want 1", first)
+	}
+	if second != 2 {
+		t.Fatalf("second observation: got %d, want 2", second)
+	}
+}
+
 // newHandler builds a ScaledObjectHandler for tests with a fresh per-ScaledObject lock.
 func newHandler(client *mock_client.MockClient, scaleClient *mock_scale.MockScalesGetter, so *kedav1alpha1.ScaledObject) ScaledObjectHandler {
 	return ScaledObjectHandler{
