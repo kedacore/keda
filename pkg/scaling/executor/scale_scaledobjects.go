@@ -84,10 +84,21 @@ func (e *scaleExecutor) RequestScale(ctx context.Context, scaledObject *kedav1al
 			logger.V(1).Info("Some triggers defined in ScaledObject are not working correctly")
 		default:
 			// triggers are active, but we didn't need to scale (replica count > 0)
-			result.LastActiveTime = &metav1.Time{Time: time.Now()}
+			// Throttling preserves cooldown because the first inactive evaluation records a fresh timestamp.
+			cooldownPeriod := getCooldownPeriod(scaledObject)
+			if scaledObject.IsCooldownPeriodRelevant() && cooldownPeriod > 0 &&
+				(scaledObject.Status.LastActiveTime == nil || time.Since(scaledObject.Status.LastActiveTime.Time) >= cooldownPeriod/2) {
+				result.LastActiveTime = &metav1.Time{Time: time.Now()}
+			}
 		}
 	} else {
 		// isActive == false
+		// Unknown with recorded activity conservatively starts a full cooldown. Without a
+		// recorded timestamp, initialCooldownPeriod still applies from creation.
+		activeCondition := scaledObject.Status.Conditions.GetActiveCondition()
+		if activeCondition.IsTrue() || (activeCondition.IsUnknown() && scaledObject.Status.LastActiveTime != nil) {
+			result.LastActiveTime = &metav1.Time{Time: time.Now()}
+		}
 		result.Conditions.SetActiveCondition(metav1.ConditionFalse, "ScalerNotActive", "Scaling is not performed because triggers are not active")
 		switch {
 		case isError && scaledObject.Spec.Fallback != nil && scaledObject.Spec.Fallback.Replicas != 0:
@@ -194,8 +205,8 @@ func (e *scaleExecutor) getHPAHealth(ctx context.Context, logger logr.Logger, sc
 	return "", "", ""
 }
 
-// An object will be scaled down to 0 only if it's passed its cooldown period
-// or if LastActiveTime is nil and scale in is not paused
+// A ScaleTarget is scaled down after cooldownPeriod from its last activity, or after initialCooldownPeriod
+// from ScaledObject creation when LastActiveTime is nil.
 func (e *scaleExecutor) scaleToZeroOrIdle(ctx context.Context, logger logr.Logger, scaledObject *kedav1alpha1.ScaledObject, result *ScaleResult) {
 	if scaledObject.NeedToPauseScaleIn() {
 		// The Pause Scale Down annotation is set so we should not scale down this target
@@ -203,7 +214,7 @@ func (e *scaleExecutor) scaleToZeroOrIdle(ctx context.Context, logger logr.Logge
 		return
 	}
 
-	var initialCooldownPeriod, cooldownPeriod time.Duration
+	var initialCooldownPeriod time.Duration
 
 	if scaledObject.Spec.InitialCooldownPeriod != nil {
 		initialCooldownPeriod = time.Second * time.Duration(*scaledObject.Spec.InitialCooldownPeriod)
@@ -211,16 +222,16 @@ func (e *scaleExecutor) scaleToZeroOrIdle(ctx context.Context, logger logr.Logge
 		initialCooldownPeriod = time.Second * time.Duration(defaultInitialCooldownPeriod)
 	}
 
-	if scaledObject.Spec.CooldownPeriod != nil {
-		cooldownPeriod = time.Second * time.Duration(*scaledObject.Spec.CooldownPeriod)
-	} else {
-		cooldownPeriod = time.Second * time.Duration(defaultCooldownPeriod)
+	cooldownPeriod := getCooldownPeriod(scaledObject)
+
+	lastActiveTime := scaledObject.Status.LastActiveTime
+	if result.LastActiveTime != nil {
+		lastActiveTime = result.LastActiveTime
 	}
 
-	// LastActiveTime can be nil if the ScaleTarget was scaled outside of KEDA.
-	// In this case we will ignore the cooldown period and scale it down
-	if (scaledObject.Status.LastActiveTime == nil && scaledObject.CreationTimestamp.Add(initialCooldownPeriod).Before(time.Now())) || (scaledObject.Status.LastActiveTime != nil &&
-		scaledObject.Status.LastActiveTime.Add(cooldownPeriod).Before(time.Now())) {
+	// When LastActiveTime is nil, initialCooldownPeriod is measured from ScaledObject creation.
+	if (lastActiveTime == nil && scaledObject.CreationTimestamp.Add(initialCooldownPeriod).Before(time.Now())) || (lastActiveTime != nil &&
+		lastActiveTime.Add(cooldownPeriod).Before(time.Now())) {
 		// or last time a trigger was active was > cooldown period, so scale in.
 		idleValue, scaleToReplicas := getIdleOrMinimumReplicaCount(scaledObject)
 
@@ -244,7 +255,7 @@ func (e *scaleExecutor) scaleToZeroOrIdle(ctx context.Context, logger logr.Logge
 				"Failed to deactivate %s %s/%s from %d to %d: %v", scaledObject.Status.ScaleTargetKind, scaledObject.Namespace, scaledObject.Spec.ScaleTargetRef.Name, currentReplicas, scaleToReplicas, err)
 		}
 	} else {
-		logger.V(1).Info("ScaleTarget cooling down", "LastActiveTime", scaledObject.Status.LastActiveTime, "CoolDownPeriod", cooldownPeriod)
+		logger.V(1).Info("ScaleTarget cooling down", "LastActiveTime", lastActiveTime, "CoolDownPeriod", cooldownPeriod)
 		result.Conditions.SetActiveCondition(metav1.ConditionFalse, "ScalerCooldown", "Scaler cooling down because triggers are not active")
 	}
 }
@@ -348,4 +359,11 @@ func getIdleOrMinimumReplicaCount(scaledObject *kedav1alpha1.ScaledObject) (bool
 	}
 
 	return false, *scaledObject.Spec.MinReplicaCount
+}
+
+func getCooldownPeriod(scaledObject *kedav1alpha1.ScaledObject) time.Duration {
+	if scaledObject.Spec.CooldownPeriod != nil {
+		return time.Second * time.Duration(*scaledObject.Spec.CooldownPeriod)
+	}
+	return time.Second * time.Duration(defaultCooldownPeriod)
 }
