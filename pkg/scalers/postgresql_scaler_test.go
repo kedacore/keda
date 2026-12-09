@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/go-logr/logr"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	kedav1alpha1 "github.com/kedacore/keda/v2/apis/keda/v1alpha1"
 	"github.com/kedacore/keda/v2/pkg/scalers/scalersconfig"
@@ -76,6 +77,10 @@ var testPostgreSQLConnectionstring = []postgreSQLConnectionStringTestData{
 	{metadata: map[string]string{"query": "test_query", "targetQueryValue": "5", "host": "localhost", "port": "1234", "dbName": "testDb", "userName": "user", "sslmode": "required"}, connectionString: "host=localhost port=1234 user=user dbname=testDb sslmode=required password="},
 	// from meta, multiple hosts
 	{metadata: map[string]string{"query": "test_query", "targetQueryValue": "5", "host": "host1,host2", "port": "1234", "dbName": "testDb", "userName": "user", "sslmode": "required"}, connectionString: "host=host1,host2 port=1234 user=user dbname=testDb sslmode=required password="},
+	// from meta, targetSessionAttrs
+	{metadata: map[string]string{"query": "test_query", "targetQueryValue": "5", "host": "localhost", "port": "1234", "dbName": "testDb", "userName": "user", "sslmode": "required", "targetSessionAttrs": "read-write"}, connectionString: "host=localhost port=1234 user=user dbname=testDb sslmode=required target_session_attrs=read-write password="},
+	// from meta, multiple hosts and targetSessionAttrs
+	{metadata: map[string]string{"query": "test_query", "targetQueryValue": "5", "host": "host1,host2", "port": "1234", "dbName": "testDb", "userName": "user", "sslmode": "required", "targetSessionAttrs": "read-write"}, connectionString: "host=host1,host2 port=1234 user=user dbname=testDb sslmode=required target_session_attrs=read-write password="},
 }
 
 func TestPostgreSQLConnectionStringGeneration(t *testing.T) {
@@ -88,6 +93,38 @@ func TestPostgreSQLConnectionStringGeneration(t *testing.T) {
 		if meta.Connection != testData.connectionString {
 			t.Errorf("Error generating connectionString, expected '%s' and get '%s'", testData.connectionString, meta.Connection)
 		}
+	}
+}
+
+func TestPostgreSQLTargetSessionAttrsMultiHostParsing(t *testing.T) {
+	meta, _, err := parsePostgreSQLMetadata(logr.Discard(), &scalersconfig.ScalerConfig{
+		TriggerMetadata: map[string]string{
+			"query":              "test_query",
+			"targetQueryValue":   "5",
+			"host":               "host1,host2",
+			"port":               "1234",
+			"dbName":             "testDb",
+			"userName":           "user",
+			"sslmode":            "require",
+			"targetSessionAttrs": "read-write",
+		},
+	})
+	if err != nil {
+		t.Fatal("Could not parse metadata:", err)
+	}
+
+	config, err := pgconn.ParseConfig(meta.Connection)
+	if err != nil {
+		t.Fatalf("generated connection string is not valid for pgx: %v", err)
+	}
+	if config.Host != "host1" {
+		t.Errorf("expected primary host host1, got %q", config.Host)
+	}
+	if len(config.Fallbacks) != 1 || config.Fallbacks[0].Host != "host2" {
+		t.Errorf("expected fallback hosts [host2], got %v", config.Fallbacks)
+	}
+	if config.ValidateConnect == nil {
+		t.Error("expected target_session_attrs=read-write to set a connection validator, got none")
 	}
 }
 

@@ -5119,6 +5119,13 @@
                     "triggerAuthenticationVariableReadable": true
                 },
                 {
+                    "name": "targetSessionAttrs",
+                    "type": "string",
+                    "optional": true,
+                    "metadataVariableReadable": true,
+                    "triggerAuthenticationVariableReadable": true
+                },
+                {
                     "name": "password",
                     "type": "string",
                     "optional": true,
