@@ -36,11 +36,12 @@ import (
 var log = logf.Log.WithName("grpc_server")
 
 type GrpcServer struct {
-	server        *grpc.Server
-	address       string
-	certDir       string
-	certsReady    chan struct{}
-	scalerHandler *scaling.ScaleHandler
+	server            *grpc.Server
+	address           string
+	certDir           string
+	certsReady        chan struct{}
+	insecurePlaintext bool
+	scalerHandler     *scaling.ScaleHandler
 	api.UnimplementedMetricsServiceServer
 	api.UnimplementedRawMetricsServiceServer
 }
@@ -127,13 +128,20 @@ func (s *GrpcServer) UnsubscribeMetric(ctx context.Context, request *api.Subscri
 	}, nil
 }
 
-// NewGrpcServer creates a new instance of GrpcServer
+// NewGrpcServer creates a Metrics Service server using mutual TLS.
 func NewGrpcServer(scaleHandler *scaling.ScaleHandler, address, certDir string, certsReady chan struct{}) GrpcServer {
+	return NewGrpcServerWithTransport(scaleHandler, address, certDir, certsReady, false)
+}
+
+// NewGrpcServerWithTransport creates a Metrics Service server with plaintext gRPC
+// only when insecurePlaintext is true.
+func NewGrpcServerWithTransport(scaleHandler *scaling.ScaleHandler, address, certDir string, certsReady chan struct{}, insecurePlaintext bool) GrpcServer {
 	return GrpcServer{
-		address:       address,
-		scalerHandler: scaleHandler,
-		certDir:       certDir,
-		certsReady:    certsReady,
+		address:           address,
+		scalerHandler:     scaleHandler,
+		certDir:           certDir,
+		certsReady:        certsReady,
+		insecurePlaintext: insecurePlaintext,
 	}
 }
 
@@ -150,37 +158,50 @@ func (s *GrpcServer) startServer() error {
 	return nil
 }
 
-// Start starts a new gRPC Metrics Service, this implements Runnable interface
-// of controller-runtime Manager, so we can use mgr.Add() to start this component.
-func (s *GrpcServer) Start(ctx context.Context) error {
-	<-s.certsReady
-	if s.server == nil {
+func (s *GrpcServer) newServer(ctx context.Context) (*grpc.Server, error) {
+	var opts []grpc.ServerOption
+	if !s.insecurePlaintext {
+		select {
+		case <-s.certsReady:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+
 		creds, err := utils.LoadGrpcTLSCredentials(ctx, s.certDir, true)
+		if err != nil {
+			return nil, err
+		}
+		opts = append(opts, grpc.Creds(creds))
+	}
+
+	if serverMetrics := metricscollector.GetServerMetrics(); serverMetrics != nil {
+		opts = append(
+			opts,
+			grpc.ChainStreamInterceptor(serverMetrics.StreamServerInterceptor()),
+			grpc.ChainUnaryInterceptor(serverMetrics.UnaryServerInterceptor()),
+		)
+	}
+
+	server := grpc.NewServer(opts...)
+	api.RegisterMetricsServiceServer(server, s)
+	api.RegisterRawMetricsServiceServer(server, s)
+	return server, nil
+}
+
+// Start starts a new gRPC Metrics Service as a controller-runtime Manager runnable.
+func (s *GrpcServer) Start(ctx context.Context) error {
+	if s.server == nil {
+		server, err := s.newServer(ctx)
 		if err != nil {
 			return err
 		}
-
-		grpcServerOpts := []grpc.ServerOption{
-			grpc.Creds(creds),
-		}
-
-		if metricscollector.GetServerMetrics() != nil {
-			grpcServerOpts = append(
-				grpcServerOpts,
-				grpc.ChainStreamInterceptor(metricscollector.GetServerMetrics().StreamServerInterceptor()),
-				grpc.ChainUnaryInterceptor(metricscollector.GetServerMetrics().UnaryServerInterceptor()),
-			)
-		}
-
-		s.server = grpc.NewServer(grpcServerOpts...)
-		api.RegisterMetricsServiceServer(s.server, s)
-		api.RegisterRawMetricsServiceServer(s.server, s)
+		s.server = server
 	}
 
 	errChan := make(chan error)
 
 	go func() {
-		log.Info("Starting Metrics Service gRPC Server", "address", s.address)
+		log.Info("Starting Metrics Service gRPC Server", "address", s.address, "insecurePlaintext", s.insecurePlaintext)
 		if err := s.startServer(); err != nil {
 			err := fmt.Errorf("unable to start Metrics Service gRPC server on address %s, error: %w", s.address, err)
 			log.Error(err, "error starting Metrics Service gRPC server")
