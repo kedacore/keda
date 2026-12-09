@@ -2,9 +2,13 @@ package scalers
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"net"
 	"testing"
 
 	"github.com/go-logr/logr"
+	"github.com/jackc/pgx/v5"
 
 	kedav1alpha1 "github.com/kedacore/keda/v2/apis/keda/v1alpha1"
 	"github.com/kedacore/keda/v2/pkg/scalers/scalersconfig"
@@ -214,5 +218,95 @@ func TestParsePostgreSQLMetadata(t *testing.T) {
 		if err == nil && testData.raisesError {
 			t.Error("Expected error but got success")
 		}
+	}
+}
+
+func TestPostgreSQLAzureBeforeConnectFetchesFreshTokenPerConnection(t *testing.T) {
+	previous := getAzureAccessToken
+	t.Cleanup(func() { getAzureAccessToken = previous })
+
+	tokens := []string{"initial-token", "refreshed-token"}
+	fetches := 0
+	getAzureAccessToken = func(context.Context, *postgreSQLMetadata, string) (string, error) {
+		token := tokens[fetches]
+		fetches++
+		return token, nil
+	}
+
+	hook := azureBeforeConnect(&postgreSQLMetadata{})
+
+	first := &pgx.ConnConfig{}
+	if err := hook(context.Background(), first); err != nil {
+		t.Fatal("Could not run the BeforeConnect hook:", err)
+	}
+	if first.Password != "initial-token" {
+		t.Errorf("expected the first connection to carry %q, got %q", "initial-token", first.Password)
+	}
+
+	// The first token has expired by the time the pool opens its next connection,
+	// so that connection has to carry a freshly fetched token instead
+	second := &pgx.ConnConfig{}
+	if err := hook(context.Background(), second); err != nil {
+		t.Fatal("Could not run the BeforeConnect hook:", err)
+	}
+	if second.Password != "refreshed-token" {
+		t.Errorf("expected the new connection to carry %q, got %q", "refreshed-token", second.Password)
+	}
+	if fetches != 2 {
+		t.Errorf("expected one token fetch per connection, got %d", fetches)
+	}
+}
+
+func TestPostgreSQLAzureBeforeConnectPropagatesTokenError(t *testing.T) {
+	previous := getAzureAccessToken
+	t.Cleanup(func() { getAzureAccessToken = previous })
+
+	getAzureAccessToken = func(context.Context, *postgreSQLMetadata, string) (string, error) {
+		return "", errors.New("token fetch failed")
+	}
+
+	hook := azureBeforeConnect(&postgreSQLMetadata{})
+	if err := hook(context.Background(), &pgx.ConnConfig{}); err == nil {
+		t.Fatal("expected opening a connection to fail when the token cannot be fetched")
+	}
+}
+
+func TestPostgreSQLAzureWorkloadFetchesTokenPerConnection(t *testing.T) {
+	// Reserve a local port, close it, and then attempt to connect to it to trigger the BeforeConnect hook
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	host, port, err := net.SplitHostPort(listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener.Close()
+
+	previous := getAzureAccessToken
+	t.Cleanup(func() { getAzureAccessToken = previous })
+
+	fetches := 0
+	getAzureAccessToken = func(context.Context, *postgreSQLMetadata, string) (string, error) {
+		fetches++
+		return "access-token", nil
+	}
+
+	meta := &postgreSQLMetadata{
+		Connection: fmt.Sprintf("host=%s port=%s user=keda_user dbname=keda sslmode=disable %%PASSWORD%%", host, port),
+	}
+	db, err := openAzureWorkloadConnection(meta)
+	if err != nil {
+		t.Fatal("Could not open connection:", err)
+	}
+	defer db.Close()
+
+	for range 2 {
+		if err := db.PingContext(context.Background()); err == nil {
+			t.Fatal("expected ping to fail against a closed port")
+		}
+	}
+	if fetches != 2 {
+		t.Fatalf("expected a token to be fetched for each of 2 connection attempts, got %d", fetches)
 	}
 }
