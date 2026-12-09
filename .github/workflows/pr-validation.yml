@@ -206,7 +206,7 @@ jobs:
         run: |
           python3 -B -m unittest discover -s hack -p 'verify_go_versions_test.py'
           python3 -B hack/verify_go_versions.py
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: 'go.mod'
       - uses: pre-commit/action@2c7b3805fd2a0fd8c1884dcaebf91fc102a13ecd # v3.0.1
