@@ -27,6 +27,9 @@ const (
 	// Azure AD resource ID for Azure Database for PostgreSQL is https://ossrdbms-aad.database.windows.net
 	// https://learn.microsoft.com/en-us/azure/postgresql/single-server/how-to-connect-with-managed-identity
 	azureDatabasePostgresResource = "https://ossrdbms-aad.database.windows.net/.default"
+
+	// pgIsInRecoveryQuery reports whether the connected node is a standby (read-only replica).
+	pgIsInRecoveryQuery = "SELECT pg_is_in_recovery()"
 )
 
 var (
@@ -214,7 +217,30 @@ func (s *postgreSQLScaler) getActiveNumber(ctx context.Context) (float64, error)
 		}
 	}
 
-	err := s.connection.QueryRowContext(ctx, s.metadata.Query).Scan(&id)
+	// Acquire one pooled connection and run the role check and the user query on
+	// it, so a connection left on the demoted primary after a failover cannot
+	// silently serve stale values.
+	conn, err := s.connection.Conn(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("could not acquire postgreSQL connection: %w", err)
+	}
+	defer conn.Close()
+
+	// After a failover a pooled connection can keep pointing at the demoted
+	// primary, which usually comes back as a read-only standby at the same
+	// address. Refuse to read metrics from such a node instead of silently
+	// scaling on stale values; the error surfaces in the trigger status.
+	var inRecovery bool
+	if err := conn.QueryRowContext(ctx, pgIsInRecoveryQuery).Scan(&inRecovery); err != nil {
+		return 0, fmt.Errorf("could not verify postgreSQL node role: %w", err)
+	}
+	if inRecovery {
+		err := fmt.Errorf("connected postgreSQL node is a standby (pg_is_in_recovery() returned true)")
+		s.logger.Error(err, "The connected postgreSQL node is a standby. After a failover the connection pool can keep pointing at the demoted primary; point the trigger at the primary node.")
+		return 0, err
+	}
+
+	err = conn.QueryRowContext(ctx, s.metadata.Query).Scan(&id)
 	if err != nil {
 		s.logger.Error(err, fmt.Sprintf("could not query postgreSQL: %s", err))
 		return 0, fmt.Errorf("could not query postgreSQL: %w", err)

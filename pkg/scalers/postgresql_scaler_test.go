@@ -2,6 +2,11 @@ package scalers
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
+	"errors"
+	"io"
+	"strings"
 	"testing"
 
 	"github.com/go-logr/logr"
@@ -215,4 +220,134 @@ func TestParsePostgreSQLMetadata(t *testing.T) {
 			t.Error("Expected error but got success")
 		}
 	}
+}
+
+// fakePGResult is the canned answer for one query executed against fakePGConn.
+type fakePGResult struct {
+	columns []string
+	values  []driver.Value
+	err     error
+}
+
+// fakePGConn answers queued queries in order, tracking which queries ran.
+type fakePGConn struct {
+	queries []string
+	results []fakePGResult
+}
+
+func (c *fakePGConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("not implemented") }
+func (c *fakePGConn) Close() error                        { return nil }
+func (c *fakePGConn) Begin() (driver.Tx, error)           { return nil, errors.New("not implemented") }
+
+func (c *fakePGConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+	c.queries = append(c.queries, query)
+	if len(c.results) == 0 {
+		return nil, errors.New("unexpected query: " + query)
+	}
+	result := c.results[0]
+	c.results = c.results[1:]
+	if result.err != nil {
+		return nil, result.err
+	}
+	return &fakePGRows{columns: result.columns, values: result.values}, nil
+}
+
+type fakePGRows struct {
+	columns []string
+	values  []driver.Value
+	pos     int
+}
+
+func (r *fakePGRows) Columns() []string { return r.columns }
+func (r *fakePGRows) Close() error      { return nil }
+func (r *fakePGRows) Next(dest []driver.Value) error {
+	if r.pos >= len(r.values) {
+		return io.EOF
+	}
+	dest[0] = r.values[r.pos]
+	r.pos++
+	return nil
+}
+
+// fakePGDriver hands every new connection the fakePGConn last set by a test.
+var fakePGCurrentConn *fakePGConn
+
+type fakePGDriver struct{}
+
+func (fakePGDriver) Open(string) (driver.Conn, error) { return fakePGCurrentConn, nil }
+
+func init() {
+	sql.Register("kedaFakePostgreSQL", fakePGDriver{})
+}
+
+func newFakePostgreSQLScaler(t *testing.T, results []fakePGResult) *postgreSQLScaler {
+	t.Helper()
+	fakePGCurrentConn = &fakePGConn{results: results}
+	db, err := sql.Open("kedaFakePostgreSQL", "")
+	if err != nil {
+		t.Fatal("Could not open fake postgreSQL connection:", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	return &postgreSQLScaler{
+		metadata:   &postgreSQLMetadata{Query: "SELECT COALESCE(SUM(value), 0) FROM queue"},
+		connection: db,
+		logger:     logr.Discard(),
+	}
+}
+
+func TestPostgreSQLGetMetricsAndActivity(t *testing.T) {
+	t.Run("primary node serves the metric", func(t *testing.T) {
+		scaler := newFakePostgreSQLScaler(t, []fakePGResult{
+			{columns: []string{"pg_is_in_recovery"}, values: []driver.Value{false}},
+			{columns: []string{"value"}, values: []driver.Value{float64(42)}},
+		})
+
+		metrics, active, err := scaler.GetMetricsAndActivity(context.Background(), "s0-postgresql")
+		if err != nil {
+			t.Fatal("Expected success but got error", err)
+		}
+		if len(metrics) != 1 || metrics[0].Value.AsApproximateFloat64() != 42 {
+			t.Errorf("Expected metric value 42, got %v", metrics[0].Value)
+		}
+		if !active {
+			t.Error("Expected activation threshold to be exceeded")
+		}
+		if got := scaler.connection.Stats().InUse; got != 0 {
+			t.Errorf("Expected pooled connection to be released, got %d in use", got)
+		}
+	})
+
+	t.Run("standby node refuses to serve the metric", func(t *testing.T) {
+		scaler := newFakePostgreSQLScaler(t, []fakePGResult{
+			{columns: []string{"pg_is_in_recovery"}, values: []driver.Value{true}},
+		})
+
+		_, _, err := scaler.GetMetricsAndActivity(context.Background(), "s0-postgresql")
+		if err == nil {
+			t.Fatal("Expected error but got success")
+		}
+		if !strings.Contains(err.Error(), "standby") {
+			t.Errorf("Expected standby error, got %q", err.Error())
+		}
+		conn := fakePGCurrentConn
+		for _, query := range conn.queries {
+			if strings.Contains(query, "FROM queue") {
+				t.Errorf("The user query must not run on a standby, but ran: %s", query)
+			}
+		}
+	})
+
+	t.Run("role check failure errors instead of guessing", func(t *testing.T) {
+		scaler := newFakePostgreSQLScaler(t, []fakePGResult{
+			{err: errors.New("permission denied")},
+		})
+
+		_, _, err := scaler.GetMetricsAndActivity(context.Background(), "s0-postgresql")
+		if err == nil {
+			t.Fatal("Expected error but got success")
+		}
+		if !strings.Contains(err.Error(), "node role") {
+			t.Errorf("Expected node role error, got %q", err.Error())
+		}
+	})
 }
