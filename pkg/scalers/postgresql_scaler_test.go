@@ -3,7 +3,6 @@ package scalers
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net"
 	"testing"
 
@@ -272,19 +271,16 @@ func TestPostgreSQLAzureBeforeConnectPropagatesTokenError(t *testing.T) {
 }
 
 func TestPostgreSQLAzureWorkloadFetchesTokenPerConnection(t *testing.T) {
-	// Reserve a local port, close it, and then attempt to connect to it to trigger the BeforeConnect hook
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	host, port, err := net.SplitHostPort(listener.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	listener.Close()
-
 	previous := getAzureAccessToken
 	t.Cleanup(func() { getAzureAccessToken = previous })
+
+	previousDial := azureDialFunc
+	t.Cleanup(func() { azureDialFunc = previousDial })
+
+	// Refuse every dial so the pings fail without ever touching the real network at all.
+	azureDialFunc = func(context.Context, string, string) (net.Conn, error) {
+		return nil, errors.New("connection refused by test dialer")
+	}
 
 	fetches := 0
 	getAzureAccessToken = func(context.Context, *postgreSQLMetadata, string) (string, error) {
@@ -293,7 +289,7 @@ func TestPostgreSQLAzureWorkloadFetchesTokenPerConnection(t *testing.T) {
 	}
 
 	meta := &postgreSQLMetadata{
-		Connection: fmt.Sprintf("host=%s port=%s user=keda_user dbname=keda sslmode=disable %%PASSWORD%%", host, port),
+		Connection: "host=localhost port=5432 user=keda_user dbname=keda sslmode=disable %PASSWORD%",
 	}
 	db, err := openAzureWorkloadConnection(meta)
 	if err != nil {
@@ -303,7 +299,7 @@ func TestPostgreSQLAzureWorkloadFetchesTokenPerConnection(t *testing.T) {
 
 	for range 2 {
 		if err := db.PingContext(context.Background()); err == nil {
-			t.Fatal("expected ping to fail against a closed port")
+			t.Fatal("expected ping to fail when the connection is refused")
 		}
 	}
 	if fetches != 2 {

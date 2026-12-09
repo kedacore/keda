@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"net"
 	"regexp"
 	"strings"
 	"unicode"
@@ -164,6 +165,9 @@ func buildConnArray(meta *postgreSQLMetadata) []string {
 	return params
 }
 
+// azureDialFunc, when set, is used to dial new connections, and it's a variable so tests can replace the network dial entirely.
+var azureDialFunc func(ctx context.Context, network, address string) (net.Conn, error)
+
 // openAzureWorkloadConnection opens a connection pool that fetches a fresh Azure access token for every new connection
 // Tokens are only checked when a connection is established, so open connections stay valid after their token expires
 func openAzureWorkloadConnection(meta *postgreSQLMetadata) (*sql.DB, error) {
@@ -171,6 +175,9 @@ func openAzureWorkloadConnection(meta *postgreSQLMetadata) (*sql.DB, error) {
 	connConfig, err := pgx.ParseConfig(passwordConnPattern.ReplaceAllString(meta.Connection, ""))
 	if err != nil {
 		return nil, fmt.Errorf("error parsing postgreSQL connection config: %w", err)
+	}
+	if azureDialFunc != nil {
+		connConfig.DialFunc = azureDialFunc
 	}
 
 	return stdlib.OpenDB(*connConfig, stdlib.OptionBeforeConnect(azureBeforeConnect(meta))), nil
