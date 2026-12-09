@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -56,6 +57,8 @@ var k8sClient client.Client
 
 var ctx context.Context
 var cancel context.CancelFunc
+
+var promMetricsCollectorOnce sync.Once
 
 const scaledJobKubernetesAPITimeout = 5 * time.Second
 
@@ -132,7 +135,9 @@ var _ = BeforeSuite(func() {
 	ctx, cancel = context.WithCancel(context.Background())
 
 	// Record the operator's Prometheus metrics, so that tests can check what the controllers leave behind
-	metricscollector.NewMetricsCollectors(metricscollector.Options{EnablePrometheusMetrics: true})
+	promMetricsCollectorOnce.Do(func() {
+		metricscollector.NewMetricsCollectors(metricscollector.Options{EnablePrometheusMetrics: true})
+	})
 
 	k8sManager, err := ctrl.NewManager(cfg, ctrl.Options{
 		Scheme: scheme.Scheme,
