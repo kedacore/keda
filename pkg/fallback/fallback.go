@@ -135,7 +135,7 @@ func GetMetricsWithFallback(soh ScaledObjectHandler, metrics []external_metrics.
 	case !isFallbackEnabled(scaledObject):
 		return nil, false, suppressedError
 	case !HasValidFallback(scaledObject):
-		log.Info("Failed to validate ScaledObject Spec. Please check that parameters are positive integers", "scaledObject.Namespace", scaledObject.Namespace, "scaledObject.Name", scaledObject.Name)
+		log.Info("Failed to validate ScaledObject Spec. Please check that parameters are positive numbers", "scaledObject.Namespace", scaledObject.Namespace, "scaledObject.Name", scaledObject.Name)
 		return nil, false, suppressedError
 	}
 
@@ -284,7 +284,8 @@ func doFallback(soh ScaledObjectHandler, metricSpec v2.MetricSpec, metricName st
 		}
 	} else {
 		value, _ := strconv.ParseFloat(scaledObject.Spec.Advanced.ScalingModifiers.Target, 64)
-		normalisationValue = value
+		// Match HPA construction: truncate the target to milli units before multiplying by replicas.
+		normalisationValue = float64(int64(value*1000)) / 1000
 		metricName = kedav1alpha1.CompositeMetricName
 	}
 

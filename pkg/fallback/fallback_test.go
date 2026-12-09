@@ -276,8 +276,54 @@ var _ = Describe("fallback", func() {
 
 		mockScaleAndDeployment(ctrl, client, scaleClient, 5)
 
-		metrics, fallbackActive, err := scaler.GetMetricsAndActivity(context.Background(), metricName)
-		metrics, fallbackActive, err = GetMetricsWithFallback(newHandler(client, scaleClient, so), metrics, err, metricName, metricSpec)
+		metrics, _, err := scaler.GetMetricsAndActivity(context.Background(), metricName)
+		metrics, fallbackActive, err := GetMetricsWithFallback(newHandler(client, scaleClient, so), metrics, err, metricName, metricSpec)
+
+		Expect(err).ToNot(HaveOccurred())
+		Expect(fallbackActive).To(BeTrue())
+		Expect(metrics).To(HaveLen(1))
+		Expect(metrics[0].MetricName).To(Equal(kedav1alpha1.CompositeMetricName))
+		value := metrics[0].Value.AsApproximateFloat64()
+		Expect(value).Should(Equal(expectedMetricValue))
+		Expect(so.Status.Health[metricName]).To(haveFailureAndStatus(4, kedav1alpha1.HealthStatusFailing))
+	})
+
+	It("should milli-truncate scalingModifiers target before computing fallback replicas", func() {
+		scaler.EXPECT().GetMetricsAndActivity(gomock.Any(), gomock.Eq(metricName)).Return(nil, false, errors.New("some error"))
+		startingNumberOfFailures := int32(3)
+		// HPA truncates "0.0015" to 1m (0.001). Fallback must use the same truncated
+		// target so 10 replicas produce 0.01, not 0.015 (which would request 15 replicas).
+		expectedMetricValue := 0.001 * 10
+
+		so := buildScaledObject(
+			&kedav1alpha1.Fallback{
+				FailureThreshold: int32(3),
+				Replicas:         int32(10),
+			},
+			&kedav1alpha1.ScaledObjectStatus{
+				Health: map[string]kedav1alpha1.HealthStatus{
+					metricName: {
+						NumberOfFailures: &startingNumberOfFailures,
+						Status:           kedav1alpha1.HealthStatusHappy,
+					},
+				},
+			},
+		)
+		so.Spec.Advanced = &kedav1alpha1.AdvancedConfig{
+			ScalingModifiers: kedav1alpha1.ScalingModifiers{
+				Target:     "0.0015",
+				Formula:    "trig_one / trig_two",
+				MetricType: v2.AverageValueMetricType,
+			},
+		}
+
+		metricSpec := createMetricSpec(10)
+		expectStatusPatch(ctrl, client)
+
+		mockScaleAndDeployment(ctrl, client, scaleClient, 5)
+
+		metrics, _, err := scaler.GetMetricsAndActivity(context.Background(), metricName)
+		metrics, fallbackActive, err := GetMetricsWithFallback(newHandler(client, scaleClient, so), metrics, err, metricName, metricSpec)
 
 		Expect(err).ToNot(HaveOccurred())
 		Expect(fallbackActive).To(BeTrue())
@@ -676,10 +722,15 @@ func TestHasValidFallback_FractionalScalingModifiersTarget(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		target string
+		want   bool
 	}{
-		{name: "fractional", target: "0.8"},
-		{name: "mixed", target: "2.5"},
-		{name: "integer with decimal point", target: "1.0"},
+		{name: "fractional", target: "0.8", want: true},
+		{name: "mixed", target: "2.5", want: true},
+		{name: "integer with decimal point", target: "1.0", want: true},
+		{name: "sub-milli", target: "0.0015", want: true},
+		{name: "zero", target: "0", want: false},
+		{name: "negative", target: "-1", want: false},
+		{name: "non-numeric", target: "abc", want: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			so := &kedav1alpha1.ScaledObject{
@@ -697,8 +748,8 @@ func TestHasValidFallback_FractionalScalingModifiersTarget(t *testing.T) {
 					},
 				},
 			}
-			if !HasValidFallback(so) {
-				t.Fatalf("HasValidFallback(%q) = false, want true", tc.target)
+			if got := HasValidFallback(so); got != tc.want {
+				t.Fatalf("HasValidFallback(%q) = %v, want %v", tc.target, got, tc.want)
 			}
 		})
 	}
