@@ -47,6 +47,7 @@ import (
 	"github.com/kedacore/keda/v2/pkg/eventreason"
 	"github.com/kedacore/keda/v2/pkg/metricscollector"
 	"github.com/kedacore/keda/v2/pkg/mock/mock_client"
+	"github.com/kedacore/keda/v2/pkg/mock/mock_scale"
 	mock_scalers "github.com/kedacore/keda/v2/pkg/mock/mock_scaler"
 	"github.com/kedacore/keda/v2/pkg/mock/mock_scaling/mock_executor"
 	"github.com/kedacore/keda/v2/pkg/scalers"
@@ -55,6 +56,8 @@ import (
 	"github.com/kedacore/keda/v2/pkg/scaling/cache"
 	"github.com/kedacore/keda/v2/pkg/scaling/cache/metricscache"
 	"github.com/kedacore/keda/v2/pkg/scaling/executor"
+	autoscalingv1 "k8s.io/api/autoscaling/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 )
 
 const testNamespaceGlobal = "testNamespace"
@@ -67,18 +70,46 @@ func TestGetScaledObjectMetrics_CachedScalingModifiersFallback(t *testing.T) {
 	const primaryMetric = "s1-prometheus"
 	const backupMetric = "s0-prometheus"
 	tests := []struct {
-		name         string
-		literal      string
-		failPrimary  bool
-		failBackup   bool
-		primaryValue float64
-		want         float64
+		name           string
+		literal        string
+		failPrimary    bool
+		failBackup     bool
+		primaryValue   float64
+		want           float64
+		valueTarget    bool
+		formula        string
+		wantPodLookup  bool
+		scaleLookupErr error
+		wantEmpty      bool
 	}{
 		{name: "formula order wins", primaryValue: 30, want: 30},
 		{name: "failed primary uses backup", failPrimary: true, want: 25},
 		{name: "both failed use fallback replicas", failPrimary: true, failBackup: true, want: 20},
 		{name: "both failed use final literal", literal: " ?? 8", failPrimary: true, failBackup: true, want: 8},
 		{name: "a real zero does not select the backup", primaryValue: 0, want: 0},
+		{
+			name:          "composite Value fallback uses four ready pods",
+			valueTarget:   true,
+			failPrimary:   true,
+			failBackup:    true,
+			wantPodLookup: true,
+			want:          5,
+		},
+		{
+			name:           "composite Value fallback propagates scale lookup error",
+			valueTarget:    true,
+			failPrimary:    true,
+			failBackup:     true,
+			wantPodLookup:  true,
+			scaleLookupErr: errors.New("scale lookup failed"),
+		},
+		{
+			name:        "formula runtime error keeps the existing empty response",
+			valueTarget: true,
+			failPrimary: true,
+			formula:     "(primary > 0 ? primary : nil) ?? backup",
+			wantEmpty:   true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -114,6 +145,16 @@ func TestGetScaledObjectMetrics_CachedScalingModifiersFallback(t *testing.T) {
 						backupMetric:  {NumberOfFailures: &backupFailures, Status: kedav1alpha1.HealthStatusFailing},
 					},
 				},
+			}
+			if tt.valueTarget {
+				pollingSO.Spec.Advanced.ScalingModifiers.MetricType = v2.ValueMetricType
+				pollingSO.Spec.ScaleTargetRef = &kedav1alpha1.ScaleTarget{Name: "test"}
+				pollingSO.Status.ScaleTargetGVKR = &kedav1alpha1.GroupVersionKindResource{
+					Group: "apps", Version: "v1", Kind: "Deployment", Resource: "deployments",
+				}
+			}
+			if tt.formula != "" {
+				pollingSO.Spec.Advanced.ScalingModifiers.Formula = tt.formula
 			}
 			compiled, err := kedav1alpha1.ValidateAndCompileScalingModifiers(pollingSO)
 			require.NoError(t, err)
@@ -183,6 +224,40 @@ func TestGetScaledObjectMetrics_CachedScalingModifiersFallback(t *testing.T) {
 				subsLock:                 &sync.RWMutex{},
 			}
 
+			ctx := t.Context()
+			scaleClient := mock_scale.NewMockScalesGetter(ctrl)
+			sh.scaleClient = scaleClient
+
+			if tt.wantPodLookup {
+				scale := mock_scale.NewMockScaleInterface(ctrl)
+				scaleClient.EXPECT().Scales(cachedSO.Namespace).Return(scale).Times(2)
+				get := scale.EXPECT().Get(
+					gomock.Eq(ctx),
+					schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "deployments"},
+					"test",
+					metav1.GetOptions{},
+				).Times(2)
+
+				if tt.scaleLookupErr != nil {
+					get.Return(nil, tt.scaleLookupErr)
+				} else {
+					get.Return(&autoscalingv1.Scale{
+						Status: autoscalingv1.ScaleStatus{Selector: "app=test"},
+					}, nil)
+
+					pods := v1.PodList{}
+					for range 4 {
+						pods.Items = append(pods.Items, v1.Pod{Status: v1.PodStatus{
+							Phase:      v1.PodRunning,
+							Conditions: []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}},
+						}})
+					}
+					client.EXPECT().
+						List(gomock.Eq(ctx), gomock.Any(), gomock.Any(), gomock.Any()).
+						SetArg(1, pods).Return(nil).Times(2)
+				}
+			}
+
 			// Observe each trigger once on the polling path, then serve the same batch twice to HPA.
 			backupRecord, err := sh.observeMetric(t.Context(), logr.Discard(), pollingSO, scalerCache, 0, "backup", backupSpec, nil, RawMetricsPollingInterval)
 			require.NoError(t, err)
@@ -196,12 +271,25 @@ func TestGetScaledObjectMetrics_CachedScalingModifiersFallback(t *testing.T) {
 			})
 			healthBefore := cachedSO.Status.DeepCopy().Health
 			for range 2 {
-				metrics, err := sh.GetScaledObjectMetrics(t.Context(), cachedSO.Name, cachedSO.Namespace, compositeMetricNameGlobal)
-				require.NoError(t, err)
-				require.NotNil(t, metrics)
-				require.Len(t, metrics.Items, 1)
-				assert.Equal(t, tt.want, metrics.Items[0].Value.AsApproximateFloat64())
+				metrics, err := sh.GetScaledObjectMetrics(
+					ctx, cachedSO.Name, cachedSO.Namespace, compositeMetricNameGlobal,
+				)
 				assert.Equal(t, healthBefore, cachedSO.Status.Health)
+
+				switch {
+				case tt.scaleLookupErr != nil:
+					require.ErrorIs(t, err, tt.scaleLookupErr)
+					require.Nil(t, metrics)
+				case tt.wantEmpty:
+					require.NoError(t, err)
+					require.NotNil(t, metrics)
+					require.Empty(t, metrics.Items)
+				default:
+					require.NoError(t, err)
+					require.NotNil(t, metrics)
+					require.Len(t, metrics.Items, 1)
+					assert.Equal(t, int64(tt.want*1000), metrics.Items[0].Value.MilliValue())
+				}
 			}
 		})
 	}
