@@ -3,11 +3,15 @@ package scalers
 import (
 	"context"
 	"fmt"
+	"strings"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/gophercloud/gophercloud/v2"
 	"github.com/gophercloud/gophercloud/v2/openstack"
 	"github.com/gophercloud/gophercloud/v2/openstack/objectstorage/v1/containers"
+	"github.com/gophercloud/gophercloud/v2/openstack/objectstorage/v1/objects"
+	"github.com/gophercloud/gophercloud/v2/pagination"
 	v2 "k8s.io/api/autoscaling/v2"
 	"k8s.io/metrics/pkg/apis/external_metrics"
 
@@ -22,7 +26,7 @@ type openstackSwiftMetadata struct {
 	ActivationObjectCount int64  `keda:"name=activationObjectCount, order=triggerMetadata, default=0"`
 	ObjectPrefix          string `keda:"name=objectPrefix,          order=triggerMetadata, optional"`
 	ObjectDelimiter       string `keda:"name=objectDelimiter,       order=triggerMetadata, optional"`
-	ObjectLimit           string `keda:"name=objectLimit,           order=triggerMetadata, optional"`
+	ObjectLimit           int    `keda:"name=objectLimit,           order=triggerMetadata, optional"`
 	HTTPClientTimeout     int    `keda:"name=timeout,               order=triggerMetadata, default=30"`
 	OnlyFiles             bool   `keda:"name=onlyFiles,             order=triggerMetadata, optional"`
 
@@ -40,6 +44,10 @@ type openstackSwiftMetadata struct {
 }
 
 func (m *openstackSwiftMetadata) Validate() error {
+	if m.ObjectLimit < 0 {
+		return fmt.Errorf("objectLimit must be greater than or equal to zero")
+	}
+
 	if m.UserID != "" {
 		if m.Password == "" {
 			return fmt.Errorf("password must be specified when using userID")
@@ -105,8 +113,13 @@ func NewOpenstackSwiftScaler(ctx context.Context, config *scalersconfig.ScalerCo
 		}
 	}
 
-	provider, err := openstack.AuthenticatedClient(ctx, *authOpts)
+	provider, err := openstack.NewClient(authOpts.IdentityEndpoint)
 	if err != nil {
+		return nil, fmt.Errorf("error getting openstack client: %w", err)
+	}
+	// The timeout applies to the Keystone and the Swift requests.
+	provider.HTTPClient = *kedautil.CreateHTTPClient(time.Duration(openstackSwiftMetadata.HTTPClientTimeout)*time.Second, false)
+	if err := openstack.Authenticate(ctx, provider, *authOpts); err != nil {
 		return nil, fmt.Errorf("error getting openstack client: %w", err)
 	}
 
@@ -159,16 +172,60 @@ func (s *openstackSwiftScaler) Close(context.Context) error {
 }
 
 func (s *openstackSwiftScaler) GetMetricsAndActivity(ctx context.Context, metricName string) ([]external_metrics.ExternalMetricValue, bool, error) {
-	containerName := s.metadata.ContainerName
-	container, err := containers.Get(ctx, s.swiftClient, containerName, containers.GetOpts{}).Extract()
+	objectCount, err := s.getObjectCount(ctx)
 	if err != nil {
-		s.logger.Error(err, "error getting container details")
 		return []external_metrics.ExternalMetricValue{}, false, err
 	}
-	objectCount := container.ObjectCount
 	metric := GenerateMetricInMili(metricName, float64(objectCount))
 
 	return []external_metrics.ExternalMetricValue{metric}, objectCount > s.metadata.ActivationObjectCount, nil
+}
+
+// getObjectCount returns the number of objects in the container. When objectPrefix,
+// objectDelimiter or onlyFiles is set, it counts the objects of a single container
+// listing instead: at most objectLimit names, or the server's listing limit (10000 by
+// default). With onlyFiles, the names ending with "/" (folders) are skipped before
+// objectLimit is applied.
+func (s *openstackSwiftScaler) getObjectCount(ctx context.Context) (int64, error) {
+	meta := s.metadata
+	if meta.ObjectPrefix == "" && meta.ObjectDelimiter == "" && !meta.OnlyFiles {
+		container, err := containers.Get(ctx, s.swiftClient, meta.ContainerName, containers.GetOpts{}).Extract()
+		if err != nil {
+			s.logger.Error(err, "error getting container details")
+			return 0, err
+		}
+		return container.ObjectCount, nil
+	}
+
+	opts := objects.ListOpts{Prefix: meta.ObjectPrefix, Delimiter: meta.ObjectDelimiter}
+	if !meta.OnlyFiles {
+		opts.Limit = meta.ObjectLimit
+	}
+
+	var count int64
+	err := objects.List(s.swiftClient, meta.ContainerName, opts).EachPage(ctx, func(_ context.Context, page pagination.Page) (bool, error) {
+		names, err := objects.ExtractNames(page)
+		if err != nil {
+			return false, err
+		}
+		for _, name := range names {
+			if meta.OnlyFiles && strings.HasSuffix(name, "/") {
+				continue
+			}
+			count++
+		}
+		// Only the first page: one listing request, as the scaler made before.
+		return false, nil
+	})
+	if err != nil {
+		s.logger.Error(err, "error listing container objects")
+		return 0, err
+	}
+
+	if meta.OnlyFiles && meta.ObjectLimit > 0 && count > int64(meta.ObjectLimit) {
+		count = int64(meta.ObjectLimit)
+	}
+	return count, nil
 }
 
 func (s *openstackSwiftScaler) GetMetricSpecForScaling(context.Context) []v2.MetricSpec {
