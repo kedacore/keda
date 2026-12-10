@@ -77,6 +77,7 @@ func main() {
 	var metricsAddr string
 	var probeAddr string
 	var metricsServiceAddr string
+	var metricsServiceInsecurePlaintext bool
 	var profilingAddr string
 	var enableLeaderElection bool
 	var leaderElectionID string
@@ -106,7 +107,8 @@ func main() {
 	pflag.BoolVar(&enableHighCardinalityLabels, "enable-high-cardinality-metrics-labels", false, "Enable high-cardinality labels for scaler HTTP request duration and external scaler gRPC client metrics.")
 	pflag.StringVar(&metricsAddr, "metrics-bind-address", ":8080", "The address the prometheus metric endpoint binds to.")
 	pflag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
-	pflag.StringVar(&metricsServiceAddr, "metrics-service-bind-address", ":9666", "The address the gRPRC Metrics Service endpoint binds to.")
+	pflag.StringVar(&metricsServiceAddr, "metrics-service-bind-address", ":9666", "The address the gRPC Metrics Service endpoint binds to.")
+	pflag.BoolVar(&metricsServiceInsecurePlaintext, "metrics-service-insecure-plaintext", false, "Serve Metrics Service gRPC without TLS or client authentication. Set the same option on the metrics adapter.")
 	pflag.StringVar(&profilingAddr, "profiling-bind-address", "", "The address the profiling would be exposed on.")
 	pflag.BoolVar(&enableLeaderElection, "leader-elect", false,
 		"Enable leader election for controller manager. "+
@@ -386,7 +388,7 @@ func main() {
 
 	kedautil.SetCACertDirs(caDirs)
 
-	grpcServer := metricsservice.NewGrpcServer(&scaledHandler, metricsServiceAddr, certDir, certReady)
+	grpcServer := metricsservice.NewGrpcServerWithTransport(&scaledHandler, metricsServiceAddr, certDir, certReady, metricsServiceInsecurePlaintext)
 	if err := mgr.Add(&grpcServer); err != nil {
 		setupLog.Error(err, "unable to set up Metrics Service gRPC server")
 		os.Exit(1)
