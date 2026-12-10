@@ -53,6 +53,7 @@ import (
 	"github.com/kedacore/keda/v2/pkg/scaling/cache"
 	"github.com/kedacore/keda/v2/pkg/scaling/cache/metricscache"
 	"github.com/kedacore/keda/v2/pkg/scaling/executor"
+	"github.com/kedacore/keda/v2/pkg/scaling/scaledjob"
 )
 
 const testNamespaceGlobal = "testNamespace"
@@ -1945,6 +1946,108 @@ func TestGetScaledJobMetrics_CacheClosedIsBenign(t *testing.T) {
 		t.Fatalf("unexpected event: %s", ev)
 	default:
 	}
+}
+
+func TestGetScaledJobMetrics_PollsScalersConcurrentlyInOrder(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	recorder := events.NewFakeRecorder(10)
+	metricNames := []string{"s0-queueLength", "s1-queueLength"}
+	queueLengths := []int64{3, 7}
+
+	scaledJob := createScaledJob(1, 100, "")
+
+	entered := make(chan int, len(metricNames))
+	releases := make([]chan struct{}, len(metricNames))
+	var releaseOnce []sync.Once
+	for i := range metricNames {
+		releases[i] = make(chan struct{})
+		releaseOnce = append(releaseOnce, sync.Once{})
+	}
+	release := func(i int) {
+		releaseOnce[i].Do(func() { close(releases[i]) })
+	}
+	t.Cleanup(func() {
+		for i := range releases {
+			release(i)
+		}
+	})
+
+	builders := make([]cache.ScalerBuilder, len(metricNames))
+	for i, metricName := range metricNames {
+		scaler := mock_scalers.NewMockScaler(ctrl)
+		scaler.EXPECT().GetMetricSpecForScaling(gomock.Any()).Return([]v2.MetricSpec{createMetricSpec(1, metricName)})
+		scaler.EXPECT().GetMetricsAndActivity(gomock.Any(), gomock.Any()).DoAndReturn(
+			func(context.Context, string) ([]external_metrics.ExternalMetricValue, bool, error) {
+				entered <- i
+				<-releases[i]
+				return []external_metrics.ExternalMetricValue{{
+					MetricName: metricName,
+					Value:      *resource.NewQuantity(queueLengths[i], resource.DecimalSI),
+				}}, true, nil
+			})
+		builders[i] = cache.ScalerBuilder{
+			Scaler:       scaler,
+			ScalerConfig: scalersconfig.ScalerConfig{TriggerName: "trigger-" + metricName},
+		}
+	}
+
+	scalerCache := &cache.ScalersCache{Scalers: builders, Recorder: recorder}
+	caches := map[string]*cache.ScalersCache{scaledJob.GenerateIdentifier(): scalerCache}
+
+	sh := scaleHandler{
+		scaleLoopContexts:        &sync.Map{},
+		globalHTTPTimeout:        time.Duration(1000),
+		recorder:                 recorder,
+		scalerCaches:             caches,
+		scalerCachesLock:         &sync.RWMutex{},
+		scaledObjectsMetricCache: metricscache.NewMetricsCache(),
+		rawMetricsSubscriptions:  map[string]*RawMetricSubscriptions{},
+		metricToSubscriptions:    map[metricMeta][]*RawMetricSubscriptions{},
+		subsLock:                 &sync.RWMutex{},
+	}
+
+	type pollResult struct {
+		metrics        []scaledjob.ScalerMetrics
+		isError        bool
+		activeTriggers []string
+	}
+	done := make(chan pollResult, 1)
+	go func() {
+		metrics, isError, activeTriggers := sh.getScaledJobMetrics(context.Background(), scaledJob)
+		done <- pollResult{metrics: metrics, isError: isError, activeTriggers: activeTriggers}
+	}()
+
+	// Both scalers must be inside their metric call before either is released,
+	// which serial polling would never allow.
+	seen := map[int]bool{}
+	for range metricNames {
+		select {
+		case i := <-entered:
+			seen[i] = true
+		case <-time.After(2 * time.Second):
+			t.Fatal("scalers were not polled concurrently")
+		}
+	}
+	assert.True(t, seen[0])
+	assert.True(t, seen[1])
+
+	// Let the later scaler finish first; merged results must still follow scaler order.
+	release(1)
+	release(0)
+
+	var result pollResult
+	select {
+	case result = <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("getScaledJobMetrics did not return")
+	}
+
+	assert.False(t, result.isError)
+	assert.Equal(t, []string{metricNames[0], metricNames[1]}, result.activeTriggers)
+	assert.Len(t, result.metrics, 2)
+	assert.Equal(t, float64(queueLengths[0]), result.metrics[0].QueueLength)
+	assert.Equal(t, float64(queueLengths[1]), result.metrics[1].QueueLength)
+	assert.Equal(t, metricNames, scaledJob.Status.ExternalMetricNames)
 }
 
 func TestGetScaledObjectState_CacheClosedIsBenign(t *testing.T) {
