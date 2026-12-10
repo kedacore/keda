@@ -1253,18 +1253,22 @@ func (h *scaleHandler) getScaledJobMetrics(ctx context.Context, scaledJob *kedav
 	wg.Wait()
 
 	var isError bool
+	var incomplete bool
 	var scalersMetrics []scaledjob.ScalerMetrics
 	var activeTriggers []string
 	var allTriggerNames []string
 	for i := range results {
 		isError = isError || results[i].isError
+		incomplete = incomplete || results[i].incomplete
 		scalersMetrics = append(scalersMetrics, results[i].scalersMetrics...)
 		activeTriggers = append(activeTriggers, results[i].activeTriggers...)
 		allTriggerNames = append(allTriggerNames, results[i].allTriggerNames...)
 	}
 
-	// Update ExternalMetricNames in ScaledJob status
-	if !slices.Equal(scaledJob.Status.ExternalMetricNames, allTriggerNames) {
+	// Update ExternalMetricNames in ScaledJob status only when every scaler was
+	// read. A cache that closed mid-poll would otherwise drop the names it could
+	// not read, and the executor would delete their persisted trigger activity.
+	if !incomplete && !slices.Equal(scaledJob.Status.ExternalMetricNames, allTriggerNames) {
 		scaledJob.Status.ExternalMetricNames = allTriggerNames
 	}
 
@@ -1277,6 +1281,9 @@ type scaledJobScalerResult struct {
 	activeTriggers  []string
 	allTriggerNames []string
 	isError         bool
+	// incomplete is set when the cache closed before the metric specs could be
+	// read, so allTriggerNames does not reflect this scaler.
+	incomplete bool
 }
 
 // getScaledJobScalerMetrics polls the triggers of a single ScaledJob scaler.
@@ -1293,9 +1300,11 @@ func (h *scaleHandler) getScaledJobScalerMetrics(ctx context.Context, scaledJob 
 	metricSpecs, err := scalersCache.GetMetricSpecForScalingForScaler(ctx, scalerIndex)
 	// Cache was replaced mid-read; the next poll uses the fresh cache.
 	if errors.Is(err, cache.ErrCacheClosed) {
+		result.incomplete = true
 		return result
 	}
 	if err != nil {
+		metricscollector.RecordScaledJobError(scaledJob.Namespace, scaledJob.Name, err)
 		scalerLogger.Error(err, "Error getting metric spec for scaler, but continue")
 		scalersCache.Recorder.Eventf(scaledJob, nil, corev1.EventTypeWarning, eventreason.KEDAScalerFailed, eventreason.KEDAScalerFailed, "%s", err.Error())
 		result.isError = true

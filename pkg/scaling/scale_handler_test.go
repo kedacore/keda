@@ -1900,6 +1900,9 @@ func TestGetScaledJobMetrics_CacheClosedIsBenign(t *testing.T) {
 	metricsSpecs := []v2.MetricSpec{createMetricSpec(10, metricName)}
 
 	scaledJob := createScaledJob(1, 100, "")
+	// Names learned before the cache closed must not be dropped just because the
+	// specs could not be read on this poll.
+	scaledJob.Status.ExternalMetricNames = []string{metricName}
 
 	scaler := mock_scalers.NewMockScaler(ctrl)
 	// The guarded metric-spec accessor may return ErrCacheClosed before reaching
@@ -1936,6 +1939,7 @@ func TestGetScaledJobMetrics_CacheClosedIsBenign(t *testing.T) {
 
 	assert.False(t, isError)
 	assert.Empty(t, activeTriggers)
+	assert.Equal(t, []string{metricName}, scaledJob.Status.ExternalMetricNames)
 	select {
 	case ev := <-recorder.Events:
 		t.Fatalf("unexpected event: %s", ev)
