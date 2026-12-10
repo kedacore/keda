@@ -4,16 +4,17 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"net"
 	"regexp"
 	"strings"
-	"time"
 	"unicode"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
 	"github.com/go-logr/logr"
-	_ "github.com/jackc/pgx/v5/stdlib" // PostgreSQL drive required for this scaler
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib" // also registers the pgx driver used by sql.Open
 	v2 "k8s.io/api/autoscaling/v2"
 	"k8s.io/metrics/pkg/apis/external_metrics"
 
@@ -164,26 +165,57 @@ func buildConnArray(meta *postgreSQLMetadata) []string {
 	return params
 }
 
-func getConnection(ctx context.Context, meta *postgreSQLMetadata, podIdentity kedav1alpha1.AuthPodIdentity, logger logr.Logger) (*sql.DB, error) {
-	connectionString := meta.Connection
+// azureDialFunc, when set, is used to dial new connections, and it's a variable so tests can replace the network dial entirely.
+var azureDialFunc func(ctx context.Context, network, address string) (net.Conn, error)
 
-	if podIdentity.Provider == kedav1alpha1.PodIdentityProviderAzureWorkload {
-		accessToken, err := getAzureAccessToken(ctx, meta, azureDatabasePostgresResource)
-		if err != nil {
-			return nil, err
-		}
-		newPasswordField := "password=" + escapePostgreConnectionParameter(accessToken)
-		connectionString = passwordConnPattern.ReplaceAllString(meta.Connection, newPasswordField)
+// openAzureWorkloadConnection opens a connection pool that fetches a fresh Azure access token for every new connection
+// Tokens are only checked when a connection is established, so open connections stay valid after their token expires
+func openAzureWorkloadConnection(meta *postgreSQLMetadata) (*sql.DB, error) {
+	// The token is set per connection by the BeforeConnect hook, so drop the password placeholder before parsing
+	connConfig, err := pgx.ParseConfig(passwordConnPattern.ReplaceAllString(meta.Connection, ""))
+	if err != nil {
+		return nil, fmt.Errorf("error parsing postgreSQL connection config: %w", err)
+	}
+	if azureDialFunc != nil {
+		connConfig.DialFunc = azureDialFunc
 	}
 
-	db, err := sql.Open("pgx", connectionString)
+	return stdlib.OpenDB(*connConfig, stdlib.OptionBeforeConnect(azureBeforeConnect(meta))), nil
+}
+
+// azureBeforeConnect returns a pgx BeforeConnect hook that fetches a fresh Azure access token for every new connection
+func azureBeforeConnect(meta *postgreSQLMetadata) func(ctx context.Context, cc *pgx.ConnConfig) error {
+	return func(ctx context.Context, cc *pgx.ConnConfig) error {
+		token, err := getAzureAccessToken(ctx, meta, azureDatabasePostgresResource)
+		if err != nil {
+			return fmt.Errorf("error getting Azure access token: %w", err)
+		}
+		cc.Password = token
+		return nil
+	}
+}
+
+func getConnection(ctx context.Context, meta *postgreSQLMetadata, podIdentity kedav1alpha1.AuthPodIdentity, logger logr.Logger) (*sql.DB, error) {
+	var db *sql.DB
+	var err error
+	if podIdentity.Provider == kedav1alpha1.PodIdentityProviderAzureWorkload {
+		db, err = openAzureWorkloadConnection(meta)
+	} else {
+		db, err = sql.Open("pgx", meta.Connection)
+	}
 	if err != nil {
 		logger.Error(err, fmt.Sprintf("Found error opening postgreSQL: %s", err))
 		return nil, err
 	}
-	err = db.Ping()
+	if podIdentity.Provider == kedav1alpha1.PodIdentityProviderAzureWorkload {
+		// The BeforeConnect hook fetches the token with this context, so cancelling it aborts opening the first connection
+		err = db.PingContext(ctx)
+	} else {
+		err = db.Ping()
+	}
 	if err != nil {
 		logger.Error(err, fmt.Sprintf("Found error pinging postgreSQL: %s", err))
+		db.Close()
 		return nil, err
 	}
 	return db, nil
@@ -201,18 +233,6 @@ func (s *postgreSQLScaler) Close(context.Context) error {
 
 func (s *postgreSQLScaler) getActiveNumber(ctx context.Context) (float64, error) {
 	var id float64
-
-	if s.podIdentity.Provider == kedav1alpha1.PodIdentityProviderAzureWorkload {
-		if s.metadata.azureAuthContext.token.ExpiresOn.Before(time.Now()) {
-			s.logger.Info("The Azure Access Token expired, retrieving a new Azure Access Token and instantiating a new Postgres connection object.")
-			s.connection.Close()
-			newConnection, err := getConnection(ctx, s.metadata, s.podIdentity, s.logger)
-			if err != nil {
-				return 0, fmt.Errorf("error establishing postgreSQL connection: %w", err)
-			}
-			s.connection = newConnection
-		}
-	}
 
 	err := s.connection.QueryRowContext(ctx, s.metadata.Query).Scan(&id)
 	if err != nil {
@@ -258,7 +278,8 @@ func escapePostgreConnectionParameter(str string) string {
 	return fmt.Sprintf("'%s'", str)
 }
 
-func getAzureAccessToken(ctx context.Context, metadata *postgreSQLMetadata, scope string) (string, error) {
+// getAzureAccessToken fetches an Azure access token for the given scope, and it's a variable so tests can stub it
+var getAzureAccessToken = func(ctx context.Context, metadata *postgreSQLMetadata, scope string) (string, error) {
 	accessToken, err := metadata.azureAuthContext.cred.GetToken(ctx, policy.TokenRequestOptions{
 		Scopes: []string{
 			scope,
@@ -268,7 +289,5 @@ func getAzureAccessToken(ctx context.Context, metadata *postgreSQLMetadata, scop
 		return "", err
 	}
 
-	metadata.azureAuthContext.token = &accessToken
-
-	return metadata.azureAuthContext.token.Token, nil
+	return accessToken.Token, nil
 }
