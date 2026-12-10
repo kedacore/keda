@@ -3,6 +3,7 @@ package scalers
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
 	"github.com/go-logr/logr"
+	"github.com/jackc/pgx/v5/pgconn"
 	_ "github.com/jackc/pgx/v5/stdlib" // PostgreSQL drive required for this scaler
 	v2 "k8s.io/api/autoscaling/v2"
 	"k8s.io/metrics/pkg/apis/external_metrics"
@@ -80,6 +82,12 @@ func (p *postgreSQLMetadata) Validate() error {
 
 		if p.SslMode == "" {
 			return fmt.Errorf("no sslmode given")
+		}
+
+		switch p.TargetSessionAttrs {
+		case "", "any", "read-write", "read-only", "primary", "standby", "prefer-standby":
+		default:
+			return fmt.Errorf("invalid targetSessionAttrs value: %q", p.TargetSessionAttrs)
 		}
 	}
 
@@ -188,8 +196,15 @@ func getConnection(ctx context.Context, meta *postgreSQLMetadata, podIdentity ke
 	}
 	err = db.Ping()
 	if err != nil {
-		logger.Error(err, fmt.Sprintf("Found error pinging postgreSQL: %s", err))
 		_ = db.Close()
+		var parseConfigErr *pgconn.ParseConfigError
+		if errors.As(err, &parseConfigErr) {
+			// Parse errors embed the connection string, and pgconn only
+			// redacts the password on a best-effort basis, so the raw error
+			// must not be logged or returned.
+			return nil, errors.New("invalid postgreSQL connection settings")
+		}
+		logger.Error(err, fmt.Sprintf("Found error pinging postgreSQL: %s", err))
 		return nil, err
 	}
 	return db, nil

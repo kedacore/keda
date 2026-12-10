@@ -2,6 +2,7 @@ package scalers
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/go-logr/logr"
@@ -251,5 +252,66 @@ func TestParsePostgreSQLMetadata(t *testing.T) {
 		if err == nil && testData.raisesError {
 			t.Error("Expected error but got success")
 		}
+	}
+}
+
+func TestPostgreSQLTargetSessionAttrsValidation(t *testing.T) {
+	validMeta := func() *postgreSQLMetadata {
+		return &postgreSQLMetadata{
+			Host:     "test_host",
+			Port:     "5432",
+			UserName: "test_user",
+			DBName:   "test_db",
+			SslMode:  "disable",
+		}
+	}
+
+	for _, value := range []string{"", "any", "read-write", "read-only", "primary", "standby", "prefer-standby"} {
+		meta := validMeta()
+		meta.TargetSessionAttrs = value
+		if err := meta.Validate(); err != nil {
+			t.Errorf("targetSessionAttrs %q should be accepted, got error: %v", value, err)
+		}
+	}
+
+	for _, value := range []string{"bogus", "read_write", "READ-WRITE", "read-write;primary"} {
+		meta := validMeta()
+		meta.TargetSessionAttrs = value
+		if err := meta.Validate(); err == nil {
+			t.Errorf("targetSessionAttrs %q should be rejected", value)
+		}
+	}
+}
+
+func TestPostgreSQLGetConnectionInvalidSettingsDoNotLeakPassword(t *testing.T) {
+	meta := &postgreSQLMetadata{
+		Connection: "host=127.0.0.1 port=5432 user=test_user password=" +
+			escapePostgreConnectionParameter("pa'ss word") +
+			" dbname=test_db sslmode=disable target_session_attrs=bogus",
+	}
+
+	db, err := getConnection(context.Background(), meta, kedav1alpha1.AuthPodIdentity{}, logr.Discard())
+	if err == nil {
+		t.Fatal("expected an error for an invalid target_session_attrs value")
+	}
+	if db != nil {
+		t.Fatal("expected no database handle for an invalid connection")
+	}
+	if strings.Contains(err.Error(), "word") {
+		t.Errorf("returned error leaks part of the password: %v", err)
+	}
+	if err.Error() != "invalid postgreSQL connection settings" {
+		t.Errorf("expected the static settings error, got: %v", err)
+	}
+
+	// A parseable connection string whose target is unreachable must keep
+	// its original error, so real connection failures stay diagnosable.
+	meta.Connection = "host=127.0.0.1 port=1 user=test_user password=secret dbname=test_db sslmode=disable connect_timeout=5"
+	_, err = getConnection(context.Background(), meta, kedav1alpha1.AuthPodIdentity{}, logr.Discard())
+	if err == nil {
+		t.Fatal("expected an error for an unreachable host")
+	}
+	if err.Error() == "invalid postgreSQL connection settings" {
+		t.Error("a connection failure was replaced by the static settings error")
 	}
 }
