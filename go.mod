@@ -97,7 +97,7 @@ require (
 	github.com/robfig/cron/v3 v3.0.1
 	github.com/segmentio/kafka-go v0.4.51
 	github.com/segmentio/kafka-go/sasl/aws_msk_iam_v2 v0.1.0
-	github.com/signalfx/signalflow-client-go/v2 v2.4.0
+	github.com/signalfx/signalflow-client-go/v2 v2.4.1-0.20261201180521-7a1b36daceed
 	github.com/signalfx/signalfx-go v1.66.0
 	github.com/solarwinds/swo-sdk-go/swov1 v0.16.0
 	github.com/spf13/pflag v1.1.0
