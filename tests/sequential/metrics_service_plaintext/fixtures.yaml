@@ -21,9 +21,13 @@ spec:
       labels:
         app: metrics-fixture
     spec:
+      securityContext:
+        runAsNonRoot: true
       containers:
         - name: nginx
           image: ghcr.io/nginx/nginx-unprivileged:1.26
+          securityContext:
+            allowPrivilegeEscalation: false
           ports:
             - containerPort: 8080
           volumeMounts:
