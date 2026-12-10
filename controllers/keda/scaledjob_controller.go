@@ -29,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -115,7 +116,7 @@ func (r *ScaledJobReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	err := r.Get(ctx, req.NamespacedName, scaledJob)
 	if err != nil {
 		if errors.IsNotFound(err) {
-			r.updatePromMetricsOnDelete(req.String())
+			r.updatePromMetricsOnDelete(req.NamespacedName)
 			return ctrl.Result{}, nil
 		}
 		// Error reading the object - requeue the request.
@@ -128,7 +129,7 @@ func (r *ScaledJobReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	// Check if the ScaledJob instance is marked to be deleted, which is
 	// indicated by the deletion timestamp being set.
 	if scaledJob.GetDeletionTimestamp() != nil {
-		return ctrl.Result{}, r.finalizeScaledJob(ctx, reqLogger, scaledJob, req.String())
+		return ctrl.Result{}, r.finalizeScaledJob(ctx, reqLogger, scaledJob, req.NamespacedName)
 	}
 
 	// ensure finalizer is set on this CR
@@ -366,18 +367,19 @@ func (r *ScaledJobReconciler) updatePromMetrics(scaledJob *kedav1alpha1.ScaledJo
 	scaledJobPromMetricsMap[namespacedName] = metricsData
 }
 
-func (r *ScaledJobReconciler) updatePromMetricsOnDelete(namespacedName string) {
+func (r *ScaledJobReconciler) updatePromMetricsOnDelete(namespacedName types.NamespacedName) {
 	scaledJobPromMetricsLock.Lock()
 	defer scaledJobPromMetricsLock.Unlock()
 
-	if metricsData, ok := scaledJobPromMetricsMap[namespacedName]; ok {
+	if metricsData, ok := scaledJobPromMetricsMap[namespacedName.String()]; ok {
 		metricscollector.DecrementCRDTotal(metricscollector.ScaledJobResource, metricsData.namespace)
 		for _, triggerType := range metricsData.triggerTypes {
 			metricscollector.DecrementTriggerTotal(triggerType)
 		}
 	}
 
-	delete(scaledJobPromMetricsMap, namespacedName)
+	delete(scaledJobPromMetricsMap, namespacedName.String())
+	metricscollector.DeleteScalableObjectMetrics(namespacedName.Namespace, namespacedName.Name, false)
 }
 
 func (r *ScaledJobReconciler) updateTriggerAuthenticationStatus(ctx context.Context, logger logr.Logger, scaledJob *kedav1alpha1.ScaledJob) (string, error) {

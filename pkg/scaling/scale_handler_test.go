@@ -33,11 +33,14 @@ import (
 	v2 "k8s.io/api/autoscaling/v2"
 	batchv1 "k8s.io/api/batch/v1"
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/metrics/pkg/apis/external_metrics"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
 
@@ -1127,6 +1130,77 @@ func TestGetScaledObjectStateSkipsResourceScalerActiveMetricWithModifiers(t *tes
 	})
 }
 
+func TestGetScaledObjectMetricsRecordsErrorUnlessScaledObjectIsNotFound(t *testing.T) {
+	promMetricsCollectorOnce.Do(func() {
+		metricscollector.NewMetricsCollectors(metricscollector.Options{EnablePrometheusMetrics: true})
+	})
+
+	const namespace = "get-metrics-error-namespace"
+	tests := []struct {
+		name         string
+		get          func(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error
+		wantRecorded bool
+	}{
+		{
+			name: "deleted",
+			get: func(_ context.Context, key client.ObjectKey, _ client.Object, _ ...client.GetOption) error {
+				return apierrors.NewNotFound(schema.GroupResource{Group: "keda.sh", Resource: "scaledobjects"}, key.Name)
+			},
+		},
+		{
+			name: "unavailable",
+			get: func(context.Context, client.ObjectKey, client.Object, ...client.GetOption) error {
+				return errors.New("apiserver unavailable")
+			},
+			wantRecorded: true,
+		},
+		{
+			name: "target-missing",
+			get: func(_ context.Context, key client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
+				switch o := obj.(type) {
+				case *kedav1alpha1.ScaledObject:
+					o.ObjectMeta = metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace}
+					o.Spec.ScaleTargetRef = &kedav1alpha1.ScaleTarget{Name: "missing"}
+					o.Status.ScaleTargetGVKR = &kedav1alpha1.GroupVersionKindResource{Group: "apps", Version: "v1", Kind: "Deployment", Resource: "deployments"}
+					return nil
+				case *appsv1.Deployment:
+					return apierrors.NewNotFound(schema.GroupResource{Group: "apps", Resource: "deployments"}, key.Name)
+				}
+				return fmt.Errorf("unexpected Get for %T", obj)
+			},
+			wantRecorded: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Cleanup(func() {
+				metricscollector.DeleteScalableObjectMetrics(namespace, tt.name, true)
+			})
+
+			ctrl := gomock.NewController(t)
+			mockClient := mock_client.NewMockClient(ctrl)
+			mockClient.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(tt.get).AnyTimes()
+
+			sh := scaleHandler{
+				client:           mockClient,
+				scalerCaches:     map[string]*cache.ScalersCache{},
+				scalerCachesLock: &sync.RWMutex{},
+			}
+
+			_, err := sh.GetScaledObjectMetrics(t.Context(), tt.name, namespace, "test-metric")
+			assert.Error(t, err)
+
+			labels := map[string]string{"namespace": namespace, "scaledObject": tt.name}
+			if tt.wantRecorded {
+				assertPromMetricWithLabels(t, "keda_scaled_object_errors_total", labels, 1)
+			} else {
+				assertPromMetricWithLabelsNotFound(t, "keda_scaled_object_errors_total", labels)
+			}
+		})
+	}
+}
+
 func assertPromMetricWithLabels(t *testing.T, name string, labels map[string]string, value float64) {
 	t.Helper()
 
@@ -1139,7 +1213,11 @@ func assertPromMetricWithLabels(t *testing.T, name string, labels map[string]str
 		}
 
 		for _, metric := range family.GetMetric() {
-			if metric.GetGauge().GetValue() == value && hasLabels(metric.GetLabel(), labels) {
+			got := metric.GetGauge().GetValue()
+			if family.GetType() == dto.MetricType_COUNTER {
+				got = metric.GetCounter().GetValue()
+			}
+			if got == value && hasLabels(metric.GetLabel(), labels) {
 				return
 			}
 		}
