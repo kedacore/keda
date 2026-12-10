@@ -175,8 +175,7 @@ func (r *ScaledObjectReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	err := r.Client.Get(ctx, req.NamespacedName, scaledObject)
 	if err != nil {
 		if errors.IsNotFound(err) {
-			r.updatePromMetricsOnDelete(req.String())
-			metricscollector.DeleteScalableObjectMetrics(req.Namespace, req.Name, true)
+			r.updatePromMetricsOnDelete(req.NamespacedName)
 			return ctrl.Result{}, nil
 		}
 		// Error reading the object - requeue the request.
@@ -189,7 +188,7 @@ func (r *ScaledObjectReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	// Check if the ScaledObject instance is marked to be deleted, which is
 	// indicated by the deletion timestamp being set.
 	if scaledObject.GetDeletionTimestamp() != nil {
-		return ctrl.Result{}, r.finalizeScaledObject(ctx, reqLogger, scaledObject, req.String())
+		return ctrl.Result{}, r.finalizeScaledObject(ctx, reqLogger, scaledObject, req.NamespacedName)
 	}
 
 	// ensure finalizer is set on this CR
@@ -723,18 +722,19 @@ func (r *ScaledObjectReconciler) updatePromMetrics(scaledObject *kedav1alpha1.Sc
 	scaledObjectPromMetricsMap[namespacedName] = metricsData
 }
 
-func (r *ScaledObjectReconciler) updatePromMetricsOnDelete(namespacedName string) {
+func (r *ScaledObjectReconciler) updatePromMetricsOnDelete(namespacedName types.NamespacedName) {
 	scaledObjectPromMetricsLock.Lock()
 	defer scaledObjectPromMetricsLock.Unlock()
 
-	if metricsData, ok := scaledObjectPromMetricsMap[namespacedName]; ok {
+	if metricsData, ok := scaledObjectPromMetricsMap[namespacedName.String()]; ok {
 		metricscollector.DecrementCRDTotal(metricscollector.ScaledObjectResource, metricsData.namespace)
 		for _, triggerType := range metricsData.triggerTypes {
 			metricscollector.DecrementTriggerTotal(triggerType)
 		}
 	}
 
-	delete(scaledObjectPromMetricsMap, namespacedName)
+	delete(scaledObjectPromMetricsMap, namespacedName.String())
+	metricscollector.DeleteScalableObjectMetrics(namespacedName.Namespace, namespacedName.Name, true)
 }
 
 func (r *ScaledObjectReconciler) updateTriggerAuthenticationStatus(ctx context.Context, logger logr.Logger, scaledObject *kedav1alpha1.ScaledObject) (string, error) {

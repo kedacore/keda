@@ -281,14 +281,15 @@ func (p *PromMetrics) DeleteScalerMetrics(namespace string, scaledResource strin
 func (p *PromMetrics) DeleteScalableObjectMetrics(namespace string, name string, isScaledObject bool) {
 	p.DeleteScalerMetrics(namespace, name, isScaledObject)
 	internalLoopLatency.Delete(prometheus.Labels{"namespace": namespace, "type": getResourceType(isScaledObject), "resource": name})
+	resourceType := "ScaledJob"
 	if isScaledObject {
+		resourceType = "ScaledObject"
 		scaledObjectPaused.Delete(prometheus.Labels{"namespace": namespace, "scaledObject": name})
 		scaledObjectErrors.Delete(prometheus.Labels{"namespace": namespace, "scaledObject": name})
-		emptyUpstreamResponse.DeletePartialMatch(prometheus.Labels{"namespace": namespace, "scaledResource": name, "resourceType": "ScaledObject"})
 	} else {
 		scaledJobErrors.Delete(prometheus.Labels{"namespace": namespace, "scaledJob": name})
-		emptyUpstreamResponse.DeletePartialMatch(prometheus.Labels{"namespace": namespace, "scaledResource": name, "resourceType": "ScaledJob"})
 	}
+	emptyUpstreamResponse.DeletePartialMatch(prometheus.Labels{"namespace": namespace, "scaledResource": name, "resourceType": resourceType})
 
 	// The scaler HTTP series have no resource type, so a ScaledObject and a ScaledJob with the same name share them
 	httpClientRequestsTotal.DeletePartialMatch(prometheus.Labels{"namespace": namespace, "scaled_resource": name})

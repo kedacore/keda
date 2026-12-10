@@ -1193,33 +1193,12 @@ func TestGetScaledObjectMetricsRecordsErrorUnlessScaledObjectIsNotFound(t *testi
 
 			labels := map[string]string{"namespace": namespace, "scaledObject": tt.name}
 			if tt.wantRecorded {
-				assertPromCounterWithLabels(t, "keda_scaled_object_errors_total", labels, 1)
+				assertPromMetricWithLabels(t, "keda_scaled_object_errors_total", labels, 1)
 			} else {
 				assertPromMetricWithLabelsNotFound(t, "keda_scaled_object_errors_total", labels)
 			}
 		})
 	}
-}
-
-func assertPromCounterWithLabels(t *testing.T, name string, labels map[string]string, value float64) {
-	t.Helper()
-
-	metricFamilies, err := metrics.Registry.Gather()
-	assert.NoError(t, err)
-
-	for _, family := range metricFamilies {
-		if family.GetName() != name {
-			continue
-		}
-
-		for _, metric := range family.GetMetric() {
-			if metric.GetCounter().GetValue() == value && hasLabels(metric.GetLabel(), labels) {
-				return
-			}
-		}
-	}
-
-	t.Fatalf("counter %q with labels %#v and value %v not found", name, labels, value)
 }
 
 func assertPromMetricWithLabels(t *testing.T, name string, labels map[string]string, value float64) {
@@ -1234,7 +1213,11 @@ func assertPromMetricWithLabels(t *testing.T, name string, labels map[string]str
 		}
 
 		for _, metric := range family.GetMetric() {
-			if metric.GetGauge().GetValue() == value && hasLabels(metric.GetLabel(), labels) {
+			got := metric.GetGauge().GetValue()
+			if family.GetType() == dto.MetricType_COUNTER {
+				got = metric.GetCounter().GetValue()
+			}
+			if got == value && hasLabels(metric.GetLabel(), labels) {
 				return
 			}
 		}

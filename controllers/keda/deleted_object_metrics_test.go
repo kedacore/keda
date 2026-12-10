@@ -100,7 +100,7 @@ var _ = Describe("Metrics of a deleted ScaledObject or ScaledJob", func() {
 		eventEmitter.EXPECT().Emit(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any())
 
 		expectOnlyDeleted(scaledObject.Name, true, func() {
-			err := reconciler.finalizeScaledObject(context.Background(), logr.Discard(), scaledObject, "default/"+scaledObject.Name)
+			err := reconciler.finalizeScaledObject(context.Background(), logr.Discard(), scaledObject, types.NamespacedName{Namespace: "default", Name: scaledObject.Name})
 			Expect(err).ToNot(HaveOccurred())
 		})
 	})
@@ -126,7 +126,7 @@ var _ = Describe("Metrics of a deleted ScaledObject or ScaledJob", func() {
 		eventEmitter.EXPECT().Emit(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any())
 
 		expectOnlyDeleted(scaledJob.Name, false, func() {
-			err := reconciler.finalizeScaledJob(context.Background(), logr.Discard(), scaledJob, "default/"+scaledJob.Name)
+			err := reconciler.finalizeScaledJob(context.Background(), logr.Discard(), scaledJob, types.NamespacedName{Namespace: "default", Name: scaledJob.Name})
 			Expect(err).ToNot(HaveOccurred())
 		})
 	})
