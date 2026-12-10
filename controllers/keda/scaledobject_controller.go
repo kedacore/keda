@@ -52,6 +52,7 @@ import (
 	"github.com/kedacore/keda/v2/pkg/fallback"
 	"github.com/kedacore/keda/v2/pkg/k8s"
 	"github.com/kedacore/keda/v2/pkg/metricscollector"
+	"github.com/kedacore/keda/v2/pkg/scalers/scalersconfig"
 	"github.com/kedacore/keda/v2/pkg/scaling"
 	kedastatus "github.com/kedacore/keda/v2/pkg/status"
 	"github.com/kedacore/keda/v2/pkg/util"
@@ -84,6 +85,7 @@ type ScaledObjectReconciler struct {
 
 type scaledObjectMetricsData struct {
 	namespace    string
+	name         string
 	triggerTypes []string
 }
 
@@ -696,11 +698,46 @@ func (r *ScaledObjectReconciler) scaledObjectGenerationChanged(logger logr.Logge
 }
 
 func (r *ScaledObjectReconciler) updatePromMetrics(scaledObject *kedav1alpha1.ScaledObject, namespacedName string) {
+	hasExternalScaler := false
+	for _, trigger := range scaledObject.Spec.Triggers {
+		if trigger.Type == scalersconfig.ExternalScalerType || trigger.Type == scalersconfig.ExternalPushScalerType {
+			hasExternalScaler = true
+			break
+		}
+	}
+	changed := metricscollector.ReconcileScaledObjectMetrics(scaledObject, scaledObject.NeedToBePausedByAnnotation(), hasExternalScaler)
+	r.updatePromMetricsBookkeeping(scaledObject, namespacedName, changed)
+}
+
+func (r *ScaledObjectReconciler) updatePromMetricsBookkeeping(scaledObject *kedav1alpha1.ScaledObject, namespacedName string, changed bool) {
 	scaledObjectPromMetricsLock.Lock()
 	defer scaledObjectPromMetricsLock.Unlock()
 
 	metricsData, ok := scaledObjectPromMetricsMap[namespacedName]
+	if ok && !changed {
+		return
+	}
+	if ok {
+		metricscollector.DecrementCRDTotal(metricscollector.ScaledObjectResource, metricsData.namespace)
+		for _, triggerType := range metricsData.triggerTypes {
+			metricscollector.DecrementTriggerTotal(triggerType)
+		}
+	}
+	metricscollector.IncrementCRDTotal(metricscollector.ScaledObjectResource, scaledObject.Namespace)
+	metricsData.namespace = scaledObject.Namespace
+	metricsData.name = scaledObject.Name
+	metricsData.triggerTypes = make([]string, 0, len(scaledObject.Spec.Triggers))
+	for _, trigger := range scaledObject.Spec.Triggers {
+		metricscollector.IncrementTriggerTotal(trigger.Type)
+		metricsData.triggerTypes = append(metricsData.triggerTypes, trigger.Type)
+	}
+	scaledObjectPromMetricsMap[namespacedName] = metricsData
+}
 
+func (r *ScaledObjectReconciler) updatePromMetricsOnDelete(namespacedName string) {
+	scaledObjectPromMetricsLock.Lock()
+
+	metricsData, ok := scaledObjectPromMetricsMap[namespacedName]
 	if ok {
 		metricscollector.DecrementCRDTotal(metricscollector.ScaledObjectResource, metricsData.namespace)
 		for _, triggerType := range metricsData.triggerTypes {
@@ -708,32 +745,12 @@ func (r *ScaledObjectReconciler) updatePromMetrics(scaledObject *kedav1alpha1.Sc
 		}
 	}
 
-	metricscollector.IncrementCRDTotal(metricscollector.ScaledObjectResource, scaledObject.Namespace)
-	metricsData.namespace = scaledObject.Namespace
-
-	metricscollector.DeleteScalerMetrics(scaledObject.Namespace, scaledObject.Name, true)
-	triggerTypes := make([]string, 0, len(scaledObject.Spec.Triggers))
-	for _, trigger := range scaledObject.Spec.Triggers {
-		metricscollector.IncrementTriggerTotal(trigger.Type)
-		triggerTypes = append(triggerTypes, trigger.Type)
-	}
-	metricsData.triggerTypes = triggerTypes
-
-	scaledObjectPromMetricsMap[namespacedName] = metricsData
-}
-
-func (r *ScaledObjectReconciler) updatePromMetricsOnDelete(namespacedName string) {
-	scaledObjectPromMetricsLock.Lock()
-	defer scaledObjectPromMetricsLock.Unlock()
-
-	if metricsData, ok := scaledObjectPromMetricsMap[namespacedName]; ok {
-		metricscollector.DecrementCRDTotal(metricscollector.ScaledObjectResource, metricsData.namespace)
-		for _, triggerType := range metricsData.triggerTypes {
-			metricscollector.DecrementTriggerTotal(triggerType)
-		}
-	}
-
 	delete(scaledObjectPromMetricsMap, namespacedName)
+	scaledObjectPromMetricsLock.Unlock()
+
+	if ok {
+		metricscollector.ForgetScaledObjectMetrics(metricsData.namespace, metricsData.name)
+	}
 }
 
 func (r *ScaledObjectReconciler) updateTriggerAuthenticationStatus(ctx context.Context, logger logr.Logger, scaledObject *kedav1alpha1.ScaledObject) (string, error) {

@@ -183,12 +183,12 @@ func buildScaler(ctx context.Context, client client.Client, triggerType string, 
 		return scalers.NewElasticsearchScaler(config)
 	case "etcd":
 		return scalers.NewEtcdScaler(config)
-	case "external":
+	case scalersconfig.ExternalScalerType:
 		return scalers.NewExternalScaler(config)
 	// TODO: use other way for test.
 	case "external-mock":
 		return scalers.NewExternalMockScaler(config)
-	case "external-push":
+	case scalersconfig.ExternalPushScalerType:
 		return scalers.NewExternalPushScaler(config)
 	case "forgejo-runner":
 		return scalers.NewForgejoRunnerScaler(config)

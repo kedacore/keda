@@ -254,6 +254,10 @@ func (h *scaleHandler) DeleteScalableObject(ctx context.Context, scalableObject 
 	}
 
 	key := withTriggers.GenerateIdentifier()
+	// Pause-only stops retain their identity to skip repeated series cleanup.
+	if obj, ok := scalableObject.(*kedav1alpha1.ScaledObject); ok && (!obj.DeletionTimestamp.IsZero() || !obj.NeedToBePausedByAnnotation()) {
+		metricscollector.ForgetScaledObjectMetrics(obj.Namespace, obj.Name)
+	}
 	result, hasScaleLoopContext := h.scaleLoopContexts.Load(key)
 	if hasScaleLoopContext {
 		cancel, isCancelFunc := result.(context.CancelFunc)
@@ -545,21 +549,23 @@ func (h *scaleHandler) getScalersCacheForScaledObject(ctx context.Context, scale
 // performGetScalersCache returns cache for input scalableObject, it is common code used by GetScalersCache() and getScalersCacheForScaledObject() methods
 func (h *scaleHandler) performGetScalersCache(ctx context.Context, key string, scalableObject kedav1alpha1.ScalableObject, scalableObjectGeneration *int64, scalableObjectKind, scalableObjectNamespace, scalableObjectName string) (*cache.ScalersCache, error) {
 	h.scalerCachesLock.RLock()
+	cached, ok := h.scalerCaches[key]
+	h.scalerCachesLock.RUnlock()
 
-	if cache, ok := h.scalerCaches[key]; ok {
+	if ok && (cached.ScaledObject == nil || cached.MetricsRecorder.IsActive()) {
 		// generation was specified -> let's include it in the check as well
 		if scalableObjectGeneration != nil {
-			if cache.ScalableObjectGeneration == *scalableObjectGeneration {
-				h.scalerCachesLock.RUnlock()
-				return cache, nil
+			matches := cached.ScalableObjectGeneration == *scalableObjectGeneration
+			if obj, ok := scalableObject.(*kedav1alpha1.ScaledObject); ok && cached.ScaledObject != nil {
+				matches = matches && cached.MetricsRecorder.Matches(obj)
+			}
+			if matches {
+				return cached, nil
 			}
 		} else {
-			h.scalerCachesLock.RUnlock()
-			return cache, nil
+			return cached, nil
 		}
 	}
-
-	h.scalerCachesLock.RUnlock()
 
 	if scalableObject == nil {
 		switch scalableObjectKind {
@@ -591,6 +597,10 @@ func (h *scaleHandler) performGetScalersCache(ctx context.Context, key string, s
 		return nil, err
 	}
 
+	var metricsRecorder metricscollector.ScaledObjectMetrics
+	if obj, ok := scalableObject.(*kedav1alpha1.ScaledObject); ok {
+		metricsRecorder = metricscollector.ForScaledObject(obj)
+	}
 	podTemplateSpec, containerName, err := resolver.ResolveScaleTargetPodSpec(ctx, h.client, scalableObject)
 	if err != nil {
 		return nil, err
@@ -626,22 +636,31 @@ func (h *scaleHandler) performGetScalersCache(ctx context.Context, key string, s
 			newCache.CompiledFormula = program
 		}
 		newCache.ScaledObject = obj
+		newCache.MetricsRecorder = metricsRecorder
 	default:
 	}
 
-	h.scalerCachesLock.Lock()
-	defer h.scalerCachesLock.Unlock()
-
-	if oldCache, ok := h.scalerCaches[key]; ok {
-		// Scalers Close() could be impacted by timeouts, blocking the mutex
-		// until the timeout happens. Instead of locking the mutex, we take
-		// the old cache item and we close it in another goroutine, not locking
-		// the cache: https://github.com/kedacore/keda/issues/5083
-		go oldCache.Close(ctx)
+	publish := func() {
+		h.scalerCachesLock.Lock()
+		defer h.scalerCachesLock.Unlock()
+		if oldCache, ok := h.scalerCaches[key]; ok {
+			// Scalers Close() could be impacted by timeouts, blocking the mutex
+			// until the timeout happens. Instead of locking the mutex, we take
+			// the old cache item and we close it in another goroutine, not locking
+			// the cache: https://github.com/kedacore/keda/issues/5083
+			go oldCache.Close(ctx)
+		}
+		h.scalerCaches[key] = newCache
 	}
-
-	h.scalerCaches[key] = newCache
-	return h.scalerCaches[key], nil
+	if newCache.ScaledObject != nil {
+		if !newCache.MetricsRecorder.Activate(publish) {
+			go newCache.Close(ctx)
+			return nil, cache.ErrCacheClosed
+		}
+	} else {
+		publish()
+	}
+	return newCache, nil
 }
 
 // ClearScalersCache invalidates the scalers cache for the input scalableObject.
@@ -670,7 +689,7 @@ func (h *scaleHandler) ClearScalersCache(ctx context.Context, scalableObject ked
 /// --------------------------------------------------------------------------- ///
 
 // processMetricsWithFallback processes metrics with fallback support and handles metric recording
-func (h *scaleHandler) processMetricsWithFallback(soh fallback.ScaledObjectHandler, rawMetrics []external_metrics.ExternalMetricValue, rawErr error, metricName string, triggerName string, triggerIndex int, metricSpec v2.MetricSpec, sendRawMetricsCondition bool, isMetricActive bool, logger logr.Logger) ([]external_metrics.ExternalMetricValue, bool, error) {
+func (h *scaleHandler) processMetricsWithFallback(soh fallback.ScaledObjectHandler, rawMetrics []external_metrics.ExternalMetricValue, rawErr error, metricName string, triggerName string, triggerIndex int, metricSpec v2.MetricSpec, sendRawMetricsCondition bool, isMetricActive bool, metricsRecorder metricscollector.ScaledObjectMetrics, logger logr.Logger) ([]external_metrics.ExternalMetricValue, bool, error) {
 	// check if we need to set a fallback
 	metrics, fallbackActive, err := fallback.GetMetricsWithFallback(soh, rawMetrics, rawErr, metricName, metricSpec)
 	so := soh.ScaledObject
@@ -681,7 +700,7 @@ func (h *scaleHandler) processMetricsWithFallback(soh fallback.ScaledObjectHandl
 		// Record metrics
 		for _, metric := range metrics {
 			metricValue := metric.Value.AsApproximateFloat64()
-			metricscollector.RecordScalerMetric(so.Namespace, so.Name, triggerName, triggerIndex, metric.MetricName, true, metricValue)
+			metricsRecorder.RecordMetric(triggerName, triggerIndex, metric.MetricName, metricValue)
 		}
 
 		// Send raw metrics if conditions are met
@@ -703,11 +722,12 @@ func (h *scaleHandler) processMetricsWithFallback(soh fallback.ScaledObjectHandl
 // the fresh cache.
 func (h *scaleHandler) observeMetric(ctx context.Context, logger logr.Logger, scaledObject *kedav1alpha1.ScaledObject, scalersCache *cache.ScalersCache, triggerIndex int, triggerName string, spec v2.MetricSpec, cachedRaw *metricscache.MetricsRecord, rawMetricsMode RawMetricsMode) (metricscache.MetricsRecord, error) {
 	metricName := spec.External.Metric.Name
+	uid, generation := scalersCache.MetricsRecorder.ObjectVersion()
 
 	var rawMetrics []external_metrics.ExternalMetricValue
 	var isMetricActive bool
 	var rawErr error
-	if cachedRaw != nil {
+	if cachedRaw != nil && cachedRaw.Matches(uid, generation) {
 		rawMetrics = cachedRaw.Metric
 		isMetricActive = cachedRaw.IsMetricActive
 		rawErr = cachedRaw.ScalerError
@@ -716,7 +736,7 @@ func (h *scaleHandler) observeMetric(ctx context.Context, logger logr.Logger, sc
 		var latency time.Duration
 		rawMetrics, isMetricActive, latency, rawErr = scalersCache.GetMetricsAndActivityForScaler(ctx, triggerIndex, metricName)
 		if latency != -1 {
-			metricscollector.RecordScalerLatency(scaledObject.Namespace, scaledObject.Name, triggerName, triggerIndex, metricName, true, latency)
+			scalersCache.MetricsRecorder.RecordLatency(triggerName, triggerIndex, metricName, latency)
 		}
 		logger.V(1).Info("Getting metrics and activity from scaler", "scaler", triggerName, "metricName", metricName, "metrics", rawMetrics, "activity", isMetricActive, "scalerError", rawErr)
 	}
@@ -731,12 +751,14 @@ func (h *scaleHandler) observeMetric(ctx context.Context, logger logr.Logger, sc
 		UpdateLock:   &scalersCache.ScaledObjectUpdateLock,
 		ScaledObject: scaledObject,
 	}
-	metrics, fallbackActive, err := h.processMetricsWithFallback(soh, rawMetrics, rawErr, metricName, triggerName, triggerIndex, spec, shouldSendRawMetrics(rawMetricsMode), isMetricActive, logger)
+	metrics, fallbackActive, err := h.processMetricsWithFallback(soh, rawMetrics, rawErr, metricName, triggerName, triggerIndex, spec, shouldSendRawMetrics(rawMetricsMode), isMetricActive, scalersCache.MetricsRecorder, logger)
 	return metricscache.MetricsRecord{
-		Metric:         metrics,
-		IsMetricActive: isMetricActive,
-		FallbackActive: fallbackActive,
-		ScalerError:    err,
+		ObjectUID:        uid,
+		ObjectGeneration: generation,
+		Metric:           metrics,
+		IsMetricActive:   isMetricActive,
+		FallbackActive:   fallbackActive,
+		ScalerError:      err,
 	}, nil
 }
 
@@ -890,7 +912,7 @@ func (h *scaleHandler) GetScaledObjectMetrics(ctx context.Context, scaledObjectN
 			h.scaledObjectsMetricCache.StoreRecord(scaledObjectIdentifier, result.metricName, result.record)
 		}
 
-		metricscollector.RecordScalerError(scaledObjectNamespace, scaledObjectName, result.triggerName, result.triggerIndex, result.metricName, true, result.record.ScalerError)
+		scalersCache.MetricsRecorder.RecordError(result.triggerName, result.triggerIndex, result.metricName, result.record.ScalerError)
 		matchingMetrics = append(matchingMetrics, result.record.Metric...)
 	}
 	// invalidate the cache for the ScaledObject, if we hit an error in any scaler
@@ -1043,8 +1065,8 @@ func (h *scaleHandler) getScaledObjectState(ctx context.Context, scaledObject *k
 
 			for _, metric := range matchingMetrics {
 				value := metric.Value.AsApproximateFloat64()
-				metricscollector.RecordScalerMetric(scaledObject.Namespace, scaledObject.Name, kedav1alpha1.CompositeMetricName, 0, metric.MetricName, true, value)
-				metricscollector.RecordScalerActive(scaledObject.Namespace, scaledObject.Name, kedav1alpha1.CompositeMetricName, 0, metric.MetricName, true, value > activationValue)
+				scalersCache.MetricsRecorder.RecordMetric(kedav1alpha1.CompositeMetricName, 0, metric.MetricName, value)
+				scalersCache.MetricsRecorder.RecordActive(kedav1alpha1.CompositeMetricName, 0, metric.MetricName, value > activationValue)
 				if !isScaledObjectActive {
 					isScaledObjectActive = value > activationValue
 
@@ -1074,11 +1096,13 @@ func (h *scaleHandler) getScaledObjectState(ctx context.Context, scaledObject *k
 // querying or the record is missing, e.g. before the HPA's first query or after the records were
 // dropped, so the scale loop transparently falls back to authoritative polling in every abnormal
 // situation.
-func (h *scaleHandler) hpaObservedRecord(scaledObject *kedav1alpha1.ScaledObject, metricName string, hpaObservationsUsable bool) (metricscache.MetricsRecord, bool) {
+func (h *scaleHandler) hpaObservedRecord(scalersCache *cache.ScalersCache, metricName string, hpaObservationsUsable bool) (metricscache.MetricsRecord, bool) {
 	if !hpaObservationsUsable {
 		return metricscache.MetricsRecord{}, false
 	}
-	return h.scaledObjectsMetricCache.ReadRecord(scaledObject.GenerateIdentifier(), metricName)
+	record, found := h.scaledObjectsMetricCache.ReadRecord(scalersCache.ScaledObject.GenerateIdentifier(), metricName)
+	uid, generation := scalersCache.MetricsRecorder.ObjectVersion()
+	return record, found && record.Matches(uid, generation)
 }
 
 // hpaActivelyQuerying reports whether the ScaledObject's HPA is currently querying the external
@@ -1140,10 +1164,10 @@ func (h *scaleHandler) getScalerState(ctx context.Context, scaler scalers.Scaler
 		if spec.External == nil {
 			if !scaledObject.IsUsingModifiers() {
 				if spec.Resource != nil {
-					metricscollector.RecordScalerActive(scaledObject.Namespace, scaledObject.Name, result.TriggerName, triggerIndex, string(spec.Resource.Name), true, true)
+					scalersCache.MetricsRecorder.RecordActive(result.TriggerName, triggerIndex, string(spec.Resource.Name), true)
 				}
 				if spec.ContainerResource != nil {
-					metricscollector.RecordScalerActive(scaledObject.Namespace, scaledObject.Name, result.TriggerName, triggerIndex, string(spec.ContainerResource.Name), true, true)
+					scalersCache.MetricsRecorder.RecordActive(result.TriggerName, triggerIndex, string(spec.ContainerResource.Name), true)
 				}
 			}
 			continue
@@ -1155,7 +1179,7 @@ func (h *scaleHandler) getScalerState(ctx context.Context, scaler scalers.Scaler
 		// instead of querying the trigger source a second time (the mirror image of the
 		// useCachedMetrics read in GetScaledObjectMetrics, fallback is already applied)
 		var record metricscache.MetricsRecord
-		if observed, ok := h.hpaObservedRecord(scaledObject, metricName, hpaObservationsUsable); ok {
+		if observed, ok := h.hpaObservedRecord(scalersCache, metricName, hpaObservationsUsable); ok {
 			record = observed
 
 			logger.V(1).Info("Using metrics observed by the HPA", "scaler", result.TriggerName, "metricName", metricName, "metrics", record.Metric, "activity", record.IsMetricActive, "scalerError", record.ScalerError)
@@ -1208,7 +1232,7 @@ func (h *scaleHandler) getScalerState(ctx context.Context, scaler scalers.Scaler
 						logger.V(1).Info("Scaler for scaledObject is active", "scaler", result.TriggerName, "metricName", spec.Resource.Name)
 					}
 				}
-				metricscollector.RecordScalerActive(scaledObject.Namespace, scaledObject.Name, result.TriggerName, triggerIndex, metricName, true, result.IsActive)
+				scalersCache.MetricsRecorder.RecordActive(result.TriggerName, triggerIndex, metricName, result.IsActive)
 			}
 		}
 
@@ -1217,7 +1241,7 @@ func (h *scaleHandler) getScalerState(ctx context.Context, scaler scalers.Scaler
 			logger.Error(err, "error pairing triggers & metrics for compositeScaler")
 		}
 
-		metricscollector.RecordScalerError(scaledObject.Namespace, scaledObject.Name, result.TriggerName, triggerIndex, metricName, true, err)
+		scalersCache.MetricsRecorder.RecordError(result.TriggerName, triggerIndex, metricName, err)
 	}
 	return result
 }
