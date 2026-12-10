@@ -2051,6 +2051,34 @@ func TestGetScaledJobMetrics_PollsScalersConcurrentlyInOrder(t *testing.T) {
 	assert.Equal(t, metricNames, scaledJob.Status.ExternalMetricNames)
 }
 
+func TestMergeScaledJobScalerResults_CompletionOrder(t *testing.T) {
+	completed := make(chan scaledJobScalerResult, 2)
+	// Scaler 1 finishes before scaler 0.
+	completed <- scaledJobScalerResult{
+		scalerIndex:     1,
+		scalersMetrics:  []scaledjob.ScalerMetrics{{QueueLength: 7, MaxValue: 1, IsActive: true}},
+		activeTriggers:  []string{"s1-queueLength"},
+		allTriggerNames: []string{"s1-queueLength"},
+	}
+	completed <- scaledJobScalerResult{
+		scalerIndex:     0,
+		scalersMetrics:  []scaledjob.ScalerMetrics{{QueueLength: 3, MaxValue: 1, IsActive: true}},
+		activeTriggers:  []string{"s0-queueLength"},
+		allTriggerNames: []string{"s0-queueLength"},
+	}
+	close(completed)
+
+	merged := mergeScaledJobScalerResults(completed, 2)
+
+	assert.False(t, merged.isError)
+	assert.False(t, merged.incomplete)
+	assert.Equal(t, []string{"s0-queueLength", "s1-queueLength"}, merged.allTriggerNames)
+	assert.Equal(t, []string{"s0-queueLength", "s1-queueLength"}, merged.activeTriggers)
+	assert.Len(t, merged.scalersMetrics, 2)
+	assert.Equal(t, float64(3), merged.scalersMetrics[0].QueueLength)
+	assert.Equal(t, float64(7), merged.scalersMetrics[1].QueueLength)
+}
+
 func TestGetScaledObjectState_CacheClosedIsBenign(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	mockClient := mock_client.NewMockClient(ctrl)

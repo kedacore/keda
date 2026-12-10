@@ -1241,42 +1241,29 @@ func (h *scaleHandler) getScaledJobMetrics(ctx context.Context, scaledJob *kedav
 	// getScaledObjectState, so a single slow or timing-out trigger does not stall
 	// the rest of the tick. Results are merged in scaler order to keep the output
 	// (and ScaledJob.Status.ExternalMetricNames) deterministic.
-	results := make([]scaledJobScalerResult, len(scalers))
-	var wg sync.WaitGroup
+	completed := make(chan scaledJobScalerResult, len(scalers))
 	for scalerIndex := range scalers {
-		wg.Add(1)
 		go func(i int) {
-			defer wg.Done()
-			results[i] = h.getScaledJobScalerMetrics(ctx, scaledJob, scalersCache, scalers, scalerConfigs, i)
+			result := h.getScaledJobScalerMetrics(ctx, scaledJob, scalersCache, scalers, scalerConfigs, i)
+			result.scalerIndex = i
+			completed <- result
 		}(scalerIndex)
 	}
-	wg.Wait()
-
-	var isError bool
-	var incomplete bool
-	var scalersMetrics []scaledjob.ScalerMetrics
-	var activeTriggers []string
-	var allTriggerNames []string
-	for i := range results {
-		isError = isError || results[i].isError
-		incomplete = incomplete || results[i].incomplete
-		scalersMetrics = append(scalersMetrics, results[i].scalersMetrics...)
-		activeTriggers = append(activeTriggers, results[i].activeTriggers...)
-		allTriggerNames = append(allTriggerNames, results[i].allTriggerNames...)
-	}
+	merged := mergeScaledJobScalerResults(completed, len(scalers))
 
 	// Update ExternalMetricNames in ScaledJob status only when every scaler was
 	// read. A cache that closed mid-poll would otherwise drop the names it could
 	// not read, and the executor would delete their persisted trigger activity.
-	if !incomplete && !slices.Equal(scaledJob.Status.ExternalMetricNames, allTriggerNames) {
-		scaledJob.Status.ExternalMetricNames = allTriggerNames
+	if !merged.incomplete && !slices.Equal(scaledJob.Status.ExternalMetricNames, merged.allTriggerNames) {
+		scaledJob.Status.ExternalMetricNames = merged.allTriggerNames
 	}
 
-	return scalersMetrics, isError, activeTriggers
+	return merged.scalersMetrics, merged.isError, merged.activeTriggers
 }
 
 // scaledJobScalerResult holds the metrics collected for a single ScaledJob scaler.
 type scaledJobScalerResult struct {
+	scalerIndex     int
 	scalersMetrics  []scaledjob.ScalerMetrics
 	activeTriggers  []string
 	allTriggerNames []string
@@ -1284,6 +1271,36 @@ type scaledJobScalerResult struct {
 	// incomplete is set when the cache closed before the metric specs could be
 	// read, so allTriggerNames does not reflect this scaler.
 	incomplete bool
+}
+
+// mergeScaledJobScalerResults collects one result per scaler, places each by
+// its scaler index, and aggregates them in that order, so the output follows
+// scaler order rather than the order in which the concurrent polls finish.
+func mergeScaledJobScalerResults(completed <-chan scaledJobScalerResult, scalerCount int) scaledJobPollResult {
+	results := make([]scaledJobScalerResult, scalerCount)
+	for range scalerCount {
+		result := <-completed
+		results[result.scalerIndex] = result
+	}
+
+	var merged scaledJobPollResult
+	for i := range results {
+		merged.isError = merged.isError || results[i].isError
+		merged.incomplete = merged.incomplete || results[i].incomplete
+		merged.scalersMetrics = append(merged.scalersMetrics, results[i].scalersMetrics...)
+		merged.activeTriggers = append(merged.activeTriggers, results[i].activeTriggers...)
+		merged.allTriggerNames = append(merged.allTriggerNames, results[i].allTriggerNames...)
+	}
+	return merged
+}
+
+// scaledJobPollResult is the merged result of polling every ScaledJob scaler.
+type scaledJobPollResult struct {
+	scalersMetrics  []scaledjob.ScalerMetrics
+	activeTriggers  []string
+	allTriggerNames []string
+	isError         bool
+	incomplete      bool
 }
 
 // getScaledJobScalerMetrics polls the triggers of a single ScaledJob scaler.
