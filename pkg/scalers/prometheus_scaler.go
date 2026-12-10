@@ -10,6 +10,7 @@ import (
 	"net/http"
 	url_pkg "net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -28,6 +29,9 @@ import (
 	"github.com/kedacore/keda/v2/pkg/scalers/scalersconfig"
 	kedautil "github.com/kedacore/keda/v2/pkg/util"
 )
+
+// gcpManagedPrometheusHost serves the Google Cloud Managed Service for Prometheus query API.
+const gcpManagedPrometheusHost = "monitoring.googleapis.com"
 
 type prometheusScaler struct {
 	metricType         v2.MetricTargetType
@@ -96,6 +100,11 @@ func NewPrometheusScaler(config *scalersconfig.ScalerConfig) (Scaler, error) {
 	}
 
 	httpClient := kedautil.CreateHTTPClient(httpClientTimeout, meta.UnsafeSSL)
+	if config.PodIdentity.Provider == kedav1alpha1.PodIdentityProviderGCPWorkloadServiceAccount {
+		// The OAuth2 transport authorizes every request, so a redirect would carry
+		// the Google access token. Managed Prometheus does not redirect queries.
+		httpClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	}
 
 	if !meta.PrometheusAuth.Disabled() {
 		if meta.PrometheusAuth.CA != "" || meta.PrometheusAuth.EnabledTLS() {
@@ -185,6 +194,11 @@ func parsePrometheusMetadata(config *scalersconfig.ScalerConfig) (meta *promethe
 	if err != nil {
 		return nil, err
 	}
+	if config.PodIdentity.Provider == kedav1alpha1.PodIdentityProviderGCPWorkloadServiceAccount {
+		if err := checkWorkloadServiceAccountEndpoint(meta); err != nil {
+			return nil, err
+		}
+	}
 
 	return meta, nil
 }
@@ -195,6 +209,18 @@ func checkAuthConfigWithPodIdentity(config *scalersconfig.ScalerConfig, meta *pr
 	}
 	if config.PodIdentity.Provider != kedav1alpha1.PodIdentityProviderNone && config.PodIdentity.Provider != "" {
 		return fmt.Errorf("pod identity cannot be enabled with other auth types")
+	}
+	return nil
+}
+
+// checkWorkloadServiceAccountEndpoint keeps tokens minted for a workload service
+// account at Google Cloud Managed Service for Prometheus. serverAddress is set by
+// the ScaledObject author, so any other destination could receive the token.
+func checkWorkloadServiceAccountEndpoint(meta *prometheusMetadata) error {
+	serverURL, err := url_pkg.Parse(meta.ServerAddress)
+	if err != nil || meta.UnsafeSSL || serverURL.Scheme != "https" || !strings.EqualFold(serverURL.Hostname(), gcpManagedPrometheusHost) ||
+		(serverURL.Port() != "" && serverURL.Port() != "443") {
+		return fmt.Errorf("podIdentity.provider %s requires serverAddress to use https://%s without unsafeSsl", kedav1alpha1.PodIdentityProviderGCPWorkloadServiceAccount, gcpManagedPrometheusHost)
 	}
 	return nil
 }
