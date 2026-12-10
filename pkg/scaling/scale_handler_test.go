@@ -1902,7 +1902,9 @@ func TestGetScaledJobMetrics_CacheClosedIsBenign(t *testing.T) {
 	scaledJob := createScaledJob(1, 100, "")
 
 	scaler := mock_scalers.NewMockScaler(ctrl)
-	scaler.EXPECT().GetMetricSpecForScaling(gomock.Any()).Return(metricsSpecs)
+	// The guarded metric-spec accessor may return ErrCacheClosed before reaching
+	// the scaler when the cache is closed concurrently, so the call is optional.
+	scaler.EXPECT().GetMetricSpecForScaling(gomock.Any()).Return(metricsSpecs).AnyTimes()
 	factory := func(context.Context) (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
 		return scaler, &scalersconfig.ScalerConfig{}, nil
 	}
