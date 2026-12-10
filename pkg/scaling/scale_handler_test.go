@@ -1972,6 +1972,9 @@ func TestGetScaledJobMetrics_PollsScalersConcurrentlyInOrder(t *testing.T) {
 		}
 	})
 
+	// scaler1Returned is closed once the later scaler's metric call has returned,
+	// so the test can let it finish collecting before unblocking scaler 0.
+	scaler1Returned := make(chan struct{})
 	builders := make([]cache.ScalerBuilder, len(metricNames))
 	for i, metricName := range metricNames {
 		scaler := mock_scalers.NewMockScaler(ctrl)
@@ -1980,6 +1983,9 @@ func TestGetScaledJobMetrics_PollsScalersConcurrentlyInOrder(t *testing.T) {
 			func(context.Context, string) ([]external_metrics.ExternalMetricValue, bool, error) {
 				entered <- i
 				<-releases[i]
+				if i == 1 {
+					close(scaler1Returned)
+				}
 				return []external_metrics.ExternalMetricValue{{
 					MetricName: metricName,
 					Value:      *resource.NewQuantity(queueLengths[i], resource.DecimalSI),
@@ -2033,6 +2039,14 @@ func TestGetScaledJobMetrics_PollsScalersConcurrentlyInOrder(t *testing.T) {
 
 	// Let the later scaler finish first; merged results must still follow scaler order.
 	release(1)
+	select {
+	case <-scaler1Returned:
+	case <-time.After(2 * time.Second):
+		t.Fatal("later scaler did not return from its metric call")
+	}
+	// Give the unblocked goroutine a moment to finish collecting its result, so
+	// the completion order is the reverse of the scaler order.
+	time.Sleep(20 * time.Millisecond)
 	release(0)
 
 	var result pollResult
