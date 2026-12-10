@@ -28,13 +28,14 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
-	"k8s.io/client-go/scale"
 	"k8s.io/metrics/pkg/apis/external_metrics"
 	runtimeclient "sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	kedav1alpha1 "github.com/kedacore/keda/v2/apis/keda/v1alpha1"
+	"github.com/kedacore/keda/v2/pkg/k8s"
 	"github.com/kedacore/keda/v2/pkg/scaling/resolver"
+	"github.com/kedacore/keda/v2/pkg/util"
 )
 
 var log = logf.Log.WithName("fallback")
@@ -43,7 +44,7 @@ var log = logf.Log.WithName("fallback")
 type ScaledObjectHandler struct {
 	Ctx          context.Context
 	KubeClient   runtimeclient.Client
-	ScaleClient  scale.ScalesGetter
+	ScaleClient  k8s.ScalesGetter
 	UpdateLock   *sync.RWMutex
 	ScaledObject *kedav1alpha1.ScaledObject
 }
@@ -194,18 +195,6 @@ func HasValidFallback(scaledObject *kedav1alpha1.ScaledObject) bool {
 		modifierChecking
 }
 
-// IsPodReady returns true if a pod is ready; false otherwise.
-func IsPodReady(pod *v1.Pod) bool {
-	if pod != nil {
-		for _, c := range pod.Status.Conditions {
-			if c.Type == v1.PodReady {
-				return c.Status == v1.ConditionTrue
-			}
-		}
-	}
-	return false
-}
-
 // Similar to how it's done in HPA's code: https://github.com/kubernetes/kubernetes/blob/091f87c10bc3532041b77a783a5f832de5506dc8/pkg/controller/podautoscaler/replica_calculator.go#L323
 func getReadyReplicasCount(soh ScaledObjectHandler) (int32, error) {
 	scaledObject := soh.ScaledObject
@@ -213,7 +202,7 @@ func getReadyReplicasCount(soh ScaledObjectHandler) (int32, error) {
 		return -1, fmt.Errorf("")
 	}
 
-	scale, err := soh.ScaleClient.Scales(scaledObject.Namespace).Get(soh.Ctx, scaledObject.Status.ScaleTargetGVKR.GroupResource(), scaledObject.Spec.ScaleTargetRef.Name, metav1.GetOptions{})
+	scale, err := soh.ScaleClient.Scales(scaledObject.Namespace).Get(soh.Ctx, scaledObject.Status.ScaleTargetGVKR.GroupVersionResource(), scaledObject.Spec.ScaleTargetRef.Name, metav1.GetOptions{})
 	if err != nil {
 		return -1, err
 	}
@@ -231,7 +220,7 @@ func getReadyReplicasCount(soh ScaledObjectHandler) (int32, error) {
 
 	var readyPodCount int32
 	for _, pod := range podList.Items {
-		if pod.Status.Phase == v1.PodRunning && IsPodReady(&pod) {
+		if pod.Status.Phase == v1.PodRunning && util.IsPodReady(&pod) {
 			readyPodCount++
 		}
 	}
