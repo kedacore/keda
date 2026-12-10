@@ -189,9 +189,7 @@ func getConnection(ctx context.Context, meta *postgreSQLMetadata, podIdentity ke
 	err = db.Ping()
 	if err != nil {
 		logger.Error(err, fmt.Sprintf("Found error pinging postgreSQL: %s", err))
-		if closeErr := db.Close(); closeErr != nil {
-			logger.Error(closeErr, fmt.Sprintf("Found error closing postgreSQL connection: %s", closeErr))
-		}
+		_ = db.Close()
 		return nil, err
 	}
 	return db, nil
