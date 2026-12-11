@@ -166,6 +166,13 @@ func buildConnArray(meta *postgreSQLMetadata) []string {
 	return params
 }
 
+// pingDatabase checks that the opened database handle can reach the
+// server. It is a variable so tests can stub the ping instead of
+// dialing a real server.
+var pingDatabase = func(db *sql.DB) error {
+	return db.Ping()
+}
+
 func getConnection(ctx context.Context, meta *postgreSQLMetadata, podIdentity kedav1alpha1.AuthPodIdentity, logger logr.Logger) (*sql.DB, error) {
 	connectionString := meta.Connection
 
@@ -183,7 +190,7 @@ func getConnection(ctx context.Context, meta *postgreSQLMetadata, podIdentity ke
 		logger.Error(err, fmt.Sprintf("Found error opening postgreSQL: %s", err))
 		return nil, err
 	}
-	err = db.Ping()
+	err = pingDatabase(db)
 	if err != nil {
 		var parseConfigErr *pgconn.ParseConfigError
 		if errors.As(err, &parseConfigErr) {

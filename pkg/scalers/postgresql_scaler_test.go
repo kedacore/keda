@@ -2,6 +2,8 @@ package scalers
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"strings"
 	"testing"
 
@@ -239,14 +241,20 @@ func TestPostgreSQLGetConnectionInvalidSettingsDoNotLeakPassword(t *testing.T) {
 		t.Errorf("expected the static settings error, got: %v", err)
 	}
 
-	// A parseable connection string whose target is unreachable must keep
-	// its original error, so real connection failures stay diagnosable.
-	meta.Connection = "host=127.0.0.1 port=1 user=test_user password=secret dbname=test_db sslmode=disable connect_timeout=5"
+	// A ping failure that is not a parse error must be returned unchanged,
+	// so real connection failures stay diagnosable. Stub the ping instead
+	// of dialing an address that is merely expected to be unreachable.
+	sentinelErr := errors.New("stubbed ping failure")
+	originalPing := pingDatabase
+	pingDatabase = func(*sql.DB) error { return sentinelErr }
+	defer func() { pingDatabase = originalPing }()
+
+	meta.Connection = "host=127.0.0.1 port=5432 user=test_user password=<redacted> dbname=test_db sslmode=disable"
 	_, err = getConnection(context.Background(), meta, kedav1alpha1.AuthPodIdentity{}, logr.Discard())
 	if err == nil {
-		t.Fatal("expected an error for an unreachable host")
+		t.Fatal("expected an error when the ping fails")
 	}
-	if err.Error() == "invalid postgreSQL connection settings" {
-		t.Error("a connection failure was replaced by the static settings error")
+	if !errors.Is(err, sentinelErr) {
+		t.Errorf("expected the ping error to be returned unchanged, got: %v", err)
 	}
 }
