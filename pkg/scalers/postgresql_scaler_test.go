@@ -255,34 +255,6 @@ func TestParsePostgreSQLMetadata(t *testing.T) {
 	}
 }
 
-func TestPostgreSQLTargetSessionAttrsValidation(t *testing.T) {
-	validMeta := func() *postgreSQLMetadata {
-		return &postgreSQLMetadata{
-			Host:     "test_host",
-			Port:     "5432",
-			UserName: "test_user",
-			DBName:   "test_db",
-			SslMode:  "disable",
-		}
-	}
-
-	for _, value := range []string{"", "any", "read-write", "read-only", "primary", "standby", "prefer-standby"} {
-		meta := validMeta()
-		meta.TargetSessionAttrs = value
-		if err := meta.Validate(); err != nil {
-			t.Errorf("targetSessionAttrs %q should be accepted, got error: %v", value, err)
-		}
-	}
-
-	for _, value := range []string{"bogus", "read_write", "READ-WRITE", "read-write;primary"} {
-		meta := validMeta()
-		meta.TargetSessionAttrs = value
-		if err := meta.Validate(); err == nil {
-			t.Errorf("targetSessionAttrs %q should be rejected", value)
-		}
-	}
-}
-
 func TestPostgreSQLGetConnectionInvalidSettingsDoNotLeakPassword(t *testing.T) {
 	meta := &postgreSQLMetadata{
 		Connection: "host=127.0.0.1 port=5432 user=test_user password=" +

@@ -3415,6 +3415,13 @@ scalers:
         - name: targetSessionAttrs
           type: string
           optional: true
+          allowedValue:
+            - any
+            - read-write
+            - read-only
+            - primary
+            - standby
+            - prefer-standby
           metadataVariableReadable: true
           triggerAuthenticationVariableReadable: true
         - name: password

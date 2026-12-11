@@ -57,7 +57,7 @@ type postgreSQLMetadata struct {
 	DBName   string `keda:"name=dbName,   order=authParams;triggerMetadata, optional"`
 	SslMode  string `keda:"name=sslmode,  order=authParams;triggerMetadata, optional"`
 
-	TargetSessionAttrs string `keda:"name=targetSessionAttrs, order=authParams;triggerMetadata, optional"`
+	TargetSessionAttrs string `keda:"name=targetSessionAttrs, order=authParams;triggerMetadata, optional, enum=any;read-write;read-only;primary;standby;prefer-standby"`
 
 	Password string `keda:"name=password, order=authParams;resolvedEnv, optional"`
 }
@@ -82,12 +82,6 @@ func (p *postgreSQLMetadata) Validate() error {
 
 		if p.SslMode == "" {
 			return fmt.Errorf("no sslmode given")
-		}
-
-		switch p.TargetSessionAttrs {
-		case "", "any", "read-write", "read-only", "primary", "standby", "prefer-standby":
-		default:
-			return fmt.Errorf("invalid targetSessionAttrs value: %q", p.TargetSessionAttrs)
 		}
 	}
 
