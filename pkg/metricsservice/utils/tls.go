@@ -87,17 +87,31 @@ func (c *dynamicTLSCredentials) OverrideServerName(string) error {
 	return errors.New("overriding server name is not supported; use grpc.WithAuthority")
 }
 
-// buildCertPool creates a fresh x509.CertPool seeded from the system pool
-// and appends the PEM-encoded CA bundle at caPath.
+// trustSystemCAPoolEnvVar restores the behaviour before v2.21.2, where the system
+// certificate pool was trusted in addition to the CA bundle. It has to be set on
+// both the operator and the metrics server.
+const trustSystemCAPoolEnvVar = "KEDA_SERVICE_TRUST_SYSTEM_CA_POOL"
+
+// buildCertPool creates a fresh x509.CertPool that contains only the PEM-encoded
+// CA bundle at caPath. The system pool is not included by default: this pool
+// authenticates the peers of the internal metrics gRPC service, and trusting
+// public CAs lets any certificate they issued pass mutual TLS. Setting
+// KEDA_SERVICE_TRUST_SYSTEM_CA_POOL=true adds the system pool back.
 // A new pool is returned on every call so that stale entries never accumulate.
 func buildCertPool(caPath string) (*x509.CertPool, error) {
 	pemClientCA, err := os.ReadFile(caPath)
 	if err != nil {
 		return nil, err
 	}
-	pool, _ := x509.SystemCertPool()
-	if pool == nil {
-		pool = x509.NewCertPool()
+	pool := x509.NewCertPool()
+	trustSystemPool, err := kedautil.ResolveOsEnvBool(trustSystemCAPoolEnvVar, false)
+	if err != nil {
+		return nil, fmt.Errorf("invalid value for %s: %w", trustSystemCAPoolEnvVar, err)
+	}
+	if trustSystemPool {
+		if systemPool, _ := x509.SystemCertPool(); systemPool != nil {
+			pool = systemPool
+		}
 	}
 	if !pool.AppendCertsFromPEM(pemClientCA) {
 		return nil, fmt.Errorf("failed to add client CA's certificate")

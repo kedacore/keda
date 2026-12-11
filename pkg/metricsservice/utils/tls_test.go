@@ -85,6 +85,33 @@ func TestBuildCertPool(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotNil(t, pool)
 
+	// The pool must contain the configured CA only. Seeding it from the system pool would make
+	// the gRPC server accept client certificates issued by any publicly trusted CA.
+	caPEM, err := os.ReadFile(caPath)
+	require.NoError(t, err)
+	expected := x509.NewCertPool()
+	require.True(t, expected.AppendCertsFromPEM(caPEM))
+	assert.True(t, pool.Equal(expected), "cert pool must only contain the CA bundle from ca.crt")
+
+	// Opting in adds the system pool to the CA bundle.
+	t.Run("trust system CA pool", func(t *testing.T) {
+		t.Setenv(trustSystemCAPoolEnvVar, "true")
+		withSystem, err := buildCertPool(caPath)
+		require.NoError(t, err)
+		expectedWithSystem, _ := x509.SystemCertPool()
+		if expectedWithSystem == nil {
+			expectedWithSystem = x509.NewCertPool()
+		}
+		require.True(t, expectedWithSystem.AppendCertsFromPEM(caPEM))
+		assert.True(t, withSystem.Equal(expectedWithSystem))
+	})
+
+	t.Run("invalid toggle value", func(t *testing.T) {
+		t.Setenv(trustSystemCAPoolEnvVar, "maybe")
+		_, err := buildCertPool(caPath)
+		assert.Error(t, err)
+	})
+
 	// Non-existent path returns error
 	_, err = buildCertPool(filepath.Join(dir, "non-existent.crt"))
 	assert.Error(t, err)
