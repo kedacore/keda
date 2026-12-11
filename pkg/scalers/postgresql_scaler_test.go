@@ -2,6 +2,9 @@ package scalers
 
 import (
 	"context"
+	"database/sql"
+	"errors"
+	"strings"
 	"testing"
 
 	"github.com/go-logr/logr"
@@ -215,4 +218,69 @@ func TestParsePostgreSQLMetadata(t *testing.T) {
 			t.Error("Expected error but got success")
 		}
 	}
+}
+
+func TestPostgreSQLGetConnectionInvalidSettingsDoNotLeakPassword(t *testing.T) {
+	meta := &postgreSQLMetadata{
+		Connection: "host=127.0.0.1 port=5432 user=test_user password=" +
+			escapePostgreConnectionParameter("pa'ss word") +
+			" dbname=test_db sslmode=disable target_session_attrs=bogus",
+	}
+
+	// Capture the handle getConnection opens so the test can verify it is
+	// closed again when the ping fails; a leaked handle keeps the pool's
+	// background goroutine alive. The wrapper still runs the real ping, so
+	// the parse error below comes from the real connection-string parser.
+	var captured *sql.DB
+	originalPing := pingDatabase
+	pingDatabase = func(db *sql.DB) error {
+		captured = db
+		return originalPing(db)
+	}
+	defer func() { pingDatabase = originalPing }()
+
+	assertClosed := func() {
+		t.Helper()
+		if captured == nil {
+			t.Fatal("expected the ping to capture the database handle")
+		}
+		if err := captured.Ping(); err == nil || !strings.Contains(err.Error(), "database is closed") {
+			t.Errorf("expected the database handle to be closed after a failed ping, got: %v", err)
+		}
+		captured = nil
+	}
+
+	db, err := getConnection(context.Background(), meta, kedav1alpha1.AuthPodIdentity{}, logr.Discard())
+	if err == nil {
+		t.Fatal("expected an error for an invalid target_session_attrs value")
+	}
+	if db != nil {
+		t.Fatal("expected no database handle for an invalid connection")
+	}
+	if strings.Contains(err.Error(), "word") {
+		t.Errorf("returned error leaks part of the password: %v", err)
+	}
+	if err.Error() != "invalid postgreSQL connection settings" {
+		t.Errorf("expected the static settings error, got: %v", err)
+	}
+	assertClosed()
+
+	// A ping failure that is not a parse error must be returned unchanged,
+	// so real connection failures stay diagnosable. Stub the ping instead
+	// of dialing an address that is merely expected to be unreachable.
+	sentinelErr := errors.New("stubbed ping failure")
+	pingDatabase = func(db *sql.DB) error {
+		captured = db
+		return sentinelErr
+	}
+
+	meta.Connection = "host=127.0.0.1 port=5432 user=test_user password=<redacted> dbname=test_db sslmode=disable"
+	_, err = getConnection(context.Background(), meta, kedav1alpha1.AuthPodIdentity{}, logr.Discard())
+	if err == nil {
+		t.Fatal("expected an error when the ping fails")
+	}
+	if !errors.Is(err, sentinelErr) {
+		t.Errorf("expected the ping error to be returned unchanged, got: %v", err)
+	}
+	assertClosed()
 }

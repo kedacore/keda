@@ -3,6 +3,7 @@ package scalers
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
 	"github.com/go-logr/logr"
+	"github.com/jackc/pgx/v5/pgconn"
 	_ "github.com/jackc/pgx/v5/stdlib" // PostgreSQL drive required for this scaler
 	v2 "k8s.io/api/autoscaling/v2"
 	"k8s.io/metrics/pkg/apis/external_metrics"
@@ -164,6 +166,13 @@ func buildConnArray(meta *postgreSQLMetadata) []string {
 	return params
 }
 
+// pingDatabase checks that the opened database handle can reach the
+// server. It is a variable so tests can stub the ping instead of
+// dialing a real server.
+var pingDatabase = func(db *sql.DB) error {
+	return db.Ping()
+}
+
 func getConnection(ctx context.Context, meta *postgreSQLMetadata, podIdentity kedav1alpha1.AuthPodIdentity, logger logr.Logger) (*sql.DB, error) {
 	connectionString := meta.Connection
 
@@ -181,9 +190,18 @@ func getConnection(ctx context.Context, meta *postgreSQLMetadata, podIdentity ke
 		logger.Error(err, fmt.Sprintf("Found error opening postgreSQL: %s", err))
 		return nil, err
 	}
-	err = db.Ping()
+	err = pingDatabase(db)
 	if err != nil {
+		var parseConfigErr *pgconn.ParseConfigError
+		if errors.As(err, &parseConfigErr) {
+			// Parse errors embed the connection string, and pgconn only
+			// redacts the password on a best-effort basis, so the raw error
+			// must not be logged or returned.
+			_ = db.Close()
+			return nil, errors.New("invalid postgreSQL connection settings")
+		}
 		logger.Error(err, fmt.Sprintf("Found error pinging postgreSQL: %s", err))
+		_ = db.Close()
 		return nil, err
 	}
 	return db, nil
