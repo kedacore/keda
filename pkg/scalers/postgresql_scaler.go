@@ -55,6 +55,8 @@ type postgreSQLMetadata struct {
 	DBName   string `keda:"name=dbName,   order=authParams;triggerMetadata, optional"`
 	SslMode  string `keda:"name=sslmode,  order=authParams;triggerMetadata, optional"`
 
+	TargetSessionAttrs string `keda:"name=targetSessionAttrs, order=authParams;triggerMetadata, optional, enum=any;read-write;read-only;primary;standby;prefer-standby"`
+
 	Password string `keda:"name=password, order=authParams;resolvedEnv, optional"`
 }
 
@@ -160,6 +162,9 @@ func buildConnArray(meta *postgreSQLMetadata) []string {
 	params = append(params, "user="+escapePostgreConnectionParameter(meta.UserName))
 	params = append(params, "dbname="+escapePostgreConnectionParameter(meta.DBName))
 	params = append(params, "sslmode="+escapePostgreConnectionParameter(meta.SslMode))
+	if meta.TargetSessionAttrs != "" {
+		params = append(params, "target_session_attrs="+escapePostgreConnectionParameter(meta.TargetSessionAttrs))
+	}
 
 	return params
 }
@@ -184,6 +189,7 @@ func getConnection(ctx context.Context, meta *postgreSQLMetadata, podIdentity ke
 	err = db.Ping()
 	if err != nil {
 		logger.Error(err, fmt.Sprintf("Found error pinging postgreSQL: %s", err))
+		_ = db.Close()
 		return nil, err
 	}
 	return db, nil
