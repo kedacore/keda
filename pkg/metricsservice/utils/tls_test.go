@@ -80,47 +80,77 @@ func generateTestCertAndKey(t *testing.T, dir string) string {
 func TestBuildCertPool(t *testing.T) {
 	dir := t.TempDir()
 	caPath := generateTestCertAndKey(t, dir)
-
-	pool, err := buildCertPool(caPath)
-	require.NoError(t, err)
-	assert.NotNil(t, pool)
-
-	// The pool must contain the configured CA only. Seeding it from the system pool would make
-	// the gRPC server accept client certificates issued by any publicly trusted CA.
 	caPEM, err := os.ReadFile(caPath)
 	require.NoError(t, err)
-	expected := x509.NewCertPool()
-	require.True(t, expected.AppendCertsFromPEM(caPEM))
-	assert.True(t, pool.Equal(expected), "cert pool must only contain the CA bundle from ca.crt")
+
+	// Replace the host's certificate store with one that holds a single, unrelated CA,
+	// so the test does not depend on what is installed on the machine.
+	systemDir := t.TempDir()
+	systemCAPEM, err := os.ReadFile(generateTestCertAndKey(t, systemDir))
+	require.NoError(t, err)
+	origSystemCertPool := systemCertPool
+	systemCertPool = func() (*x509.CertPool, error) {
+		pool := x509.NewCertPool()
+		pool.AppendCertsFromPEM(systemCAPEM)
+		return pool, nil
+	}
+	t.Cleanup(func() { systemCertPool = origSystemCertPool })
+
+	// By default the pool contains the configured CA only. Seeding it from the system pool
+	// would make the gRPC server accept client certificates issued by any publicly trusted CA.
+	pool, err := buildCertPool(caPath, false)
+	require.NoError(t, err)
+	onlyCA := x509.NewCertPool()
+	require.True(t, onlyCA.AppendCertsFromPEM(caPEM))
+	assert.True(t, pool.Equal(onlyCA), "cert pool must only contain the CA bundle from ca.crt")
 
 	// Opting in adds the system pool to the CA bundle.
-	t.Run("trust system CA pool", func(t *testing.T) {
-		t.Setenv(trustSystemCAPoolEnvVar, "true")
-		withSystem, err := buildCertPool(caPath)
-		require.NoError(t, err)
-		expectedWithSystem, _ := x509.SystemCertPool()
-		if expectedWithSystem == nil {
-			expectedWithSystem = x509.NewCertPool()
-		}
-		require.True(t, expectedWithSystem.AppendCertsFromPEM(caPEM))
-		assert.True(t, withSystem.Equal(expectedWithSystem))
-	})
-
-	t.Run("invalid toggle value", func(t *testing.T) {
-		t.Setenv(trustSystemCAPoolEnvVar, "maybe")
-		_, err := buildCertPool(caPath)
-		assert.Error(t, err)
-	})
+	withSystem, err := buildCertPool(caPath, true)
+	require.NoError(t, err)
+	systemAndCA := x509.NewCertPool()
+	require.True(t, systemAndCA.AppendCertsFromPEM(systemCAPEM))
+	require.True(t, systemAndCA.AppendCertsFromPEM(caPEM))
+	assert.True(t, withSystem.Equal(systemAndCA), "opt-in must add the system pool to the CA bundle")
+	assert.False(t, withSystem.Equal(onlyCA))
 
 	// Non-existent path returns error
-	_, err = buildCertPool(filepath.Join(dir, "non-existent.crt"))
+	_, err = buildCertPool(filepath.Join(dir, "non-existent.crt"), false)
 	assert.Error(t, err)
 
 	// Invalid PEM content returns error
 	invalidPath := filepath.Join(dir, "invalid.crt")
 	require.NoError(t, os.WriteFile(invalidPath, []byte("NOT A PEM"), 0600))
-	_, err = buildCertPool(invalidPath)
+	_, err = buildCertPool(invalidPath, false)
 	assert.Error(t, err)
+}
+
+func TestLoadGrpcTLSCredentialsTrustSystemCAPoolSetting(t *testing.T) {
+	dir := t.TempDir()
+	generateTestCertAndKey(t, dir)
+
+	for _, tt := range []struct {
+		name    string
+		value   string
+		wantErr bool
+	}{
+		{name: "unset", value: ""},
+		{name: "false", value: "false"},
+		{name: "true", value: "true"},
+		{name: "invalid", value: "maybe", wantErr: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv(trustSystemCAPoolEnvVar, tt.value)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			creds, err := LoadGrpcTLSCredentials(ctx, dir, true)
+			if tt.wantErr {
+				assert.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.NotNil(t, creds)
+		})
+	}
 }
 
 func TestLoadGrpcTLSCredentialsServer(t *testing.T) {
@@ -186,7 +216,7 @@ func handshake(client, server credentials.TransportCredentials) error {
 
 func staticTLSCredentials(t *testing.T, dir string, server bool) credentials.TransportCredentials {
 	t.Helper()
-	pool, err := buildCertPool(filepath.Join(dir, "ca.crt"))
+	pool, err := buildCertPool(filepath.Join(dir, "ca.crt"), false)
 	require.NoError(t, err)
 	cert, err := tls.LoadX509KeyPair(filepath.Join(dir, "tls.crt"), filepath.Join(dir, "tls.key"))
 	require.NoError(t, err)
@@ -246,7 +276,7 @@ func TestLoadGrpcTLSCredentialsConcurrentRotationRace(t *testing.T) {
 		return clientErr == nil && serverErr == nil
 	}, 5*time.Second, 50*time.Millisecond, "client and server should accept the rotated certificate material")
 
-	probePool, err := buildCertPool(filepath.Join(dir, "ca.crt"))
+	probePool, err := buildCertPool(filepath.Join(dir, "ca.crt"), false)
 	require.NoError(t, err)
 	oldCA, err := x509.ParseCertificate(oldCertificate.Certificate[0])
 	require.NoError(t, err)

@@ -92,25 +92,24 @@ func (c *dynamicTLSCredentials) OverrideServerName(string) error {
 // both the operator and the metrics server.
 const trustSystemCAPoolEnvVar = "KEDA_SERVICE_TRUST_SYSTEM_CA_POOL"
 
+// systemCertPool is a variable so tests can replace the host's certificate store.
+var systemCertPool = x509.SystemCertPool
+
 // buildCertPool creates a fresh x509.CertPool that contains only the PEM-encoded
 // CA bundle at caPath. The system pool is not included by default: this pool
 // authenticates the peers of the internal metrics gRPC service, and trusting
-// public CAs lets any certificate they issued pass mutual TLS. Setting
-// KEDA_SERVICE_TRUST_SYSTEM_CA_POOL=true adds the system pool back.
+// public CAs lets any certificate they issued pass mutual TLS. With
+// trustSystemPool the system pool is added back.
 // A new pool is returned on every call so that stale entries never accumulate.
-func buildCertPool(caPath string) (*x509.CertPool, error) {
+func buildCertPool(caPath string, trustSystemPool bool) (*x509.CertPool, error) {
 	pemClientCA, err := os.ReadFile(caPath)
 	if err != nil {
 		return nil, err
 	}
 	pool := x509.NewCertPool()
-	trustSystemPool, err := kedautil.ResolveOsEnvBool(trustSystemCAPoolEnvVar, false)
-	if err != nil {
-		return nil, fmt.Errorf("invalid value for %s: %w", trustSystemCAPoolEnvVar, err)
-	}
 	if trustSystemPool {
-		if systemPool, _ := x509.SystemCertPool(); systemPool != nil {
-			pool = systemPool
+		if systemPool, _ := systemCertPool(); systemPool != nil {
+			pool = systemPool.Clone()
 		}
 	}
 	if !pool.AppendCertsFromPEM(pemClientCA) {
@@ -125,8 +124,15 @@ func LoadGrpcTLSCredentials(ctx context.Context, certDir string, server bool) (c
 	certPath := path.Join(certDir, "tls.crt")
 	keyPath := path.Join(certDir, "tls.key")
 
+	// Like the other KEDA_SERVICE_* TLS settings, this is resolved once and not
+	// re-read when the certificates rotate.
+	trustSystemPool, err := kedautil.ResolveOsEnvBool(trustSystemCAPoolEnvVar, false)
+	if err != nil {
+		return nil, fmt.Errorf("invalid value for %s: %w", trustSystemCAPoolEnvVar, err)
+	}
+
 	// Build initial CA pool
-	initialPool, err := buildCertPool(caPath)
+	initialPool, err := buildCertPool(caPath, trustSystemPool)
 	if err != nil {
 		return nil, err
 	}
@@ -168,7 +174,7 @@ func LoadGrpcTLSCredentials(ctx context.Context, certDir string, server bool) (c
 				}
 				log.V(1).Info("detected change on certificates, reloading")
 
-				newPool, err := buildCertPool(caPath)
+				newPool, err := buildCertPool(caPath, trustSystemPool)
 				if err != nil {
 					log.Error(err, "error reading grpc ca certificate")
 					continue
