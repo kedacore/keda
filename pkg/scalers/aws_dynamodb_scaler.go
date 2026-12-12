@@ -261,7 +261,11 @@ func attributeValueFromInterface(value any) (types.AttributeValue, error) {
 		for dataType, val := range v {
 			switch dataType {
 			case "S":
-				return &types.AttributeValueMemberS{Value: val.(string)}, nil
+				s, ok := val.(string)
+				if !ok {
+					return nil, ErrAwsDynamoInvalidExpressionAttributeValues
+				}
+				return &types.AttributeValueMemberS{Value: s}, nil
 			case "N":
 				switch av := val.(type) {
 				case string:
@@ -270,11 +274,22 @@ func attributeValueFromInterface(value any) (types.AttributeValue, error) {
 					return nil, ErrAwsDynamoInvalidExpressionAttributeValues
 				}
 			case "BOOL":
-				return &types.AttributeValueMemberBOOL{Value: val.(bool)}, nil
+				b, ok := val.(bool)
+				if !ok {
+					return nil, ErrAwsDynamoInvalidExpressionAttributeValues
+				}
+				return &types.AttributeValueMemberBOOL{Value: b}, nil
 			case "B":
-				return &types.AttributeValueMemberB{Value: []byte(val.(string))}, nil
+				s, ok := val.(string)
+				if !ok {
+					return nil, ErrAwsDynamoInvalidExpressionAttributeValues
+				}
+				return &types.AttributeValueMemberB{Value: []byte(s)}, nil
 			case "L":
-				listValues := val.([]any)
+				listValues, ok := val.([]any)
+				if !ok {
+					return nil, ErrAwsDynamoInvalidExpressionAttributeValues
+				}
 				list := make([]types.AttributeValue, len(listValues))
 				for i, listVal := range listValues {
 					list[i], err = attributeValueFromInterface(listVal)
@@ -284,7 +299,10 @@ func attributeValueFromInterface(value any) (types.AttributeValue, error) {
 				}
 				return &types.AttributeValueMemberL{Value: list}, nil
 			case "M":
-				mapValues := val.(map[string]any)
+				mapValues, ok := val.(map[string]any)
+				if !ok {
+					return nil, ErrAwsDynamoInvalidExpressionAttributeValues
+				}
 				m := make(map[string]types.AttributeValue)
 				for mapKey, mapVal := range mapValues {
 					mapAttr, err := attributeValueFromInterface(mapVal)
