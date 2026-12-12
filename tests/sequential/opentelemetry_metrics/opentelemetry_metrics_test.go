@@ -64,6 +64,9 @@ var (
 	resourceMetricScaledObjectName           = fmt.Sprintf("%s-resource-so", testName)
 	resourceMetricScalerName                 = fmt.Sprintf("%s-resource-cpu-scaler", testName)
 	httpClientScaledObjectName               = fmt.Sprintf("%s-so-http-client", testName)
+	grpcClientScaledObjectName               = fmt.Sprintf("%s-so-grpc-client", testName)
+	grpcPushScaledObjectName                 = fmt.Sprintf("%s-so-grpc-push", testName)
+	grpcExternalScalerName                   = fmt.Sprintf("%s-external-scaler", testName)
 	wrongScaledObjectName                    = fmt.Sprintf("%s-so-wrong", testName)
 	scaledObjectGrpcName                     = fmt.Sprintf("%s-so-grpc", testName)
 	scaledJobName                            = fmt.Sprintf("%s-sj", testName)
@@ -71,6 +74,8 @@ var (
 	wrongScalerName                          = fmt.Sprintf("%s-wrong-scaler", testName)
 	emptyUpstreamScaledObjectName            = fmt.Sprintf("%s-so-empty-upstream", testName)
 	httpClientScalerName                     = fmt.Sprintf("%s-http-client-scaler", testName)
+	grpcClientScalerName                     = fmt.Sprintf("%s-grpc-client-scaler", testName)
+	grpcPushScalerName                       = fmt.Sprintf("%s-grpc-push-scaler", testName)
 	cronScaledJobName                        = fmt.Sprintf("%s-cron-sj", testName)
 	clientName                               = fmt.Sprintf("%s-client", testName)
 	cloudEventSourceName                     = fmt.Sprintf("%s-ce", testName)
@@ -96,6 +101,9 @@ type templateData struct {
 	ResourceMetricScaledObjectName string
 	ResourceMetricScalerName       string
 	HTTPClientScaledObjectName     string
+	GRPCClientScaledObjectName     string
+	GRPCPushScaledObjectName       string
+	GRPCExternalScalerName         string
 	ScaledJobName                  string
 	ScaledObjectGrpcName           string
 	WrongScaledObjectName          string
@@ -103,6 +111,8 @@ type templateData struct {
 	WrongScalerName                string
 	EmptyUpstreamScaledObjectName  string
 	HTTPClientScalerName           string
+	GRPCClientScalerName           string
+	GRPCPushScalerName             string
 	CronScaledJobName              string
 	MonitoredDeploymentName        string
 	ClientName                     string
@@ -296,6 +306,89 @@ spec:
         metricName: keda_scaler_errors_total
         threshold: '1'
         query: 'keda_scaler_errors_total{namespace="{{.TestNamespace}}",scaledObject="{{.HTTPClientScaledObjectName}}"}'
+`
+
+	grpcExternalScalerServiceTemplate = `
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{.GRPCExternalScalerName}}
+  namespace: {{.TestNamespace}}
+spec:
+  ports:
+    - port: 6000
+      name: grpc
+      targetPort: 6000
+    - port: 8080
+      name: http
+      targetPort: 8080
+  selector:
+    app: {{.GRPCExternalScalerName}}
+`
+
+	grpcExternalScalerDeploymentTemplate = `
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{.GRPCExternalScalerName}}
+  namespace: {{.TestNamespace}}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: {{.GRPCExternalScalerName}}
+  template:
+    metadata:
+      labels:
+        app: {{.GRPCExternalScalerName}}
+    spec:
+      containers:
+        - name: scaler
+          image: ghcr.io/kedacore/tests-external-scaler:latest
+          imagePullPolicy: Always
+          ports:
+            - containerPort: 6000
+            - containerPort: 8080
+`
+
+	grpcClientScaledObjectTemplate = `
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: {{.GRPCClientScaledObjectName}}
+  namespace: {{.TestNamespace}}
+spec:
+  scaleTargetRef:
+    name: {{.DeploymentName}}
+  pollingInterval: 2
+  minReplicaCount: 1
+  maxReplicaCount: 2
+  triggers:
+    - type: external
+      name: {{.GRPCClientScalerName}}
+      metadata:
+        scalerAddress: {{.GRPCExternalScalerName}}.{{.TestNamespace}}:6000
+        metricThreshold: "1"
+`
+
+	grpcPushScaledObjectTemplate = `
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: {{.GRPCPushScaledObjectName}}
+  namespace: {{.TestNamespace}}
+spec:
+  scaleTargetRef:
+    name: {{.DeploymentName}}
+  pollingInterval: 2
+  minReplicaCount: 1
+  maxReplicaCount: 2
+  triggers:
+    - type: external-push
+      name: {{.GRPCPushScalerName}}
+      metadata:
+        scalerAddress: {{.GRPCExternalScalerName}}.{{.TestNamespace}}:6000
+        metricThreshold: "1"
 `
 
 	scaledJobTemplate = `
@@ -681,6 +774,7 @@ func TestOpenTelemetryMetrics(t *testing.T) {
 	testCloudEventEmittedError(t, data)
 	testEmptyUpstreamResponse(t, data)
 	testHTTPClientMetrics(t, kc, data)
+	testGRPCClientMetrics(t, kc, data)
 
 	changeOtlpProtocolInOperator(t, kc, "keda-operator", "keda")
 	defer fallbackHTTPProtocolInOperator(t, kc, "keda-operator", "keda")
@@ -689,41 +783,48 @@ func TestOpenTelemetryMetrics(t *testing.T) {
 
 func getTemplateData() (templateData, []Template) {
 	return templateData{
-			TestName:                       testName,
-			TestNamespace:                  testNamespace,
-			DeploymentName:                 deploymentName,
-			ScaledObjectName:               scaledObjectName,
-			ResourceMetricDeploymentName:   resourceMetricDeploymentName,
-			ResourceMetricScaledObjectName: resourceMetricScaledObjectName,
-			ResourceMetricScalerName:       resourceMetricScalerName,
-			HTTPClientScaledObjectName:     httpClientScaledObjectName,
-			WrongScaledObjectName:          wrongScaledObjectName,
-			ScaledObjectGrpcName:           scaledObjectGrpcName,
-			ScaledJobName:                  scaledJobName,
-			WrongScaledJobName:             wrongScaledJobName,
-			WrongScalerName:                wrongScalerName,
-			EmptyUpstreamScaledObjectName:  emptyUpstreamScaledObjectName,
-			HTTPClientScalerName:           httpClientScalerName,
-			MonitoredDeploymentName:        monitoredDeploymentName,
-			ClientName:                     clientName,
-			CronScaledJobName:              cronScaledJobName,
-			CloudEventSourceName:           cloudEventSourceName,
-			WrongCloudEventSourceName:      wrongCloudEventSourceName,
-			CloudEventHTTPReceiverName:     cloudEventHTTPReceiverName,
-			CloudEventHTTPServiceName:      cloudEventHTTPServiceName,
-			CloudEventHTTPServiceURL:       cloudEventHTTPServiceURL,
-		}, []Template{
-			{Name: "deploymentTemplate", Config: deploymentTemplate},
-			{Name: "monitoredDeploymentTemplate", Config: monitoredDeploymentTemplate},
-			{Name: "scaledObjectTemplate", Config: scaledObjectTemplate},
-			{Name: "resourceMetricDeploymentTemplate", Config: resourceMetricDeploymentTemplate},
-			{Name: "resourceMetricScaledObjectTemplate", Config: resourceMetricScaledObjectTemplate},
-			{Name: "scaledJobTemplate", Config: scaledJobTemplate},
-			{Name: "clientTemplate", Config: clientTemplate},
-			{Name: "authenticatioNTemplate", Config: authenticationTemplate},
-			{Name: "cloudEventHTTPReceiverTemplate", Config: cloudEventHTTPReceiverTemplate},
-			{Name: "cloudEventHTTPServiceTemplate", Config: cloudEventHTTPServiceTemplate},
-		}
+		TestName:                       testName,
+		TestNamespace:                  testNamespace,
+		DeploymentName:                 deploymentName,
+		ScaledObjectName:               scaledObjectName,
+		ResourceMetricDeploymentName:   resourceMetricDeploymentName,
+		ResourceMetricScaledObjectName: resourceMetricScaledObjectName,
+		ResourceMetricScalerName:       resourceMetricScalerName,
+		HTTPClientScaledObjectName:     httpClientScaledObjectName,
+		GRPCClientScaledObjectName:     grpcClientScaledObjectName,
+		GRPCPushScaledObjectName:       grpcPushScaledObjectName,
+		GRPCExternalScalerName:         grpcExternalScalerName,
+		WrongScaledObjectName:          wrongScaledObjectName,
+		ScaledObjectGrpcName:           scaledObjectGrpcName,
+		ScaledJobName:                  scaledJobName,
+		WrongScaledJobName:             wrongScaledJobName,
+		WrongScalerName:                wrongScalerName,
+		EmptyUpstreamScaledObjectName:  emptyUpstreamScaledObjectName,
+		HTTPClientScalerName:           httpClientScalerName,
+		GRPCClientScalerName:           grpcClientScalerName,
+		GRPCPushScalerName:             grpcPushScalerName,
+		MonitoredDeploymentName:        monitoredDeploymentName,
+		ClientName:                     clientName,
+		CronScaledJobName:              cronScaledJobName,
+		CloudEventSourceName:           cloudEventSourceName,
+		WrongCloudEventSourceName:      wrongCloudEventSourceName,
+		CloudEventHTTPReceiverName:     cloudEventHTTPReceiverName,
+		CloudEventHTTPServiceName:      cloudEventHTTPServiceName,
+		CloudEventHTTPServiceURL:       cloudEventHTTPServiceURL,
+	}, []Template{
+		{Name: "deploymentTemplate", Config: deploymentTemplate},
+		{Name: "monitoredDeploymentTemplate", Config: monitoredDeploymentTemplate},
+		{Name: "scaledObjectTemplate", Config: scaledObjectTemplate},
+		{Name: "resourceMetricDeploymentTemplate", Config: resourceMetricDeploymentTemplate},
+		{Name: "resourceMetricScaledObjectTemplate", Config: resourceMetricScaledObjectTemplate},
+		{Name: "scaledJobTemplate", Config: scaledJobTemplate},
+		{Name: "clientTemplate", Config: clientTemplate},
+		{Name: "authenticatioNTemplate", Config: authenticationTemplate},
+		{Name: "cloudEventHTTPReceiverTemplate", Config: cloudEventHTTPReceiverTemplate},
+		{Name: "cloudEventHTTPServiceTemplate", Config: cloudEventHTTPServiceTemplate},
+		{Name: "grpcExternalScalerServiceTemplate", Config: grpcExternalScalerServiceTemplate},
+		{Name: "grpcExternalScalerDeploymentTemplate", Config: grpcExternalScalerDeploymentTemplate},
+	}
 }
 
 func changeOtlpProtocolInOperator(t *testing.T, kc *kubernetes.Clientset, name string, namespace string) {
@@ -857,26 +958,36 @@ func waitForCollectorMetric(t *testing.T, metricToWaitFor string, familyValidato
 	return families
 }
 
-func testScalerMetricValue(t *testing.T) {
-	t.Log("--- testing scaler metric value ---")
-	family := fetchAndParsePrometheusMetrics(t, fmt.Sprintf("curl --insecure %s", kedaOperatorCollectorPrometheusExportURL))
+// isTestScalableObject reports whether a series belongs to this test's ScaledObject or ScaledJob.
+func isTestScalableObject(labels []*prommodel.LabelPair) bool {
+	return ExtractPrometheusLabelValue(labelScaledObject, labels) == scaledObjectName ||
+		ExtractPrometheusLabelValue(labelScaledJob, labels) == scaledJobName
+}
 
-	val, ok := family["keda_scaler_metrics_value"]
-	assert.True(t, ok, "keda_scaler_metrics_value not available")
-	if ok {
-		var found bool
-		metrics := val.GetMetric()
-		for _, metric := range metrics {
-			labels := metric.GetLabel()
-			for _, label := range labels {
-				if (*label.Name == labelScaledObject && *label.Value == scaledObjectName) ||
-					(*label.Name == labelScaledJob && *label.Value == scaledJobName) {
-					assert.Equal(t, float64(4), *metric.Gauge.Value)
-					found = true
-				}
+// waitForTestScalableObjectSeries waits until the collector has a series of the metric for this
+// test's ScaledObject or ScaledJob. The operator was just restarted and the collector still holds
+// series of other tests, so the family alone being present doesn't mean the new operator has
+// exported this test's values yet.
+func waitForTestScalableObjectSeries(t *testing.T, metricName string) *prommodel.MetricFamily {
+	families := waitForCollectorMetric(t, metricName, func(family *prommodel.MetricFamily) bool {
+		for _, metric := range family.GetMetric() {
+			if isTestScalableObject(metric.GetLabel()) {
+				return true
 			}
 		}
-		assert.Equal(t, true, found)
+		return false
+	})
+	return families[metricName]
+}
+
+func testScalerMetricValue(t *testing.T) {
+	t.Log("--- testing scaler metric value ---")
+	family := waitForTestScalableObjectSeries(t, "keda_scaler_metrics_value")
+
+	for _, metric := range family.GetMetric() {
+		if isTestScalableObject(metric.GetLabel()) {
+			assert.Equal(t, float64(4), metric.GetGauge().GetValue())
+		}
 	}
 }
 
@@ -1009,43 +1120,18 @@ func getErrorMetricsValue(val *prommodel.MetricFamily) float64 {
 func testScalerMetricLatency(t *testing.T) {
 	t.Log("--- testing scaler metric latency ---")
 
-	family := fetchAndParsePrometheusMetrics(t, fmt.Sprintf("curl --insecure %s", kedaOperatorCollectorPrometheusExportURL))
-
-	val, ok := family["keda_scaler_metrics_latency"]
-	assert.True(t, ok, "keda_scaler_metrics_latency not available")
-	if ok {
-		var found bool
-		metrics := val.GetMetric()
-		for _, metric := range metrics {
-			t.Log("--- latency metric detail info ---", "metric", metric)
-			labels := metric.GetLabel()
-			for _, label := range labels {
-				if (*label.Name == labelScaledObject && *label.Value == scaledObjectName) ||
-					(*label.Name == labelScaledJob && *label.Value == scaledJobName) {
-					assert.Equal(t, float64(0), *metric.Gauge.Value)
-					found = true
-				}
-			}
+	family := waitForTestScalableObjectSeries(t, "keda_scaler_metrics_latency")
+	for _, metric := range family.GetMetric() {
+		if isTestScalableObject(metric.GetLabel()) {
+			assert.Equal(t, float64(0), metric.GetGauge().GetValue())
 		}
-		assert.Equal(t, true, found)
 	}
-	val, ok = family["keda_scaler_metrics_latency_seconds"]
-	assert.True(t, ok, "keda_scaler_metrics_latency_seconds not available")
-	if ok {
-		var found bool
-		metrics := val.GetMetric()
-		for _, metric := range metrics {
-			t.Log("--- latency metric detail info ---", "metric", metric)
-			labels := metric.GetLabel()
-			for _, label := range labels {
-				if (*label.Name == labelScaledObject && *label.Value == scaledObjectName) ||
-					(*label.Name == labelScaledJob && *label.Value == scaledJobName) {
-					assert.InDelta(t, float64(0), *metric.Gauge.Value, 0.001)
-					found = true
-				}
-			}
+
+	family = waitForTestScalableObjectSeries(t, "keda_scaler_metrics_latency_seconds")
+	for _, metric := range family.GetMetric() {
+		if isTestScalableObject(metric.GetLabel()) {
+			assert.InDelta(t, float64(0), metric.GetGauge().GetValue(), 0.001)
 		}
-		assert.Equal(t, true, found)
 	}
 }
 
@@ -1662,6 +1748,108 @@ func testHTTPClientMetrics(t *testing.T, kc *kubernetes.Clientset, data template
 	}
 }
 
+func testGRPCClientMetrics(t *testing.T, kc *kubernetes.Clientset, data templateData) {
+	t.Log("--- testing external scaler gRPC client metrics ---")
+	SetDeploymentContainerArg(t, kc, kedaOperatorDeploymentName, kedaNamespace, kedaOperatorDeploymentName, "--enable-high-cardinality-metrics-labels", "true")
+	defer SetDeploymentContainerArg(t, kc, kedaOperatorDeploymentName, kedaNamespace, kedaOperatorDeploymentName, "--enable-high-cardinality-metrics-labels", "false")
+
+	KubectlDeleteWithTemplate(t, data, "scaledObjectTemplate", scaledObjectTemplate)
+	KubectlApplyWithTemplate(t, data, "grpcClientScaledObjectTemplate", grpcClientScaledObjectTemplate)
+	grpcClientScaledObjectCreated := true
+	grpcPushScaledObjectCreated := false
+	defer func() {
+		if grpcClientScaledObjectCreated {
+			KubectlDeleteWithTemplate(t, data, "grpcClientScaledObjectTemplate", grpcClientScaledObjectTemplate)
+		}
+		if grpcPushScaledObjectCreated {
+			KubectlDeleteWithTemplate(t, data, "grpcPushScaledObjectTemplate", grpcPushScaledObjectTemplate)
+		}
+		KubectlApplyWithTemplate(t, data, "scaledObjectTemplate", scaledObjectTemplate)
+	}()
+
+	waitForCollectorMetric(t, "keda_rpc_client_call_count_total", func(family *prommodel.MetricFamily) bool {
+		return slices.ContainsFunc(family.GetMetric(), func(metric *prommodel.Metric) bool {
+			return matchesGRPCPullMetric(metric.GetLabel(), data, "GetMetrics") && metric.GetCounter().GetValue() >= 1
+		})
+	})
+	for _, method := range []string{"IsActive", "GetMetricSpec"} {
+		waitForCollectorMetric(t, "keda_rpc_client_call_count_total", func(family *prommodel.MetricFamily) bool {
+			return slices.ContainsFunc(family.GetMetric(), func(metric *prommodel.Metric) bool {
+				return matchesGRPCPullMetric(metric.GetLabel(), data, method) && metric.GetCounter().GetValue() >= 1
+			})
+		})
+	}
+
+	waitForCollectorMetric(t, "keda_rpc_client_call_duration_seconds", func(family *prommodel.MetricFamily) bool {
+		return slices.ContainsFunc(family.GetMetric(), func(metric *prommodel.Metric) bool {
+			return matchesGRPCPullMetric(metric.GetLabel(), data, "GetMetrics") && metric.GetHistogram().GetSampleCount() > 0
+		})
+	})
+
+	KubectlDeleteWithTemplate(t, data, "grpcClientScaledObjectTemplate", grpcClientScaledObjectTemplate)
+	grpcClientScaledObjectCreated = false
+	KubectlApplyWithTemplate(t, data, "grpcPushScaledObjectTemplate", grpcPushScaledObjectTemplate)
+	grpcPushScaledObjectCreated = true
+
+	waitForCollectorMetric(t, "keda_rpc_client_stream_message_count_total", func(family *prommodel.MetricFamily) bool {
+		return slices.ContainsFunc(family.GetMetric(), func(metric *prommodel.Metric) bool {
+			return matchesGRPCStreamMessage(metric.GetLabel(), data, "SENT") && metric.GetCounter().GetValue() >= 1
+		})
+	})
+
+	_, _, err := ExecCommandOnSpecificPodWithoutTTY(t, data.ClientName, data.TestNamespace,
+		fmt.Sprintf("curl --fail -X POST http://%s.%s.svc.cluster.local:8080/api/value/10", data.GRPCExternalScalerName, data.TestNamespace))
+	require.NoError(t, err)
+
+	waitForCollectorMetric(t, "keda_rpc_client_stream_message_count_total", func(family *prommodel.MetricFamily) bool {
+		return slices.ContainsFunc(family.GetMetric(), func(metric *prommodel.Metric) bool {
+			return matchesGRPCStreamMessage(metric.GetLabel(), data, "RECEIVED") && metric.GetCounter().GetValue() >= 1
+		})
+	})
+
+	KubectlDeleteWithTemplate(t, data, "grpcPushScaledObjectTemplate", grpcPushScaledObjectTemplate)
+	grpcPushScaledObjectCreated = false
+	waitForCollectorMetric(t, "keda_rpc_client_call_count_total", func(family *prommodel.MetricFamily) bool {
+		return slices.ContainsFunc(family.GetMetric(), func(metric *prommodel.Metric) bool {
+			return matchesGRPCStreamLifecycle(metric.GetLabel(), data) && metric.GetCounter().GetValue() >= 1
+		})
+	})
+}
+
+func matchesGRPCPullMetric(labels []*prommodel.LabelPair, data templateData, method string) bool {
+	metricName := ExtractPrometheusLabelValue("metric_name", labels)
+	metricNameMatches := metricName != ""
+	if method == "GetMetricSpec" {
+		metricNameMatches = metricName == ""
+	}
+	return ExtractPrometheusLabelValue("namespace", labels) == data.TestNamespace &&
+		ExtractPrometheusLabelValue("scaled_resource", labels) == data.GRPCClientScaledObjectName &&
+		ExtractPrometheusLabelValue("scaler", labels) == "external" &&
+		ExtractPrometheusLabelValue("trigger_name", labels) == data.GRPCClientScalerName &&
+		ExtractPrometheusLabelValue("rpc_method", labels) == "externalscaler.ExternalScaler/"+method &&
+		ExtractPrometheusLabelValue("rpc_response_status_code", labels) == "OK" && metricNameMatches
+}
+
+func matchesGRPCStreamMessage(labels []*prommodel.LabelPair, data templateData, messageType string) bool {
+	return matchesGRPCPushResource(labels, data) &&
+		ExtractPrometheusLabelValue("rpc_method", labels) == "externalscaler.ExternalScaler/StreamIsActive" &&
+		ExtractPrometheusLabelValue("rpc_message_type", labels) == messageType
+}
+
+func matchesGRPCStreamLifecycle(labels []*prommodel.LabelPair, data templateData) bool {
+	return matchesGRPCPushResource(labels, data) &&
+		ExtractPrometheusLabelValue("rpc_method", labels) == "externalscaler.ExternalScaler/StreamIsActive" &&
+		ExtractPrometheusLabelValue("rpc_response_status_code", labels) == "CANCELLED"
+}
+
+func matchesGRPCPushResource(labels []*prommodel.LabelPair, data templateData) bool {
+	return ExtractPrometheusLabelValue("namespace", labels) == data.TestNamespace &&
+		ExtractPrometheusLabelValue("scaled_resource", labels) == data.GRPCPushScaledObjectName &&
+		ExtractPrometheusLabelValue("scaler", labels) == "external-push" &&
+		ExtractPrometheusLabelValue("trigger_name", labels) == data.GRPCPushScalerName &&
+		ExtractPrometheusLabelValue("metric_name", labels) == ""
+}
+
 func testHighCardinalityLabelsDisabled(t *testing.T, kc *kubernetes.Clientset, data templateData) {
 	t.Log("--- testing high-cardinality labels disabled ---")
 
@@ -1682,7 +1870,28 @@ func testHighCardinalityLabelsDisabled(t *testing.T, kc *kubernetes.Clientset, d
 			ExtractPrometheusLabelValue("metric_name", labels) == "s0-prometheus"
 	}
 
-	families := waitForCollectorMetric(t, "keda_scaler_http_requests_count_total", func(family *prommodel.MetricFamily) bool {
+	// Wait for the histogram without high-cardinality labels, which only an operator running with
+	// the flag disabled exports. The request counter has these labels whatever the flag is set to,
+	// and the collector keeps series for 5 minutes, so on a retry the counter from the previous
+	// attempt satisfies a wait before the restarted operator has exported anything.
+	waitForCollectorMetric(t, "keda_scaler_http_request_duration_seconds", func(family *prommodel.MetricFamily) bool {
+		for _, metric := range family.GetMetric() {
+			labels := metric.GetLabel()
+			if ExtractPrometheusLabelValue("scaler", labels) == "prometheus" &&
+				ExtractPrometheusLabelValue("namespace", labels) == "" &&
+				ExtractPrometheusLabelValue("scaled_resource", labels) == "" &&
+				ExtractPrometheusLabelValue("trigger_name", labels) == "" &&
+				ExtractPrometheusLabelValue("metric_name", labels) == "" &&
+				metric.GetHistogram().GetSampleCount() > 0 {
+				return true
+			}
+		}
+		return false
+	})
+
+	// A label-less histogram retained from an earlier test can end the wait above before this
+	// ScaledObject has been polled, so wait for its request counter as well.
+	waitForCollectorMetric(t, "keda_scaler_http_requests_count_total", func(family *prommodel.MetricFamily) bool {
 		for _, metric := range family.GetMetric() {
 			if matchLabels(metric.GetLabel()) && metric.GetCounter().GetValue() >= 1 {
 				return true
@@ -1690,24 +1899,4 @@ func testHighCardinalityLabelsDisabled(t *testing.T, kc *kubernetes.Clientset, d
 		}
 		return false
 	})
-
-	family, ok := families["keda_scaler_http_request_duration_seconds"]
-	assert.True(t, ok, "keda_scaler_http_request_duration_seconds should be emitted when high-cardinality labels are disabled")
-	if ok {
-		var found bool
-		for _, metric := range family.GetMetric() {
-			labels := metric.GetLabel()
-			if ExtractPrometheusLabelValue("scaler", labels) == "prometheus" &&
-				ExtractPrometheusLabelValue("namespace", labels) == "" &&
-				ExtractPrometheusLabelValue("scaled_resource", labels) == "" &&
-				ExtractPrometheusLabelValue("trigger_name", labels) == "" &&
-				ExtractPrometheusLabelValue("metric_name", labels) == "" {
-				assert.Greater(t, metric.GetHistogram().GetSampleCount(), uint64(0),
-					"keda_scaler_http_request_duration_seconds sample count should be > 0")
-				found = true
-				break
-			}
-		}
-		assert.True(t, found, "expected keda_scaler_http_request_duration_seconds histogram without high-cardinality labels")
-	}
 }

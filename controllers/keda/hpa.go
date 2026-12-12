@@ -52,15 +52,29 @@ func (r *ScaledObjectReconciler) storeHpaNameInStatus(ctx context.Context, logge
 
 // createAndDeployNewHPA creates and deploy HPA in the cluster for specified ScaledObject
 func (r *ScaledObjectReconciler) createAndDeployNewHPA(ctx context.Context, logger logr.Logger, scaledObject *kedav1alpha1.ScaledObject, gvkr *kedav1alpha1.GroupVersionKindResource) error {
+	hpa, err := r.buildNewHPA(ctx, logger, scaledObject, gvkr)
+	if err != nil {
+		return err
+	}
+	return r.deployNewHPA(ctx, logger, scaledObject, hpa)
+}
+
+// buildNewHPA builds the HPA for the ScaledObject without creating it in the cluster.
+func (r *ScaledObjectReconciler) buildNewHPA(ctx context.Context, logger logr.Logger, scaledObject *kedav1alpha1.ScaledObject, gvkr *kedav1alpha1.GroupVersionKindResource) (*autoscalingv2.HorizontalPodAutoscaler, error) {
 	hpaName := getHPAName(scaledObject)
 	logger.Info("Creating a new HPA", "HPA.Namespace", scaledObject.Namespace, "HPA.Name", hpaName)
 	hpa, err := r.newHPAForScaledObject(ctx, logger, scaledObject, gvkr)
 	if err != nil {
 		logger.Error(err, "Failed to create new HPA resource", "HPA.Namespace", scaledObject.Namespace, "HPA.Name", hpaName)
-		return err
+		return nil, err
 	}
+	return hpa, nil
+}
 
-	err = r.Client.Create(ctx, hpa)
+// deployNewHPA creates the built HPA in the cluster and stores its name in the status.
+func (r *ScaledObjectReconciler) deployNewHPA(ctx context.Context, logger logr.Logger, scaledObject *kedav1alpha1.ScaledObject, hpa *autoscalingv2.HorizontalPodAutoscaler) error {
+	hpaName := hpa.Name
+	err := r.Client.Create(ctx, hpa)
 	if err != nil {
 		logger.Error(err, "Failed to create new HPA in cluster", "HPA.Namespace", scaledObject.Namespace, "HPA.Name", hpaName)
 		return err
@@ -205,7 +219,7 @@ func (r *ScaledObjectReconciler) updateHPAIfNeeded(ctx context.Context, logger l
 	if len(hpa.Spec.Metrics) != len(foundHpa.Spec.Metrics) ||
 		!equality.Semantic.DeepEqual(hpa.Spec.Behavior, foundHpa.Spec.Behavior) ||
 		!equality.Semantic.DeepDerivative(hpa.Spec, foundHpa.Spec) {
-		logger.V(1).Info("Found difference in the HPA spec accordint to ScaledObject", "currentHPA", foundHpa.Spec, "newHPA", hpa.Spec)
+		logger.V(1).Info("Found difference in the HPA spec according to ScaledObject", "currentHPA", foundHpa.Spec, "newHPA", hpa.Spec)
 		if err = r.Client.Update(ctx, hpa); err != nil {
 			foundHpa.Spec = hpa.Spec
 			logger.Error(err, "Failed to update HPA", "HPA.Namespace", foundHpa.Namespace, "HPA.Name", foundHpa.Name)
@@ -216,7 +230,7 @@ func (r *ScaledObjectReconciler) updateHPAIfNeeded(ctx context.Context, logger l
 	}
 
 	if !equality.Semantic.DeepDerivative(hpa.Labels, foundHpa.Labels) {
-		logger.V(1).Info("Found difference in the HPA labels accordint to ScaledObject", "currentHPA", foundHpa.Labels, "newHPA", hpa.Labels)
+		logger.V(1).Info("Found difference in the HPA labels according to ScaledObject", "currentHPA", foundHpa.Labels, "newHPA", hpa.Labels)
 		if err = r.Client.Update(ctx, hpa); err != nil {
 			foundHpa.Labels = hpa.Labels
 			logger.Error(err, "Failed to update HPA", "HPA.Namespace", foundHpa.Namespace, "HPA.Name", foundHpa.Name)
@@ -241,10 +255,31 @@ func (r *ScaledObjectReconciler) updateHPAIfNeeded(ctx context.Context, logger l
 
 // deleteAndCreateHpa delete old HPA and create new one
 func (r *ScaledObjectReconciler) renameHPA(ctx context.Context, logger logr.Logger, scaledObject *kedav1alpha1.ScaledObject, foundHpa *autoscalingv2.HorizontalPodAutoscaler, gvkr *kedav1alpha1.GroupVersionKindResource) error {
+	// Build the new HPA before deleting the old one, so a failing metric spec discovery
+	// does not leave the workload without any HPA.
+	hpa, err := r.buildNewHPA(ctx, logger, scaledObject, gvkr)
+	if err != nil {
+		return err
+	}
 	if err := r.deleteHPA(ctx, logger, scaledObject, foundHpa); err != nil {
 		return err
 	}
-	return r.createAndDeployNewHPA(ctx, logger, scaledObject, gvkr)
+	return r.deployNewHPA(ctx, logger, scaledObject, hpa)
+}
+
+// verifyHPAIsManageable checks that the HPA found under the name configured for the ScaledObject may be
+// managed (updated or deleted) by it. An HPA that is not owned by the ScaledObject is only accepted when
+// ownership transfer is allowed and the HPA scales the same workload; otherwise the HPA belongs to a
+// different owner and must not be touched, even though it carries the configured name.
+func (r *ScaledObjectReconciler) verifyHPAIsManageable(scaledObject *kedav1alpha1.ScaledObject, foundHpa *autoscalingv2.HorizontalPodAutoscaler) error {
+	manageable, err := scaledObject.CanManageHPA(r.restMapper, foundHpa)
+	if err != nil {
+		return err
+	}
+	if !manageable {
+		return fmt.Errorf("HPA '%s' already exists and is not managed by ScaledObject '%s': it is owned by another resource or scales a different workload", foundHpa.Name, scaledObject.Name)
+	}
+	return nil
 }
 
 // deleteHpa delete existing HPA
@@ -258,7 +293,7 @@ func (r *ScaledObjectReconciler) deleteHPA(ctx context.Context, logger logr.Logg
 	return nil
 }
 
-// getScaledObjectMetricSpecs returns MetricSpec for HPA, generater from Triggers defitinion in ScaledObject
+// getScaledObjectMetricSpecs returns MetricSpec for HPA, generated from Triggers definition in ScaledObject
 func (r *ScaledObjectReconciler) getScaledObjectMetricSpecs(ctx context.Context, logger logr.Logger, scaledObject *kedav1alpha1.ScaledObject) ([]autoscalingv2.MetricSpec, error) {
 	var externalMetricNames []string
 	var resourceMetricNames []string
@@ -273,6 +308,9 @@ func (r *ScaledObjectReconciler) getScaledObjectMetricSpecs(ctx context.Context,
 
 	if len(metricSpecs) == 0 {
 		err := fmt.Errorf("no metric specs returned from scalers for ScaledObject %s/%s", scaledObject.Namespace, scaledObject.Name)
+		if discoveryErr != nil {
+			err = fmt.Errorf("%w: %w", err, discoveryErr)
+		}
 		logger.Error(err, "Scalers may be unreachable, will retry")
 		return nil, err
 	}

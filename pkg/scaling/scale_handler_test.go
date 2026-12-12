@@ -85,7 +85,7 @@ func TestGetScaledObjectMetrics_DirectCall(t *testing.T) {
 	scaler := mock_scalers.NewMockScaler(ctrl)
 	// we are going to query metrics directly
 	scalerConfig := scalersconfig.ScalerConfig{TriggerUseCachedMetrics: false}
-	factory := func() (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
+	factory := func(context.Context) (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
 		return scaler, &scalerConfig, nil
 	}
 
@@ -178,7 +178,7 @@ func TestGetScaledObjectMetrics_FromCache(t *testing.T) {
 	scaler := mock_scalers.NewMockScaler(ctrl)
 	// we are going to use cache for metrics values
 	scalerConfig := scalersconfig.ScalerConfig{TriggerUseCachedMetrics: true}
-	factory := func() (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
+	factory := func(context.Context) (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
 		return scaler, &scalerConfig, nil
 	}
 
@@ -293,8 +293,8 @@ func TestGetScaledObjectMetrics_InParallel(t *testing.T) {
 		}
 	}
 
-	scalerFactoryFn := func(index int) func() (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
-		return func() (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
+	scalerFactoryFn := func(index int) func(context.Context) (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
+		return func(context.Context) (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
 			return scalerCollection[index], scalerConfigFn(index), nil
 		}
 	}
@@ -401,7 +401,7 @@ func TestCheckScaledObjectScalersWithError(t *testing.T) {
 	scaler.EXPECT().GetMetricsAndActivity(gomock.Any(), gomock.Any()).Return([]external_metrics.ExternalMetricValue{}, false, errors.New("some error"))
 	scaler.EXPECT().Close(gomock.Any())
 
-	factory := func() (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
+	factory := func(context.Context) (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
 		scaler := mock_scalers.NewMockScaler(ctrl)
 		scaler.EXPECT().GetMetricsAndActivity(gomock.Any(), gomock.Any()).Return([]external_metrics.ExternalMetricValue{}, false, errors.New("some error"))
 		scaler.EXPECT().Close(gomock.Any())
@@ -462,7 +462,7 @@ func TestCheckScaledObjectScalersWithTriggerAuthError(t *testing.T) {
 	scaler := mock_scalers.NewMockScaler(ctrl)
 	scaler.EXPECT().Close(gomock.Any())
 
-	factory := func() (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
+	factory := func(context.Context) (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
 		scaler := mock_scalers.NewMockScaler(ctrl)
 		scaler.EXPECT().GetMetricsAndActivity(gomock.Any(), gomock.Any()).Return([]external_metrics.ExternalMetricValue{}, false, errors.New("some error"))
 		scaler.EXPECT().Close(gomock.Any())
@@ -589,17 +589,17 @@ func TestCheckScaledObjectFindFirstActiveNotIgnoreOthers(t *testing.T) {
 	metricsSpecs := []v2.MetricSpec{createMetricSpec(1, "metric-name")}
 	metricValue := scalers.GenerateMetricInMili("metric-name", float64(10))
 
-	activeFactory := func() (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
+	activeFactory := func(context.Context) (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
 		scaler := mock_scalers.NewMockScaler(ctrl)
 		scaler.EXPECT().GetMetricSpecForScaling(gomock.Any()).Return(metricsSpecs)
 		scaler.EXPECT().GetMetricsAndActivity(gomock.Any(), gomock.Any()).Return([]external_metrics.ExternalMetricValue{metricValue}, true, nil)
 		scaler.EXPECT().Close(gomock.Any())
 		return scaler, &scalersconfig.ScalerConfig{}, nil
 	}
-	activeScaler, _, err := activeFactory()
+	activeScaler, _, err := activeFactory(context.Background())
 	assert.Nil(t, err)
 
-	failingFactory := func() (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
+	failingFactory := func(context.Context) (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
 		scaler := mock_scalers.NewMockScaler(ctrl)
 		scaler.EXPECT().GetMetricsAndActivity(gomock.Any(), gomock.Any()).Return([]external_metrics.ExternalMetricValue{}, false, errors.New("some error"))
 		scaler.EXPECT().Close(gomock.Any())
@@ -676,7 +676,7 @@ func TestClearScalersCache_PreservesMetricsCacheRecords(t *testing.T) {
 		closed <- struct{}{}
 		return nil
 	})
-	factory := func() (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
+	factory := func(context.Context) (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
 		return scaler, &scalersconfig.ScalerConfig{}, nil
 	}
 
@@ -894,12 +894,12 @@ func TestGetScaledObjectMetrics_ErrorDoesNotClearOtherTriggersCachedRecord(t *te
 
 	cachedScaler := mock_scalers.NewMockScaler(ctrl)
 	cachedScalerConfig := scalersconfig.ScalerConfig{TriggerUseCachedMetrics: true}
-	cachedFactory := func() (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
+	cachedFactory := func(context.Context) (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
 		return cachedScaler, &cachedScalerConfig, nil
 	}
 	failingScaler := mock_scalers.NewMockScaler(ctrl)
 	failingScalerConfig := scalersconfig.ScalerConfig{}
-	failingFactory := func() (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
+	failingFactory := func(context.Context) (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
 		return failingScaler, &failingScalerConfig, nil
 	}
 
@@ -1192,7 +1192,7 @@ func TestGetScaledJobState(t *testing.T) {
 	scalerCache := cache.ScalersCache{
 		Scalers: []cache.ScalerBuilder{{
 			Scaler: createScaler(ctrl, int64(20), int64(2), true, metricName),
-			Factory: func() (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
+			Factory: func(context.Context) (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
 				return createScaler(ctrl, int64(20), int64(2), true, metricName), &scalersconfig.ScalerConfig{}, nil
 			},
 		}},
@@ -1234,22 +1234,22 @@ func TestGetScaledJobState(t *testing.T) {
 		scaledJob := createScaledJob(scalerTestData.MinReplicaCount, scalerTestData.MaxReplicaCount, scalerTestData.MultipleScalersCalculation)
 		scalersToTest := []cache.ScalerBuilder{{
 			Scaler: createScaler(ctrl, scalerTestData.Scaler1QueueLength, scalerTestData.Scaler1AverageValue, scalerTestData.Scaler1IsActive, scalerTestData.MetricName),
-			Factory: func() (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
+			Factory: func(context.Context) (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
 				return createScaler(ctrl, scalerTestData.Scaler1QueueLength, scalerTestData.Scaler1AverageValue, scalerTestData.Scaler1IsActive, scalerTestData.MetricName), &scalersconfig.ScalerConfig{}, nil
 			},
 		}, {
 			Scaler: createScaler(ctrl, scalerTestData.Scaler2QueueLength, scalerTestData.Scaler2AverageValue, scalerTestData.Scaler2IsActive, scalerTestData.MetricName),
-			Factory: func() (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
+			Factory: func(context.Context) (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
 				return createScaler(ctrl, scalerTestData.Scaler2QueueLength, scalerTestData.Scaler2AverageValue, scalerTestData.Scaler2IsActive, scalerTestData.MetricName), &scalersconfig.ScalerConfig{}, nil
 			},
 		}, {
 			Scaler: createScaler(ctrl, scalerTestData.Scaler3QueueLength, scalerTestData.Scaler3AverageValue, scalerTestData.Scaler3IsActive, scalerTestData.MetricName),
-			Factory: func() (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
+			Factory: func(context.Context) (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
 				return createScaler(ctrl, scalerTestData.Scaler3QueueLength, scalerTestData.Scaler3AverageValue, scalerTestData.Scaler3IsActive, scalerTestData.MetricName), &scalersconfig.ScalerConfig{}, nil
 			},
 		}, {
 			Scaler: createScaler(ctrl, scalerTestData.Scaler4QueueLength, scalerTestData.Scaler4AverageValue, scalerTestData.Scaler4IsActive, scalerTestData.MetricName),
-			Factory: func() (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
+			Factory: func(context.Context) (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
 				return createScaler(ctrl, scalerTestData.Scaler4QueueLength, scalerTestData.Scaler4AverageValue, scalerTestData.Scaler4IsActive, scalerTestData.MetricName), &scalersconfig.ScalerConfig{}, nil
 			},
 		}}
@@ -1294,7 +1294,7 @@ func TestGetScaledJobStateIfQueueEmptyButMinReplicaCountGreaterZero(t *testing.T
 	scaledJobSingle := createScaledJob(1, 100, "") // testing default = max
 	scalerSingle := []cache.ScalerBuilder{{
 		Scaler: createScaler(ctrl, int64(0), int64(1), true, metricName),
-		Factory: func() (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
+		Factory: func(context.Context) (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
 			return createScaler(ctrl, int64(0), int64(1), true, metricName), &scalersconfig.ScalerConfig{}, nil
 		},
 	}}
@@ -1485,10 +1485,10 @@ func TestScalingModifiersFormula(t *testing.T) {
 	// dont use cached metrics
 	scalerConfig1 := scalersconfig.ScalerConfig{TriggerUseCachedMetrics: false, TriggerName: triggerName1, TriggerIndex: 0}
 	scalerConfig2 := scalersconfig.ScalerConfig{TriggerUseCachedMetrics: false, TriggerName: triggerName2, TriggerIndex: 1}
-	factory1 := func() (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
+	factory1 := func(context.Context) (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
 		return scaler1, &scalerConfig1, nil
 	}
-	factory2 := func() (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
+	factory2 := func(context.Context) (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
 		return scaler2, &scalerConfig2, nil
 	}
 
@@ -1903,7 +1903,7 @@ func TestGetScaledJobMetrics_CacheClosedIsBenign(t *testing.T) {
 
 	scaler := mock_scalers.NewMockScaler(ctrl)
 	scaler.EXPECT().GetMetricSpecForScaling(gomock.Any()).Return(metricsSpecs)
-	factory := func() (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
+	factory := func(context.Context) (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
 		return scaler, &scalersconfig.ScalerConfig{}, nil
 	}
 
@@ -1948,7 +1948,7 @@ func TestGetScaledObjectState_CacheClosedIsBenign(t *testing.T) {
 	recorder := events.NewFakeRecorder(10)
 
 	scaler := mock_scalers.NewMockScaler(ctrl)
-	factory := func() (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
+	factory := func(context.Context) (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
 		return scaler, &scalersconfig.ScalerConfig{}, nil
 	}
 
@@ -2076,6 +2076,37 @@ func (s *metricSpecWatcherTestPushScaler) MetricSpecChan() <-chan []v2.MetricSpe
 	return s.specCh
 }
 
+func TestWatchMetricSpecUpdates_SkipsUnchangedSpecs(t *testing.T) {
+	scaledObject := &kedav1alpha1.ScaledObject{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: testNameGlobal, Namespace: testNamespaceGlobal,
+			UID: types.UID("so-uid-1"), Generation: 1,
+		},
+	}
+	streamer := &metricSpecWatcherTestPushScaler{specCh: make(chan []v2.MetricSpec, 3)}
+	scalersCache := &cache.ScalersCache{
+		ScaledObject:             scaledObject,
+		ScalableObjectGeneration: scaledObject.Generation,
+		Scalers:                  []cache.ScalerBuilder{{Scaler: streamer}},
+	}
+	h := &scaleHandler{
+		scalerCaches:          map[string]*cache.ScalersCache{scaledObject.GenerateIdentifier(): scalersCache},
+		scalerCachesLock:      &sync.RWMutex{},
+		metricSpecReconcileCh: make(chan event.GenericEvent, 3),
+	}
+	streamer.specCh <- []v2.MetricSpec{createMetricSpec(42, "s0-streamed")}
+	streamer.specCh <- []v2.MetricSpec{createMetricSpec(42, "s0-streamed")}
+	streamer.specCh <- []v2.MetricSpec{createMetricSpec(43, "s0-streamed")}
+	close(streamer.specCh)
+
+	h.watchMetricSpecUpdates(t.Context(), scaledObject.Name, scaledObject.Namespace, 0, streamer, scaledObject.UID, scaledObject.Generation)
+
+	assert.Len(t, h.metricSpecReconcileCh, 2, "only first and changed specs should enqueue reconciliation")
+	specs, err := scalersCache.GetMetricSpecForScaling(t.Context())
+	assert.NoError(t, err)
+	assert.Equal(t, []v2.MetricSpec{createMetricSpec(43, "s0-streamed")}, specs)
+}
+
 func TestWatchMetricSpecUpdates_UsesLatestCacheAfterInvalidation(t *testing.T) {
 	const generation = int64(3)
 	uid := types.UID("so-uid-1")
@@ -2119,6 +2150,9 @@ func TestWatchMetricSpecUpdates_UsesLatestCacheAfterInvalidation(t *testing.T) {
 
 	ctx := t.Context()
 
+	expectedSpecs := []v2.MetricSpec{createMetricSpec(42, "s0-updated")}
+	assert.True(t, oldCache.UpdateMetricSpecForScaler(0, expectedSpecs, uid, generation))
+
 	go h.watchMetricSpecUpdates(ctx, scaledObject.Name, scaledObject.Namespace, 0, streamer, uid, generation)
 
 	oldCache.Close(context.Background())
@@ -2126,7 +2160,6 @@ func TestWatchMetricSpecUpdates_UsesLatestCacheAfterInvalidation(t *testing.T) {
 	h.scalerCaches[key] = newCache
 	h.scalerCachesLock.Unlock()
 
-	expectedSpecs := []v2.MetricSpec{createMetricSpec(42, "s0-updated")}
 	streamer.specCh <- expectedSpecs
 
 	assert.Eventually(t, func() bool {
@@ -2346,7 +2379,7 @@ func newHPAObservationsHandler(ctrl *gomock.Controller, scaledObject *kedav1alph
 		ScaledObject: scaledObject,
 		Scalers: []cache.ScalerBuilder{{
 			Scaler: scaler,
-			Factory: func() (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
+			Factory: func(context.Context) (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
 				return scaler, &scalersconfig.ScalerConfig{}, nil
 			},
 		}},

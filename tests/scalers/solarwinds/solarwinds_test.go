@@ -109,8 +109,8 @@ metadata:
 spec:
   scaleTargetRef:
     name: {{.DeploymentName}}
-  minReplicaCount: 0
-  maxReplicaCount: 2
+  minReplicaCount: {{.MinReplicaCount}}
+  maxReplicaCount: {{.MaxReplicaCount}}
   pollingInterval: 3
   cooldownPeriod:  1
   triggers:
@@ -165,48 +165,48 @@ func TestScaler(t *testing.T) {
 
 func getTemplateData() (templateData, []Template) {
 	return templateData{
-			TestNamespace:    testNamespace,
-			ScaledObjectName: scaledObjectName,
-			DeploymentName:   deploymentName,
-			SecretName:       secretName,
-			TriggerAuthName:  triggerAuthName,
-			MetricName:       metricName,
-			APITokenBase64:   base64.StdEncoding.EncodeToString([]byte(apiToken)),
-			Host:             host,
-			TargetValue:      "5",
-			ActivationValue:  "1",
-			Aggregation:      "AVG",
-			IntervalS:        "60",
-			Filter:           "",
-			MinReplicaCount:  fmt.Sprintf("%v", minReplicaCount),
-			MaxReplicaCount:  fmt.Sprintf("%v", maxReplicaCount),
-		}, []Template{
-			{Name: "deploymentTemplate", Config: deploymentTemplate},
-			{Name: "secretTemplate", Config: secretTemplate},
-			{Name: "triggerAuthenticationTemplate", Config: triggerAuthenticationTemplate},
-			{Name: "scaledObjectTemplate", Config: scaledObjectTemplate},
-		}
+		TestNamespace:    testNamespace,
+		ScaledObjectName: scaledObjectName,
+		DeploymentName:   deploymentName,
+		SecretName:       secretName,
+		TriggerAuthName:  triggerAuthName,
+		MetricName:       metricName,
+		APITokenBase64:   base64.StdEncoding.EncodeToString([]byte(apiToken)),
+		Host:             host,
+		TargetValue:      "5",
+		ActivationValue:  "1",
+		Aggregation:      "AVG",
+		IntervalS:        "60",
+		Filter:           "",
+		MinReplicaCount:  fmt.Sprintf("%v", minReplicaCount),
+		MaxReplicaCount:  fmt.Sprintf("%v", maxReplicaCount),
+	}, []Template{
+		{Name: "deploymentTemplate", Config: deploymentTemplate},
+		{Name: "secretTemplate", Config: secretTemplate},
+		{Name: "triggerAuthenticationTemplate", Config: triggerAuthenticationTemplate},
+		{Name: "scaledObjectTemplate", Config: scaledObjectTemplate},
+	}
 }
 
 func testScaleOut(t *testing.T, kc *kubernetes.Clientset) {
 	t.Log("--- testing scale out ---")
 
-	// Assuming the SolarWinds API returns a value like 10
-	// Set targetValue=8 so that 10 > 8 will trigger scaling
-	// Set activationValue=2 so that 10 > 2 will activate the scaler
-	data := getScaledObjectTemplateData("8", "2")
+	// The test metric is a composite metric with the formula fill(10, nonexisting), so it always returns 10.
+	// activationValue=2: 10 > 2 activates the scaler (0 -> 1 by the operator).
+	// targetValue=1: the HPA wants ceil(10/1) = 10 replicas, capped at maxReplicaCount, which also checks
+	// that the value reaches the HPA through the metrics server.
+	data := getScaledObjectTemplateData("1", "2")
 	KubectlApplyWithTemplate(t, data, "scaledObjectTemplateToScaleOut", scaledObjectTemplate)
 
-	t.Log("--- waiting for scale out (target: 8, activation: 2) ---")
-	assert.True(t, WaitForDeploymentReplicaReadyCount(t, kc, deploymentName, testNamespace, 1, 120, 2),
-		"replica count should be 1 after 2 minutes")
+	t.Log("--- waiting for scale out (target: 1, activation: 2) ---")
+	assert.True(t, WaitForDeploymentReplicaReadyCount(t, kc, deploymentName, testNamespace, maxReplicaCount, 120, 2),
+		"replica count should be %d after 2 minutes", maxReplicaCount)
 }
 
 func testScaleIn(t *testing.T, kc *kubernetes.Clientset) {
 	t.Log("--- testing scale in ---")
 
-	// Set targetValue and activationValue higher than the expected metric value
-	// If metric is ~10, setting activation=15 means 10 < 15, so not active -> scale to 0
+	// activationValue=15: 10 < 15, so the scaler is not active and the deployment scales to 0
 	data := getScaledObjectTemplateData("20", "15")
 	KubectlApplyWithTemplate(t, data, "scaledObjectTemplateToScaleIn", scaledObjectTemplate)
 

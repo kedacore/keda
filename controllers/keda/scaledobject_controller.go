@@ -18,11 +18,14 @@ package keda
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"reflect"
 	"sync"
+	"time"
 
 	"github.com/go-logr/logr"
+	appsv1 "k8s.io/api/apps/v1"
 	autoscalingv1 "k8s.io/api/autoscaling/v1"
 	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	corev1 "k8s.io/api/core/v1"
@@ -32,7 +35,6 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/scale"
 	"k8s.io/client-go/tools/cache"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
@@ -50,8 +52,10 @@ import (
 	"github.com/kedacore/keda/v2/pkg/eventemitter"
 	"github.com/kedacore/keda/v2/pkg/eventreason"
 	"github.com/kedacore/keda/v2/pkg/fallback"
+	"github.com/kedacore/keda/v2/pkg/k8s"
 	"github.com/kedacore/keda/v2/pkg/metricscollector"
 	"github.com/kedacore/keda/v2/pkg/scaling"
+	scalerscache "github.com/kedacore/keda/v2/pkg/scaling/cache"
 	kedastatus "github.com/kedacore/keda/v2/pkg/status"
 	"github.com/kedacore/keda/v2/pkg/util"
 )
@@ -69,11 +73,16 @@ import (
 // +kubebuilder:rbac:groups="coordination.k8s.io",namespace=keda,resources=leases,verbs=get;list;watch;update;patch;create;delete
 // +kubebuilder:rbac:groups="",resources="limitranges",verbs=list;watch
 
+// incompleteDiscoveryRequeueInterval is how long a ScaledObject waits before metric spec
+// discovery is tried again. A fixed interval keeps the recovery time bounded, the
+// backoff of a failed reconcile grows to many minutes during a long outage.
+const incompleteDiscoveryRequeueInterval = 30 * time.Second
+
 // ScaledObjectReconciler reconciles a ScaledObject object
 type ScaledObjectReconciler struct {
 	Client       client.Client
 	Scheme       *runtime.Scheme
-	ScaleClient  scale.ScalesGetter
+	ScaleClient  k8s.ScalesGetter
 	ScaleHandler scaling.ScaleHandler
 	EventEmitter eventemitter.EventHandler
 
@@ -97,8 +106,8 @@ var (
 func init() {
 	// Prefill the cache with some known values for core resources in case of future parallelism to avoid stampeding herd on startup.
 	isScalableCache = &sync.Map{}
-	isScalableCache.Store("deployments.apps", true)
-	isScalableCache.Store("statefulsets.apps", true)
+	isScalableCache.Store(appsv1.SchemeGroupVersion.WithResource("deployments"), true)
+	isScalableCache.Store(appsv1.SchemeGroupVersion.WithResource("statefulsets"), true)
 
 	scaledObjectPromMetricsMap = make(map[string]scaledObjectMetricsData)
 	scaledObjectPromMetricsLock = &sync.Mutex{}
@@ -212,8 +221,10 @@ func (r *ScaledObjectReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	if err != nil {
 		reqLogger.Error(err, msg)
 		fullErrMsg := fmt.Sprintf("%s: %s", msg, err.Error())
-		conditions.SetReadyCondition(metav1.ConditionFalse, "ScaledObjectCheckFailed", fullErrMsg)
-		conditions.SetActiveCondition(metav1.ConditionUnknown, "UnknownState", "ScaledObject check failed")
+		if !r.scaleLoopOwnsConditions(scaledObject, err) {
+			conditions.SetReadyCondition(metav1.ConditionFalse, "ScaledObjectCheckFailed", fullErrMsg)
+			conditions.SetActiveCondition(metav1.ConditionUnknown, "UnknownState", "ScaledObject check failed")
+		}
 		r.EventEmitter.Emit(scaledObject, req.Namespace, corev1.EventTypeWarning, eventingv1alpha1.ScaledObjectFailedType, eventreason.ScaledObjectCheckFailed, fullErrMsg)
 	} else {
 		wasReady := conditions.GetReadyCondition()
@@ -239,6 +250,15 @@ func (r *ScaledObjectReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		reqLogger.Error(err, "Failed to update TriggerAuthentication Status after removing a finalizer")
 	}
 
+	return reconcileResult(err)
+}
+
+// reconcileResult turns the outcome of reconcileScaledObject into the controller result.
+// The Ready condition and the event have already reported the failure at this point.
+func reconcileResult(err error) (ctrl.Result, error) {
+	if stderrors.Is(err, scalerscache.ErrIncompleteMetricSpecDiscovery) {
+		return ctrl.Result{RequeueAfter: incompleteDiscoveryRequeueInterval}, nil
+	}
 	return ctrl.Result{}, err
 }
 
@@ -315,6 +335,11 @@ func (r *ScaledObjectReconciler) reconcileScaledObject(ctx context.Context, logg
 	// Create a new HPA or update existing one according to ScaledObject
 	newHPACreated, err := r.ensureHPAForScaledObjectExists(ctx, logger, scaledObject, &gvkr)
 	if err != nil {
+		if stderrors.Is(err, scalerscache.ErrIncompleteMetricSpecDiscovery) {
+			if loopErr := r.startScaleLoopOnExistingHPA(ctx, logger, scaledObject); loopErr != nil {
+				logger.Error(loopErr, "failed to start the scale loop on the existing HPA")
+			}
+		}
 		return "failed to ensure HPA is correctly created for ScaledObject", err
 	}
 	scaleObjectSpecChanged := false
@@ -421,8 +446,8 @@ func (r *ScaledObjectReconciler) scaleTargetToPausedCount(ctx context.Context, l
 		return fmt.Errorf("failed to parse Group, Version, Kind, Resource: %w", err)
 	}
 
-	gr := gvkr.GroupResource()
-	scale, err := r.ScaleClient.Scales(scaledObject.Namespace).Get(ctx, gr, scaledObject.Spec.ScaleTargetRef.Name, metav1.GetOptions{})
+	gvr := gvkr.GroupVersionResource()
+	scale, err := r.ScaleClient.Scales(scaledObject.Namespace).Get(ctx, gvr, scaledObject.Spec.ScaleTargetRef.Name, metav1.GetOptions{})
 	if err != nil {
 		return fmt.Errorf("failed to get scale for target resource: %w", err)
 	}
@@ -433,7 +458,7 @@ func (r *ScaledObjectReconciler) scaleTargetToPausedCount(ctx context.Context, l
 
 	logger.Info("Scaling target to paused replica count", "currentReplicas", scale.Spec.Replicas, "pausedReplicas", *pausedCount)
 	scale.Spec.Replicas = *pausedCount
-	_, err = r.ScaleClient.Scales(scaledObject.Namespace).Update(ctx, gr, scale, metav1.UpdateOptions{})
+	_, err = r.ScaleClient.Scales(scaledObject.Namespace).Update(ctx, gvr, scale, metav1.UpdateOptions{})
 	if err != nil {
 		return fmt.Errorf("failed to scale target to paused replica count: %w", err)
 	}
@@ -469,13 +494,13 @@ func (r *ScaledObjectReconciler) checkTargetResourceIsScalable(ctx context.Conte
 
 	// check if we already know.
 	var scale *autoscalingv1.Scale
-	gr := gvkr.GroupResource()
-	_, isScalable := isScalableCache.Load(gr.String())
+	gvr := gvkr.GroupVersionResource()
+	_, isScalable := isScalableCache.Load(gvr)
 	if !isScalable || wantStatusUpdate {
 		// not cached, let's try to detect /scale subresource
 		// also rechecks when we need to update the status.
 		var errScale error
-		scale, errScale = (r.ScaleClient).Scales(scaledObject.Namespace).Get(ctx, gr, scaledObject.Spec.ScaleTargetRef.Name, metav1.GetOptions{})
+		scale, errScale = r.ScaleClient.Scales(scaledObject.Namespace).Get(ctx, gvr, scaledObject.Spec.ScaleTargetRef.Name, metav1.GetOptions{})
 		if errScale != nil {
 			// not able to get /scale subresource -> let's check if the resource even exist in the cluster
 			unstruct := &unstructured.Unstructured{}
@@ -491,7 +516,7 @@ func (r *ScaledObjectReconciler) checkTargetResourceIsScalable(ctx context.Conte
 			r.EventEmitter.Emit(scaledObject, scaledObject.Namespace, corev1.EventTypeWarning, eventingv1alpha1.ScaledObjectFailedType, eventreason.ScaledObjectCheckFailed, message.ScaleTargetNoSubresourceMsg)
 			return gvkr, errScale
 		}
-		isScalableCache.Store(gr.String(), true)
+		isScalableCache.Store(gvr, true)
 	}
 
 	// if it is not already present in ScaledObject Status:
@@ -522,11 +547,11 @@ func (r *ScaledObjectReconciler) checkTargetResourceIsScalable(ctx context.Conte
 
 // ensureHPAForScaledObjectExists ensures that in cluster exist up-to-date HPA for specified ScaledObject, returns true if a new HPA was created
 func (r *ScaledObjectReconciler) ensureHPAForScaledObjectExists(ctx context.Context, logger logr.Logger, scaledObject *kedav1alpha1.ScaledObject, gvkr *kedav1alpha1.GroupVersionKindResource) (bool, error) {
-	hpaName := getHPANameOnEnsure(scaledObject)
-	foundHpa := &autoscalingv2.HorizontalPodAutoscaler{}
-	// Check if HPA for this ScaledObject already exists
-	err := r.Client.Get(ctx, types.NamespacedName{Name: hpaName, Namespace: scaledObject.Namespace}, foundHpa)
-	if err != nil && errors.IsNotFound(err) {
+	foundHpa, err := r.findHPAForScaledObject(ctx, logger, scaledObject)
+	if err != nil {
+		return false, err
+	}
+	if foundHpa == nil {
 		// HPA wasn't found -> let's create a new one
 		err = r.createAndDeployNewHPA(ctx, logger, scaledObject, gvkr)
 		if err != nil {
@@ -535,8 +560,10 @@ func (r *ScaledObjectReconciler) ensureHPAForScaledObjectExists(ctx context.Cont
 
 		// new HPA created successfully -> notify Reconcile function so it could fire a new ScaleLoop
 		return true, nil
-	} else if err != nil {
-		logger.Error(err, "failed to get HPA from cluster")
+	}
+
+	if err := r.verifyHPAIsManageable(scaledObject, foundHpa); err != nil {
+		logger.Error(err, "refusing to manage HPA that is not owned by this ScaledObject", "HPA.Namespace", foundHpa.Namespace, "HPA.Name", foundHpa.Name)
 		return false, err
 	}
 
@@ -558,8 +585,8 @@ func (r *ScaledObjectReconciler) ensureHPAForScaledObjectExists(ctx context.Cont
 	}
 
 	// If the HPA name does not match the one in ScaledObject status, we need to update the status
-	if scaledObject.Status.HpaName != hpaName {
-		err = r.storeHpaNameInStatus(ctx, logger, scaledObject, hpaName)
+	if scaledObject.Status.HpaName != foundHpa.Name {
+		err = r.storeHpaNameInStatus(ctx, logger, scaledObject, foundHpa.Name)
 		if err != nil {
 			return false, err
 		}
@@ -570,14 +597,16 @@ func (r *ScaledObjectReconciler) ensureHPAForScaledObjectExists(ctx context.Cont
 
 // ensureHPAForScaledObjectIsDeleted ensures that in cluster any HPA for specified ScaledObject is deleted, returns true if no HPA exists
 func (r *ScaledObjectReconciler) ensureHPAForScaledObjectIsDeleted(ctx context.Context, logger logr.Logger, scaledObject *kedav1alpha1.ScaledObject) (bool, error) {
-	hpaName := getHPANameOnEnsure(scaledObject)
-	foundHpa := &autoscalingv2.HorizontalPodAutoscaler{}
-	// Check if HPA for this ScaledObject already exists
-	err := r.Client.Get(ctx, types.NamespacedName{Name: hpaName, Namespace: scaledObject.Namespace}, foundHpa)
-	if err != nil && errors.IsNotFound(err) {
+	foundHpa, err := r.findHPAForScaledObject(ctx, logger, scaledObject)
+	if err != nil {
+		return false, err
+	}
+	if foundHpa == nil {
 		return true, nil
-	} else if err != nil {
-		logger.Error(err, "failed to get HPA from cluster")
+	}
+
+	if err := r.verifyHPAIsManageable(scaledObject, foundHpa); err != nil {
+		logger.Error(err, "refusing to delete HPA that is not owned by this ScaledObject", "HPA.Namespace", foundHpa.Namespace, "HPA.Name", foundHpa.Name)
 		return false, err
 	}
 
@@ -586,6 +615,38 @@ func (r *ScaledObjectReconciler) ensureHPAForScaledObjectIsDeleted(ctx context.C
 		return false, err
 	}
 	return true, nil
+}
+
+// findHPAForScaledObject returns the HPA the ScaledObject should act on, or nil if there is none.
+// It looks under the name recorded in the status first. If that HPA is not ours after the HPA name
+// was changed in the spec, it is left alone and the configured name is looked up instead, so that a
+// stale status never blocks managing or creating the configured HPA.
+func (r *ScaledObjectReconciler) findHPAForScaledObject(ctx context.Context, logger logr.Logger, scaledObject *kedav1alpha1.ScaledObject) (*autoscalingv2.HorizontalPodAutoscaler, error) {
+	foundHpa, err := r.getHPA(ctx, logger, scaledObject.Namespace, getHPANameOnEnsure(scaledObject))
+	if err != nil || foundHpa == nil {
+		return foundHpa, err
+	}
+
+	if !isHpaRenamed(scaledObject, foundHpa) || r.verifyHPAIsManageable(scaledObject, foundHpa) == nil {
+		return foundHpa, nil
+	}
+
+	logger.Info("HPA found under the previous name is not managed by this ScaledObject, leaving it untouched", "HPA.Namespace", foundHpa.Namespace, "HPA.Name", foundHpa.Name)
+	return r.getHPA(ctx, logger, scaledObject.Namespace, getHPAName(scaledObject))
+}
+
+// getHPA returns the HPA with the given name, or nil if it does not exist
+func (r *ScaledObjectReconciler) getHPA(ctx context.Context, logger logr.Logger, namespace, name string) (*autoscalingv2.HorizontalPodAutoscaler, error) {
+	hpa := &autoscalingv2.HorizontalPodAutoscaler{}
+	err := r.Client.Get(ctx, types.NamespacedName{Name: name, Namespace: namespace}, hpa)
+	if errors.IsNotFound(err) {
+		return nil, nil
+	}
+	if err != nil {
+		logger.Error(err, "failed to get HPA from cluster")
+		return nil, err
+	}
+	return hpa, nil
 }
 
 func getHPANameOnEnsure(scaledObject *kedav1alpha1.ScaledObject) string {
@@ -622,6 +683,47 @@ func (r *ScaledObjectReconciler) requestScaleLoop(ctx context.Context, logger lo
 	r.scaledObjectsGenerations.Store(key, scaledObject.Generation)
 
 	return nil
+}
+
+// startScaleLoopOnExistingHPA starts the scale loop for a ScaledObject whose metric spec
+// discovery is incomplete, when none is running yet and an HPA is already in place. That
+// is the state after an operator restart with an unreachable scaler: the HPA and the
+// status of the previous run are still valid, so the reachable triggers, activation and
+// push scalers must not wait for the unreachable one. A running loop is left alone, and
+// without an HPA there is nothing to scale on yet.
+func (r *ScaledObjectReconciler) startScaleLoopOnExistingHPA(ctx context.Context, logger logr.Logger, scaledObject *kedav1alpha1.ScaledObject) error {
+	key, err := cache.MetaNamespaceKeyFunc(scaledObject)
+	if err != nil {
+		logger.Error(err, "error getting key for scaledObject")
+		return err
+	}
+	if _, running := r.scaledObjectsGenerations.Load(key); running {
+		return nil
+	}
+
+	foundHpa, err := r.findHPAForScaledObject(ctx, logger, scaledObject)
+	if err != nil || foundHpa == nil {
+		return err
+	}
+
+	logger.Info("Metric spec discovery is incomplete, starting the scale loop on the existing HPA", "HPA.Namespace", foundHpa.Namespace, "HPA.Name", foundHpa.Name)
+	return r.requestScaleLoop(ctx, logger, scaledObject)
+}
+
+// scaleLoopOwnsConditions reports whether the Ready and Active conditions are left to the
+// running scale loop. With an incomplete metric spec discovery the loop keeps scaling and
+// reports the failing triggers itself on every poll. Overwriting that here makes the
+// condition flip on each poll, and every flip back to Ready triggers another reconcile.
+func (r *ScaledObjectReconciler) scaleLoopOwnsConditions(scaledObject *kedav1alpha1.ScaledObject, err error) bool {
+	if !stderrors.Is(err, scalerscache.ErrIncompleteMetricSpecDiscovery) {
+		return false
+	}
+	key, keyErr := cache.MetaNamespaceKeyFunc(scaledObject)
+	if keyErr != nil {
+		return false
+	}
+	_, running := r.scaledObjectsGenerations.Load(key)
+	return running
 }
 
 // stopScaleLoop stops ScaleLoop handler for the respective ScaledObject

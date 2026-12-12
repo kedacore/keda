@@ -237,20 +237,20 @@ func TestPartialMetricDiscovery(t *testing.T) {
 
 func getTemplateData() (templateData, []Template) {
 	return templateData{
-			TestNamespace:         testNamespace,
-			ServiceName:           serviceName,
-			DeploymentName:        deploymentName,
-			ScalerName:            scalerName,
-			ScaledObjectName:      scaledObjectName,
-			MetricThreshold:       "10",
-			MaxReplicaCount:       "2",
-			FallbackReplicas:      "4",
-			MetricsServerEndpoint: metricsServerEndpoint,
-		}, []Template{
-			{Name: "scalerTemplate", Config: scalerTemplate},
-			{Name: "serviceTemplate", Config: serviceTemplate},
-			{Name: "deploymentTemplate", Config: deploymentTemplate},
-		}
+		TestNamespace:         testNamespace,
+		ServiceName:           serviceName,
+		DeploymentName:        deploymentName,
+		ScalerName:            scalerName,
+		ScaledObjectName:      scaledObjectName,
+		MetricThreshold:       "10",
+		MaxReplicaCount:       "2",
+		FallbackReplicas:      "4",
+		MetricsServerEndpoint: metricsServerEndpoint,
+	}, []Template{
+		{Name: "scalerTemplate", Config: scalerTemplate},
+		{Name: "serviceTemplate", Config: serviceTemplate},
+		{Name: "deploymentTemplate", Config: deploymentTemplate},
+	}
 }
 
 // externalMetricNames returns the metric names persisted in the ScaledObject status.
@@ -290,14 +290,12 @@ func testFailingDiscoveryKeepsTriggers(t *testing.T, kc *kubernetes.Clientset, d
 	KubectlApplyWithTemplate(t, data, "scaledObjectTemplate", scaledObjectTemplate)
 
 	// The unreachable trigger has to stay, on the metric spec it reported last.
-	for range 12 {
-		names := externalMetricNames(t)
-		assert.Lenf(t, names, 2, "the unreachable trigger must keep its place in the status, got %v", names)
-		if len(names) != 2 {
-			return
-		}
-		time.Sleep(5 * time.Second)
-	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	err := KedaConsistently(ctx, func(_ context.Context) (bool, error) {
+		return len(externalMetricNames(t)) == 2, nil
+	}, 5*time.Second)
+	assert.NoErrorf(t, err, "the unreachable trigger must keep its place in the status, got %v", externalMetricNames(t))
 }
 
 func testPushActivationAfterRecovery(t *testing.T, kc *kubernetes.Clientset, data templateData) {
@@ -330,6 +328,19 @@ func testFallbackWhileScalerUnreachable(t *testing.T, kc *kubernetes.Clientset, 
 	KubectlApplyWithTemplate(t, data, "fallbackScaledObjectTemplate", fallbackScaledObjectTemplate)
 	assert.True(t, WaitForDeploymentReplicaReadyCount(t, kc, deploymentName, testNamespace, 1, 60, 2),
 		"replica count should still be 1 before the scaler is taken down")
+
+	// The apply starts a new generation, which has to discover its metric specs once
+	// before the scaler goes away. The raised maximum on the HPA shows that it did.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	err := KedaEventually(ctx, func(ctx context.Context) (bool, error) {
+		hpa, err := kc.AutoscalingV2().HorizontalPodAutoscalers(testNamespace).Get(ctx, fmt.Sprintf("keda-hpa-%s", scaledObjectName), metav1.GetOptions{})
+		if err != nil {
+			return false, err
+		}
+		return hpa.Spec.MaxReplicas == 5, nil
+	}, 2*time.Second)
+	assert.NoError(t, err, "the HPA should pick up the fallback ScaledObject before the scaler is taken down")
 
 	KubernetesScaleDeployment(t, kc, scalerName, 0, testNamespace)
 	assert.True(t, WaitForPodsTerminated(t, kc, fmt.Sprintf("app=%s", scalerName), testNamespace, 60, 1),

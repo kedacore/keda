@@ -18,13 +18,18 @@ package keda
 
 import (
 	"context"
+	"fmt"
+	"sync"
 
 	"github.com/go-logr/logr"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"go.uber.org/mock/gomock"
 	v2 "k8s.io/api/autoscaling/v2"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/kedacore/keda/v2/apis/keda/v1alpha1"
 	"github.com/kedacore/keda/v2/pkg/mock/mock_client"
@@ -97,7 +102,7 @@ var _ = Describe("hpa", func() {
 		scalersCache := cache.ScalersCache{
 			Scalers: []cache.ScalerBuilder{{
 				Scaler: emptyScaler,
-				Factory: func() (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
+				Factory: func(context.Context) (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
 					return emptyScaler, &scalersconfig.ScalerConfig{}, nil
 				},
 			}},
@@ -114,6 +119,8 @@ var _ = Describe("hpa", func() {
 
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(ContainSubstring("no metric specs returned from scalers"))
+		// A ScaledObject with only unreachable scalers is retried like a partial discovery.
+		Expect(err).To(MatchError(cache.ErrIncompleteMetricSpecDiscovery))
 		Expect(specs).To(BeNil())
 	})
 
@@ -129,7 +136,7 @@ var _ = Describe("hpa", func() {
 		scalersCache := cache.ScalersCache{
 			Scalers: []cache.ScalerBuilder{{
 				Scaler: emptyScaler,
-				Factory: func() (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
+				Factory: func(context.Context) (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
 					return emptyScaler, &scalersconfig.ScalerConfig{}, nil
 				},
 			}},
@@ -205,14 +212,14 @@ var _ = Describe("hpa", func() {
 				{
 					Scaler:       scaler,
 					ScalerConfig: scalersconfig.ScalerConfig{TriggerIndex: 0},
-					Factory: func() (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
+					Factory: func(context.Context) (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
 						return scaler, &scalersconfig.ScalerConfig{TriggerIndex: 0}, nil
 					},
 				},
 				{
 					Scaler:       flakyScaler,
 					ScalerConfig: scalersconfig.ScalerConfig{TriggerIndex: 1},
-					Factory: func() (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
+					Factory: func(context.Context) (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
 						return flakyScaler, &scalersconfig.ScalerConfig{TriggerIndex: 1}, nil
 					},
 				},
@@ -249,6 +256,105 @@ var _ = Describe("hpa", func() {
 		Expect(capturedScaledObject.Status.ExternalMetricNames).To(ConsistOf("s0-metric-1", "s1-metric-2"))
 	})
 
+	Describe("incomplete metric spec discovery after an operator restart", func() {
+		var scaledObject *v1alpha1.ScaledObject
+
+		BeforeEach(func() {
+			reconciler.scaledObjectsGenerations = &sync.Map{}
+			scaledObject = &v1alpha1.ScaledObject{
+				ObjectMeta: v1.ObjectMeta{
+					Name:       "test-scaled-object",
+					Namespace:  "test-namespace",
+					Generation: 3,
+				},
+			}
+		})
+
+		expectHPALookup := func(found bool) {
+			key := types.NamespacedName{Name: "keda-hpa-test-scaled-object", Namespace: "test-namespace"}
+			client.EXPECT().Get(gomock.Any(), key, gomock.Any()).DoAndReturn(func(_ context.Context, _ types.NamespacedName, hpa *v2.HorizontalPodAutoscaler, _ ...any) error {
+				if !found {
+					return apierrors.NewNotFound(schema.GroupResource{Group: "autoscaling", Resource: "horizontalpodautoscalers"}, key.Name)
+				}
+				hpa.Name = key.Name
+				hpa.Namespace = key.Namespace
+				return nil
+			})
+		}
+
+		It("should start the scale loop once on the existing HPA", func() {
+			ctx := context.Background()
+			expectHPALookup(true)
+			scaleHandler.EXPECT().HandleScalableObject(ctx, scaledObject).Return(nil).Times(1)
+
+			Expect(reconciler.startScaleLoopOnExistingHPA(ctx, logger, scaledObject)).To(Succeed())
+			// The retries of the failing reconcile must not restart the running loop.
+			Expect(reconciler.startScaleLoopOnExistingHPA(ctx, logger, scaledObject)).To(Succeed())
+
+			// The reconcile that completes discovery must not restart it either.
+			changed, err := reconciler.scaledObjectGenerationChanged(logger, scaledObject)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(changed).To(BeFalse())
+		})
+
+		It("should leave the conditions to the scale loop only while it runs on an incomplete discovery", func() {
+			ctx := context.Background()
+			discoveryErr := fmt.Errorf("failed to ensure HPA: %w", cache.ErrIncompleteMetricSpecDiscovery)
+
+			// No loop yet, the reconciler is the only one reporting the failure.
+			Expect(reconciler.scaleLoopOwnsConditions(scaledObject, discoveryErr)).To(BeFalse())
+
+			expectHPALookup(true)
+			scaleHandler.EXPECT().HandleScalableObject(ctx, scaledObject).Return(nil)
+			Expect(reconciler.startScaleLoopOnExistingHPA(ctx, logger, scaledObject)).To(Succeed())
+
+			Expect(reconciler.scaleLoopOwnsConditions(scaledObject, discoveryErr)).To(BeTrue())
+			Expect(reconciler.scaleLoopOwnsConditions(scaledObject, fmt.Errorf("some other failure"))).To(BeFalse())
+		})
+
+		It("should keep the old HPA when the renamed one cannot be built", func() {
+			ctx := context.Background()
+			oldHpa := &v2.HorizontalPodAutoscaler{ObjectMeta: v1.ObjectMeta{Name: "old-name", Namespace: "test-namespace"}}
+			scaleHandler.EXPECT().GetScalersCache(ctx, gomock.Any()).Return(nil, cache.ErrIncompleteMetricSpecDiscovery)
+			client.EXPECT().Delete(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+
+			err := reconciler.renameHPA(ctx, logger, scaledObject, oldHpa, &v1alpha1.GroupVersionKindResource{})
+
+			Expect(err).To(MatchError(cache.ErrIncompleteMetricSpecDiscovery))
+		})
+
+		It("should not start the scale loop without an HPA", func() {
+			ctx := context.Background()
+			expectHPALookup(false)
+			scaleHandler.EXPECT().HandleScalableObject(gomock.Any(), gomock.Any()).Times(0)
+
+			Expect(reconciler.startScaleLoopOnExistingHPA(ctx, logger, scaledObject)).To(Succeed())
+		})
+
+		It("should requeue after a fixed interval instead of failing the reconcile", func() {
+			discoveryErr := fmt.Errorf("failed to ensure HPA: %w", cache.ErrIncompleteMetricSpecDiscovery)
+
+			result, err := reconcileResult(discoveryErr)
+
+			Expect(err).ToNot(HaveOccurred())
+			Expect(result.RequeueAfter).To(Equal(incompleteDiscoveryRequeueInterval))
+		})
+
+		It("should keep failing the reconcile on any other error", func() {
+			otherErr := fmt.Errorf("some other failure")
+
+			result, err := reconcileResult(otherErr)
+
+			Expect(err).To(MatchError(otherErr))
+			Expect(result.RequeueAfter).To(BeZero())
+
+			result, err = reconcileResult(nil)
+
+			Expect(err).ToNot(HaveOccurred())
+			Expect(result.RequeueAfter).To(BeZero())
+		})
+	})
+
 })
 
 func setupTest(health map[string]v1alpha1.HealthStatus, scaler *mock_scalers.MockScaler, scaleHandler *mock_scaling.MockScaleHandler) *v1alpha1.ScaledObject {
@@ -264,7 +370,7 @@ func setupTest(health map[string]v1alpha1.HealthStatus, scaler *mock_scalers.Moc
 	scalersCache := cache.ScalersCache{
 		Scalers: []cache.ScalerBuilder{{
 			Scaler: scaler,
-			Factory: func() (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
+			Factory: func(context.Context) (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
 				return scaler, &scalersconfig.ScalerConfig{}, nil
 			},
 		}},

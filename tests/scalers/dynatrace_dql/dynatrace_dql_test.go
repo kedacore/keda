@@ -132,7 +132,6 @@ spec:
 )
 
 func TestDynatraceDQLScaler(t *testing.T) {
-	t.Skip("Disabled - Dynatrace tenant access is currently unavailable due to licensing; see https://github.com/kedacore/keda/issues/6995 for details")
 	// setup
 	t.Log("--- setting up ---")
 	require.NotEmpty(t, dynatraceToken, "DYNATRACE_METRICS_TOKEN env variable is required for dynatrace tests")
@@ -216,20 +215,20 @@ func setMetricValue(t *testing.T, value float64, stopCh <-chan struct{}) {
 
 func getTemplateData() (templateData, []Template) {
 	return templateData{
-			TestNamespace:       testNamespace,
-			DeploymentName:      deploymentName,
-			TriggerAuthName:     triggerAuthName,
-			ScaledObjectName:    scaledObjectName,
-			SecretName:          secretName,
-			MinReplicaCount:     fmt.Sprintf("%v", minReplicaCount),
-			MaxReplicaCount:     fmt.Sprintf("%v", maxReplicaCount),
-			MetricName:          fmt.Sprintf("`%s`", dynatraceMetricName), // the backticks are required in the DQL query
-			DynatraceGrailToken: base64.StdEncoding.EncodeToString([]byte(dynatraceGrailToken)),
-			DynatraceGrailHost:  dynatraceGrailHost,
-		}, []Template{
-			{Name: "secretTemplate", Config: secretTemplate},
-			{Name: "triggerAuthenticationTemplate", Config: triggerAuthenticationTemplate},
-			{Name: "deploymentTemplate", Config: deploymentTemplate},
-			{Name: "scaledObjectTemplate", Config: scaledObjectTemplate},
-		}
+		TestNamespace:       testNamespace,
+		DeploymentName:      deploymentName,
+		TriggerAuthName:     triggerAuthName,
+		ScaledObjectName:    scaledObjectName,
+		SecretName:          secretName,
+		MinReplicaCount:     fmt.Sprintf("%v", minReplicaCount),
+		MaxReplicaCount:     fmt.Sprintf("%v", maxReplicaCount),
+		MetricName:          fmt.Sprintf("`%s`", dynatraceMetricName), // the backticks are required in the DQL query
+		DynatraceGrailToken: base64.StdEncoding.EncodeToString([]byte(dynatraceGrailToken)),
+		DynatraceGrailHost:  dynatraceGrailHost,
+	}, []Template{
+		{Name: "secretTemplate", Config: secretTemplate},
+		{Name: "triggerAuthenticationTemplate", Config: triggerAuthenticationTemplate},
+		{Name: "deploymentTemplate", Config: deploymentTemplate},
+		{Name: "scaledObjectTemplate", Config: scaledObjectTemplate},
+	}
 }

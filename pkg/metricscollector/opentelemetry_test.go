@@ -2,10 +2,13 @@ package metricscollector
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 )
@@ -25,6 +28,26 @@ func resetTestOtel(enableHighCardinalityLabels bool) {
 	testReader = metric.NewManualReader()
 	options := metric.WithReader(testReader)
 	testOtel = NewOtelMetrics(enableHighCardinalityLabels, options)
+}
+
+func TestNewMetricsCollectorsSkipsFailedOtelInitialization(t *testing.T) {
+	previousCollectors := collectors
+	previousHandler := otelClientHandler
+	previousNewOtelMetrics := newOtelMetrics
+	t.Cleanup(func() {
+		collectors = previousCollectors
+		otelClientHandler = previousHandler
+		newOtelMetrics = previousNewOtelMetrics
+	})
+
+	collectors = nil
+	otelClientHandler = nil
+	newOtelMetrics = func(bool, ...metric.Option) *OtelMetrics { return nil }
+
+	NewMetricsCollectors(Options{EnableOpenTelemetryMetrics: true})
+
+	assert.Empty(t, collectors)
+	assert.Nil(t, otelClientHandler)
 }
 
 func retrieveMetric(metrics []metricdata.Metrics, metricname string) *metricdata.Metrics {
@@ -211,6 +234,13 @@ func TestRecordHTTPClientRequest_DisablesHighCardinalityLabels(t *testing.T) {
 	assert.Equal(t, "200", statusCode.AsString())
 }
 
+func assertOtelStringAttribute(t *testing.T, attributes attribute.Set, key, want string) {
+	t.Helper()
+	value, ok := attributes.Value(attribute.Key(key))
+	require.True(t, ok, "attribute %s is missing", key)
+	assert.Equal(t, want, value.AsString())
+}
+
 func TestContinuousMetrics(t *testing.T) {
 	resetTestOtel(true)
 
@@ -264,4 +294,38 @@ func TestContinuousMetrics(t *testing.T) {
 	attribute, _ = scaledJobMetric.Attributes.Value("metric")
 	assert.Equal(t, attribute.AsString(), "testmetric")
 	assert.Equal(t, scaledJobMetric.Value, 0.0)
+}
+
+// TestOtelRecordAndCollectRace covers #8282: scale loops record OTel metrics
+// from many goroutines while the SDK reader collects (and so runs the
+// observable callbacks) on another goroutine, the same shape as the operator
+// with a PeriodicReader. Run with -race.
+func TestOtelRecordAndCollectRace(t *testing.T) {
+	resetTestOtel(true)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for ctx.Err() == nil {
+				testOtel.RecordScalerActive("ns", "so", "prometheus", 0, "m", true, true)
+				testOtel.RecordScalerLatency("ns", "so", "prometheus", 0, "m", true, time.Millisecond)
+				testOtel.RecordScalableObjectLatency("ns", "so", true, time.Millisecond)
+				testOtel.RecordScaledObjectPaused("ns", "so", false)
+				testOtel.RecordCloudEventQueueStatus("ns", 1)
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for ctx.Err() == nil {
+			var rm metricdata.ResourceMetrics
+			_ = testReader.Collect(context.Background(), &rm)
+		}
+	}()
+	wg.Wait()
 }

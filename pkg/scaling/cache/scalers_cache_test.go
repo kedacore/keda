@@ -26,6 +26,7 @@ import (
 	. "github.com/onsi/gomega"
 	"go.uber.org/atomic"
 	v2 "k8s.io/api/autoscaling/v2"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/metrics/pkg/apis/external_metrics"
@@ -162,7 +163,7 @@ func newCacheWithScaler(s scalers.Scaler) *ScalersCache {
 		Scalers: []ScalerBuilder{{
 			Scaler:       s,
 			ScalerConfig: scalersconfig.ScalerConfig{},
-			Factory: func() (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
+			Factory: func(context.Context) (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
 				return s, &scalersconfig.ScalerConfig{}, nil
 			},
 		}},
@@ -183,6 +184,31 @@ func TestScalersCache_CloseIsIdempotent(t *testing.T) {
 	cache.Close(context.Background())
 	if got := scaler.closeCount.Load(); got != 1 {
 		t.Fatalf("Scaler.Close called %d times, want 1", got)
+	}
+}
+
+func TestScalersCache_RefreshUsesCallerContext(t *testing.T) {
+	oldScaler := newFakeScaler(nil)
+	newScaler := newFakeScaler(nil)
+	type contextKey struct{}
+	refreshCtx := context.WithValue(context.Background(), contextKey{}, "refresh")
+	var factoryCtx context.Context
+
+	cache := newCacheWithScaler(oldScaler)
+	cache.Scalers[0].Factory = func(ctx context.Context) (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
+		factoryCtx = ctx
+		return newScaler, &scalersconfig.ScalerConfig{}, nil
+	}
+
+	got, err := cache.refreshScaler(refreshCtx, 0)
+	if err != nil {
+		t.Fatalf("refreshScaler returned an error: %v", err)
+	}
+	if got != newScaler {
+		t.Fatalf("refreshScaler returned %T, want the replacement scaler", got)
+	}
+	if factoryCtx != refreshCtx {
+		t.Fatal("factory did not receive the refresh context")
 	}
 }
 
@@ -432,6 +458,9 @@ func TestScalersCache_UpdateMetricSpecForScaler(t *testing.T) {
 	if !c.UpdateMetricSpecForScaler(0, newSpecs, testCacheUID, testCacheGeneration) {
 		t.Fatal("UpdateMetricSpecForScaler should report true for a valid index")
 	}
+	if c.UpdateMetricSpecForScaler(0, cloneMetricSpecs(newSpecs), testCacheUID, testCacheGeneration) {
+		t.Fatal("UpdateMetricSpecForScaler should report false for unchanged specs")
+	}
 
 	// Mutate the caller-owned slice after storing it; the cache must keep its own deep copy.
 	newSpecs[0].External.Metric.Name = "mutated"
@@ -446,6 +475,99 @@ func TestScalersCache_UpdateMetricSpecForScaler(t *testing.T) {
 	}
 	if specs[0].External.Metric.Selector.MatchLabels["source"] != "stream" {
 		t.Fatalf("expected selector source=stream, got %q", specs[0].External.Metric.Selector.MatchLabels["source"])
+	}
+}
+
+func TestScalersCache_UpdateMetricSpecForScaler_FirstUpdateMatchesStaticSpecs(t *testing.T) {
+	scaler := newFakeScaler(nil)
+	c := newCacheWithScaler(scaler)
+	specs := scaler.GetMetricSpecForScaling(context.Background())
+	if !c.UpdateMetricSpecForScaler(0, specs, testCacheUID, testCacheGeneration) {
+		t.Fatal("the first streamed update must be applied even when it matches the static specs")
+	}
+	if c.Scalers[0].CachedMetricSpecs == nil {
+		t.Fatal("the first streamed update must override the static specs")
+	}
+	if c.UpdateMetricSpecForScaler(0, specs, testCacheUID, testCacheGeneration) {
+		t.Fatal("a repeated streamed update must be skipped")
+	}
+}
+
+func TestScalersCache_UpdateMetricSpecForScaler_ChangedSpecs(t *testing.T) {
+	specs := []v2.MetricSpec{{
+		Type: v2.ExternalMetricSourceType,
+		External: &v2.ExternalMetricSource{
+			Metric: v2.MetricIdentifier{
+				Name:     "first",
+				Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"source": "stream"}},
+			},
+			Target: v2.MetricTarget{Type: v2.AverageValueMetricType, AverageValue: resource.NewQuantity(1, resource.DecimalSI)},
+		},
+	}, {
+		Type:     v2.ExternalMetricSourceType,
+		External: &v2.ExternalMetricSource{Metric: v2.MetricIdentifier{Name: "second"}},
+	}}
+
+	t.Run("equivalent quantity", func(t *testing.T) {
+		c := newCacheWithScaler(newFakeScaler(nil))
+		if !c.UpdateMetricSpecForScaler(0, specs, testCacheUID, testCacheGeneration) {
+			t.Fatal("expected the first update to be applied")
+		}
+		equivalent := cloneMetricSpecs(specs)
+		equivalent[0].External.Target.AverageValue = resource.NewMilliQuantity(1000, resource.DecimalSI)
+		if c.UpdateMetricSpecForScaler(0, equivalent, testCacheUID, testCacheGeneration) {
+			t.Fatal("equivalent quantity representations should not apply an update")
+		}
+	})
+
+	for name, change := range map[string]func([]v2.MetricSpec) []v2.MetricSpec{
+		"name": func(s []v2.MetricSpec) []v2.MetricSpec {
+			s[0].External.Metric.Name = "changed"
+			return s
+		},
+		"selector": func(s []v2.MetricSpec) []v2.MetricSpec {
+			s[0].External.Metric.Selector.MatchLabels["source"] = "changed"
+			return s
+		},
+		"target value": func(s []v2.MetricSpec) []v2.MetricSpec {
+			s[0].External.Target.AverageValue = resource.NewQuantity(2, resource.DecimalSI)
+			return s
+		},
+		"target type": func(s []v2.MetricSpec) []v2.MetricSpec {
+			s[0].External.Target = v2.MetricTarget{Type: v2.ValueMetricType, Value: resource.NewQuantity(1, resource.DecimalSI)}
+			return s
+		},
+		"order": func(s []v2.MetricSpec) []v2.MetricSpec {
+			s[0], s[1] = s[1], s[0]
+			return s
+		},
+		"removal": func(s []v2.MetricSpec) []v2.MetricSpec { return s[:1] },
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := newCacheWithScaler(newFakeScaler(nil))
+			if !c.UpdateMetricSpecForScaler(0, specs, testCacheUID, testCacheGeneration) {
+				t.Fatal("expected the first update to be applied")
+			}
+			changed := change(cloneMetricSpecs(specs))
+			if !c.UpdateMetricSpecForScaler(0, changed, testCacheUID, testCacheGeneration) {
+				t.Fatal("expected changed specs to be applied")
+			}
+			if c.UpdateMetricSpecForScaler(0, cloneMetricSpecs(changed), testCacheUID, testCacheGeneration) {
+				t.Fatal("expected unchanged specs to be skipped")
+			}
+		})
+	}
+}
+
+func TestScalersCache_UpdateMetricSpecForScaler_Closed(t *testing.T) {
+	c := newCacheWithScaler(newFakeScaler(nil))
+	specs, err := c.GetMetricSpecForScaling(context.Background())
+	if err != nil {
+		t.Fatalf("unexpected discovery error: %v", err)
+	}
+	c.Close(context.Background())
+	if c.UpdateMetricSpecForScaler(0, specs, testCacheUID, testCacheGeneration) {
+		t.Fatal("UpdateMetricSpecForScaler should report false for a closed cache")
 	}
 }
 
@@ -638,7 +760,7 @@ func newCacheWithScalers(ss ...scalers.Scaler) *ScalersCache {
 		c.Scalers = append(c.Scalers, ScalerBuilder{
 			Scaler:       s,
 			ScalerConfig: scalersconfig.ScalerConfig{TriggerIndex: i},
-			Factory: func() (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
+			Factory: func(context.Context) (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
 				return s, &scalersconfig.ScalerConfig{TriggerIndex: i}, nil
 			},
 		})
@@ -692,11 +814,31 @@ func TestScalersCache_GetMetricSpecForScaling_IncompleteWithoutLastKnownSpecs(t 
 	c := newCacheWithScalers(healthy, flaky)
 
 	specs, err := c.GetMetricSpecForScaling(context.Background())
-	if err == nil {
-		t.Fatal("expected an error for an incomplete discovery result")
+	if !errors.Is(err, ErrIncompleteMetricSpecDiscovery) {
+		t.Fatalf("expected ErrIncompleteMetricSpecDiscovery for an incomplete discovery result, got %v", err)
 	}
 	if got := metricNames(specs); len(got) != 1 || got[0] != "fake" {
 		t.Fatalf("expected only the healthy trigger, got %v", got)
+	}
+}
+
+// The reason a scaler could not be refreshed has to reach the caller, it is what ends up
+// in the event and in the Ready condition.
+func TestScalersCache_GetMetricSpecForScaling_ReportsRefreshFailure(t *testing.T) {
+	flaky := newFlakyScaler("s0-flaky")
+	flaky.online.Store(false)
+	c := newCacheWithScalers(flaky)
+	refreshErr := errors.New("cannot resolve trigger authentication")
+	c.Scalers[0].Factory = func(context.Context) (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
+		return nil, nil, refreshErr
+	}
+
+	_, err := c.GetMetricSpecForScaling(context.Background())
+	if !errors.Is(err, ErrIncompleteMetricSpecDiscovery) {
+		t.Fatalf("expected ErrIncompleteMetricSpecDiscovery, got %v", err)
+	}
+	if !errors.Is(err, refreshErr) {
+		t.Fatalf("expected the refresh failure to be reported, got %v", err)
 	}
 }
 

@@ -25,6 +25,7 @@ import (
 
 	"github.com/expr-lang/expr/vm"
 	v2 "k8s.io/api/autoscaling/v2"
+	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/metrics/pkg/apis/external_metrics"
@@ -40,6 +41,11 @@ var log = logf.Log.WithName("scalers_cache")
 
 // ErrCacheClosed is returned by reader methods when the cache has been closed.
 var ErrCacheClosed = errors.New("scalers cache is closed")
+
+// ErrIncompleteMetricSpecDiscovery is returned when a scaler failed to report its metric
+// specs and nothing is remembered for it either, which is the state right after an
+// operator restart with an unreachable scaler.
+var ErrIncompleteMetricSpecDiscovery = errors.New("incomplete metric spec discovery")
 
 type ScalersCache struct {
 	ScaledObjectUpdateLock   sync.RWMutex // serializes updates to the ScaledObject
@@ -93,10 +99,13 @@ func (c *ScalersCache) acquireReader() (release func(), err error) {
 	}, nil
 }
 
+// ScalerFactory constructs a scaler using the context for the current invocation.
+type ScalerFactory func(ctx context.Context) (scalers.Scaler, *scalersconfig.ScalerConfig, error)
+
 type ScalerBuilder struct {
 	Scaler            scalers.Scaler
 	ScalerConfig      scalersconfig.ScalerConfig
-	Factory           func() (scalers.Scaler, *scalersconfig.ScalerConfig, error)
+	Factory           ScalerFactory
 	CachedMetricSpecs []v2.MetricSpec
 }
 
@@ -238,6 +247,7 @@ func (c *ScalersCache) GetMetricSpecForScaling(ctx context.Context) ([]v2.Metric
 
 	var spec []v2.MetricSpec
 	var failedScalers []int
+	var failures []error
 	for index := range scalerCount {
 		specs, stale, err := c.resolveMetricSpecs(ctx, index)
 		if errors.Is(err, ErrCacheClosed) {
@@ -245,6 +255,7 @@ func (c *ScalersCache) GetMetricSpecForScaling(ctx context.Context) ([]v2.Metric
 		}
 		if err != nil {
 			failedScalers = append(failedScalers, index)
+			failures = append(failures, fmt.Errorf("scaler %d: %w", index, err))
 			continue
 		}
 		if stale {
@@ -254,7 +265,7 @@ func (c *ScalersCache) GetMetricSpecForScaling(ctx context.Context) ([]v2.Metric
 	}
 
 	if len(failedScalers) > 0 {
-		return spec, fmt.Errorf("metric spec discovery failed for scaler(s) %v and no previously known metric specs are available", failedScalers)
+		return spec, fmt.Errorf("%w: discovery failed for scaler(s) %v and no previously known metric specs are available: %w", ErrIncompleteMetricSpecDiscovery, failedScalers, errors.Join(failures...))
 	}
 
 	return spec, nil
@@ -281,8 +292,10 @@ func (c *ScalersCache) resolveMetricSpecs(ctx context.Context, index int) ([]v2.
 	// no metric spec returned for a scaler -> this could signal error during connection to the scaler
 	// usually in case this is an external scaler
 	// let's try to refresh the scaler and query metrics spec again
+	var refreshErr error
 	if len(metricSpecs) < 1 {
-		ns, refreshErr := c.refreshScaler(ctx, index)
+		var ns scalers.Scaler
+		ns, refreshErr = c.refreshScaler(ctx, index)
 		if errors.Is(refreshErr, ErrCacheClosed) {
 			return nil, false, refreshErr
 		}
@@ -303,6 +316,9 @@ func (c *ScalersCache) resolveMetricSpecs(ctx context.Context, index int) ([]v2.
 		return lastKnown, true, nil
 	}
 
+	if refreshErr != nil {
+		return nil, false, fmt.Errorf("got empty metric spec, refreshing the scaler failed: %w", refreshErr)
+	}
 	return nil, false, fmt.Errorf("got empty metric spec")
 }
 
@@ -390,8 +406,8 @@ func (c *ScalersCache) GetMetricsAndActivityForScaler(ctx context.Context, index
 // The identity check and the write are performed under the same lock so the
 // validated cache cannot silently become stale between the two operations. It
 // reports whether the update was applied (false if the update carries no metric
-// specs, the cache is closed, the index is out of range, or the identity does
-// not match).
+// specs, the specs are unchanged, the cache is closed, the index is out of range,
+// or the identity does not match).
 func (c *ScalersCache) UpdateMetricSpecForScaler(index int, specs []v2.MetricSpec, uid types.UID, generation int64) bool {
 	// Empty updates are rejected so that CachedMetricSpecs is never a non-nil empty
 	// slice.
@@ -407,6 +423,10 @@ func (c *ScalersCache) UpdateMetricSpecForScaler(index int, specs []v2.MetricSpe
 	}
 
 	if c.ScaledObject == nil || c.ScaledObject.UID != uid || c.ScalableObjectGeneration != generation {
+		return false
+	}
+
+	if equality.Semantic.DeepEqual(c.Scalers[index].CachedMetricSpecs, specs) {
 		return false
 	}
 
@@ -431,7 +451,7 @@ func (c *ScalersCache) refreshScaler(ctx context.Context, index int) (scalers.Sc
 		return nil, fmt.Errorf("scaler with id %d cannot be refreshed, it has no factory", index)
 	}
 
-	newScaler, sConfig, err := oldSb.Factory()
+	newScaler, sConfig, err := oldSb.Factory(ctx)
 	if err != nil {
 		return nil, err
 	}
