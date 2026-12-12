@@ -18,9 +18,11 @@ package keda
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"reflect"
 	"sync"
+	"time"
 
 	"github.com/go-logr/logr"
 	appsv1 "k8s.io/api/apps/v1"
@@ -53,6 +55,7 @@ import (
 	"github.com/kedacore/keda/v2/pkg/k8s"
 	"github.com/kedacore/keda/v2/pkg/metricscollector"
 	"github.com/kedacore/keda/v2/pkg/scaling"
+	scalerscache "github.com/kedacore/keda/v2/pkg/scaling/cache"
 	kedastatus "github.com/kedacore/keda/v2/pkg/status"
 	"github.com/kedacore/keda/v2/pkg/util"
 )
@@ -69,6 +72,11 @@ import (
 // +kubebuilder:rbac:groups="apps",resources=deployments;replicasets;statefulsets,verbs=list;watch
 // +kubebuilder:rbac:groups="coordination.k8s.io",namespace=keda,resources=leases,verbs=get;list;watch;update;patch;create;delete
 // +kubebuilder:rbac:groups="",resources="limitranges",verbs=list;watch
+
+// incompleteDiscoveryRequeueInterval is how long a ScaledObject waits before metric spec
+// discovery is tried again. A fixed interval keeps the recovery time bounded, the
+// backoff of a failed reconcile grows to many minutes during a long outage.
+const incompleteDiscoveryRequeueInterval = 30 * time.Second
 
 // ScaledObjectReconciler reconciles a ScaledObject object
 type ScaledObjectReconciler struct {
@@ -213,8 +221,10 @@ func (r *ScaledObjectReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	if err != nil {
 		reqLogger.Error(err, msg)
 		fullErrMsg := fmt.Sprintf("%s: %s", msg, err.Error())
-		conditions.SetReadyCondition(metav1.ConditionFalse, "ScaledObjectCheckFailed", fullErrMsg)
-		conditions.SetActiveCondition(metav1.ConditionUnknown, "UnknownState", "ScaledObject check failed")
+		if !r.scaleLoopOwnsConditions(scaledObject, err) {
+			conditions.SetReadyCondition(metav1.ConditionFalse, "ScaledObjectCheckFailed", fullErrMsg)
+			conditions.SetActiveCondition(metav1.ConditionUnknown, "UnknownState", "ScaledObject check failed")
+		}
 		r.EventEmitter.Emit(scaledObject, req.Namespace, corev1.EventTypeWarning, eventingv1alpha1.ScaledObjectFailedType, eventreason.ScaledObjectCheckFailed, fullErrMsg)
 	} else {
 		wasReady := conditions.GetReadyCondition()
@@ -240,6 +250,15 @@ func (r *ScaledObjectReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		reqLogger.Error(err, "Failed to update TriggerAuthentication Status after removing a finalizer")
 	}
 
+	return reconcileResult(err)
+}
+
+// reconcileResult turns the outcome of reconcileScaledObject into the controller result.
+// The Ready condition and the event have already reported the failure at this point.
+func reconcileResult(err error) (ctrl.Result, error) {
+	if stderrors.Is(err, scalerscache.ErrIncompleteMetricSpecDiscovery) {
+		return ctrl.Result{RequeueAfter: incompleteDiscoveryRequeueInterval}, nil
+	}
 	return ctrl.Result{}, err
 }
 
@@ -316,6 +335,11 @@ func (r *ScaledObjectReconciler) reconcileScaledObject(ctx context.Context, logg
 	// Create a new HPA or update existing one according to ScaledObject
 	newHPACreated, err := r.ensureHPAForScaledObjectExists(ctx, logger, scaledObject, &gvkr)
 	if err != nil {
+		if stderrors.Is(err, scalerscache.ErrIncompleteMetricSpecDiscovery) {
+			if loopErr := r.startScaleLoopOnExistingHPA(ctx, logger, scaledObject); loopErr != nil {
+				logger.Error(loopErr, "failed to start the scale loop on the existing HPA")
+			}
+		}
 		return "failed to ensure HPA is correctly created for ScaledObject", err
 	}
 	scaleObjectSpecChanged := false
@@ -659,6 +683,47 @@ func (r *ScaledObjectReconciler) requestScaleLoop(ctx context.Context, logger lo
 	r.scaledObjectsGenerations.Store(key, scaledObject.Generation)
 
 	return nil
+}
+
+// startScaleLoopOnExistingHPA starts the scale loop for a ScaledObject whose metric spec
+// discovery is incomplete, when none is running yet and an HPA is already in place. That
+// is the state after an operator restart with an unreachable scaler: the HPA and the
+// status of the previous run are still valid, so the reachable triggers, activation and
+// push scalers must not wait for the unreachable one. A running loop is left alone, and
+// without an HPA there is nothing to scale on yet.
+func (r *ScaledObjectReconciler) startScaleLoopOnExistingHPA(ctx context.Context, logger logr.Logger, scaledObject *kedav1alpha1.ScaledObject) error {
+	key, err := cache.MetaNamespaceKeyFunc(scaledObject)
+	if err != nil {
+		logger.Error(err, "error getting key for scaledObject")
+		return err
+	}
+	if _, running := r.scaledObjectsGenerations.Load(key); running {
+		return nil
+	}
+
+	foundHpa, err := r.findHPAForScaledObject(ctx, logger, scaledObject)
+	if err != nil || foundHpa == nil {
+		return err
+	}
+
+	logger.Info("Metric spec discovery is incomplete, starting the scale loop on the existing HPA", "HPA.Namespace", foundHpa.Namespace, "HPA.Name", foundHpa.Name)
+	return r.requestScaleLoop(ctx, logger, scaledObject)
+}
+
+// scaleLoopOwnsConditions reports whether the Ready and Active conditions are left to the
+// running scale loop. With an incomplete metric spec discovery the loop keeps scaling and
+// reports the failing triggers itself on every poll. Overwriting that here makes the
+// condition flip on each poll, and every flip back to Ready triggers another reconcile.
+func (r *ScaledObjectReconciler) scaleLoopOwnsConditions(scaledObject *kedav1alpha1.ScaledObject, err error) bool {
+	if !stderrors.Is(err, scalerscache.ErrIncompleteMetricSpecDiscovery) {
+		return false
+	}
+	key, keyErr := cache.MetaNamespaceKeyFunc(scaledObject)
+	if keyErr != nil {
+		return false
+	}
+	_, running := r.scaledObjectsGenerations.Load(key)
+	return running
 }
 
 // stopScaleLoop stops ScaleLoop handler for the respective ScaledObject
