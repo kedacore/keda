@@ -18,9 +18,12 @@ package scalers
 
 import (
 	"context"
+	"errors"
 	"maps"
+	"strings"
 	"testing"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/monitor/azquery"
 	"github.com/go-logr/logr"
 	"k8s.io/utils/ptr"
 
@@ -31,6 +34,15 @@ import (
 const (
 	testAzureResourceManagerEndpoint = "testAzureResourceManagerEndpoint"
 )
+
+type mockAzureMonitorMetricsClient struct {
+	response azquery.MetricsClientQueryResourceResponse
+	err      error
+}
+
+func (m *mockAzureMonitorMetricsClient) QueryResource(context.Context, string, *azquery.MetricsClientQueryResourceOptions) (azquery.MetricsClientQueryResourceResponse, error) {
+	return m.response, m.err
+}
 
 type parseAzMonitorMetadataTestData struct {
 	metadata    map[string]string
@@ -173,5 +185,95 @@ func TestAzMonitorGetMetricSpecForScaling(t *testing.T) {
 		if metricName != testData.name {
 			t.Error("Wrong External metric source name:", metricName)
 		}
+	}
+}
+
+func TestAzureMonitorGetMetricsAndActivityResponse(t *testing.T) {
+	apiErr := errors.New("Azure Monitor request failed")
+	validMetricValue := 7.5
+	validResponse := azquery.MetricsClientQueryResourceResponse{
+		Response: azquery.Response{Value: []*azquery.Metric{{
+			TimeSeries: []*azquery.TimeSeriesElement{{
+				Data: []*azquery.MetricValue{{Average: &validMetricValue}},
+			}},
+		}}},
+	}
+
+	tests := []struct {
+		name          string
+		response      azquery.MetricsClientQueryResourceResponse
+		err           error
+		wantMetric    float64
+		wantErrorText string
+		wantError     error
+	}{
+		{
+			name:          "empty value collection",
+			response:      azquery.MetricsClientQueryResourceResponse{Response: azquery.Response{Value: []*azquery.Metric{}}},
+			wantErrorText: "expected exactly one Azure Monitor metric result, got 0",
+		},
+		{
+			name: "multiple values",
+			response: azquery.MetricsClientQueryResourceResponse{Response: azquery.Response{Value: []*azquery.Metric{
+				{}, {},
+			}}},
+			wantErrorText: "expected exactly one Azure Monitor metric result, got 2",
+		},
+		{
+			name:       "one valid value",
+			response:   validResponse,
+			wantMetric: validMetricValue,
+		},
+		{
+			name:      "API error",
+			err:       apiErr,
+			wantError: apiErr,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			scaler := &azureMonitorScaler{
+				metadata: &azureMonitorMetadata{
+					Name:            "requests",
+					ResourceURI:     "Microsoft.Insights/components/app",
+					AggregationType: azquery.AggregationTypeAverage,
+				},
+				logger: logr.Discard(),
+				client: &mockAzureMonitorMetricsClient{response: tt.response, err: tt.err},
+			}
+
+			metrics, active, err := scaler.GetMetricsAndActivity(context.Background(), "test-metric")
+			if tt.wantErrorText != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErrorText) {
+					t.Fatalf("expected error containing %q, got %v", tt.wantErrorText, err)
+				}
+				if len(metrics) != 0 || active {
+					t.Fatalf("expected no metrics and inactive result on error, got metrics=%v active=%t", metrics, active)
+				}
+				return
+			}
+			if tt.wantError != nil {
+				if !errors.Is(err, tt.wantError) {
+					t.Fatalf("expected API error %v, got %v", tt.wantError, err)
+				}
+				if len(metrics) != 0 || active {
+					t.Fatalf("expected no metrics and inactive result on error, got metrics=%v active=%t", metrics, active)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !active {
+				t.Fatal("expected scaler to be active for a positive metric")
+			}
+			if len(metrics) != 1 {
+				t.Fatalf("expected one metric, got %d", len(metrics))
+			}
+			if got := metrics[0].Value.AsApproximateFloat64(); got != tt.wantMetric {
+				t.Errorf("metric value = %v, want %v", got, tt.wantMetric)
+			}
+		})
 	}
 }
