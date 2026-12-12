@@ -52,6 +52,7 @@ type metricsAPIScalerMetadata struct {
 	ValueLocation                     string          `keda:"name=valueLocation,order=triggerMetadata"`
 	UnsafeSsl                         bool            `keda:"name=unsafeSsl,order=triggerMetadata,default=false"`
 	AggregateFromKubeServiceEndpoints bool            `keda:"name=aggregateFromKubeServiceEndpoints,order=triggerMetadata,default=false"`
+	IncludeUnreadyEndpoints           bool            `keda:"name=includeUnreadyEndpoints,order=triggerMetadata,default=false"`
 	AggregationType                   AggregationType `keda:"name=aggregationType,order=triggerMetadata,default=average,enum=average;sum;max;min"`
 	Timeout                           time.Duration   `keda:"name=timeout, order=triggerMetadata, optional"`
 	ZeroOnNoReadyEndpoints            bool            `keda:"name=zeroOnNoReadyEndpoints,order=triggerMetadata,default=false"`
@@ -65,6 +66,9 @@ type metricsAPIScalerMetadata struct {
 func (m *metricsAPIScalerMetadata) Validate() error {
 	if m.ZeroOnNoReadyEndpoints && !m.AggregateFromKubeServiceEndpoints {
 		return fmt.Errorf("zeroOnNoReadyEndpoints requires aggregateFromKubeServiceEndpoints to be true")
+	}
+	if m.IncludeUnreadyEndpoints && !m.AggregateFromKubeServiceEndpoints {
+		return fmt.Errorf("includeUnreadyEndpoints requires aggregateFromKubeServiceEndpoints to be true")
 	}
 
 	return m.MetricsAPIAuth.ValidateAllowed(
@@ -382,9 +386,13 @@ func (s *metricsAPIScaler) getEndpointsUrlsFromServiceURL(ctx context.Context, s
 			continue
 		}
 		for _, eps := range endpointSlice.Endpoints {
-			// as suggested in https://github.com/kedacore/keda/pull/6565#discussion_r2395073047, make sure we take endpoint into account
-			// only when it's ready
-			if eps.Conditions.Ready != nil && !*eps.Conditions.Ready {
+			// Opting in includes unready endpoints, but never terminating endpoints.
+			// Otherwise, skip endpoints explicitly marked unready.
+			if s.metadata.IncludeUnreadyEndpoints {
+				if eps.Conditions.Terminating != nil && *eps.Conditions.Terminating {
+					continue
+				}
+			} else if eps.Conditions.Ready != nil && !*eps.Conditions.Ready {
 				continue
 			}
 			for _, address := range eps.Addresses {
@@ -436,7 +444,7 @@ func (s *metricsAPIScaler) getMetricValue(ctx context.Context) (float64, error) 
 		}
 		if len(endpointsUrls) == 0 {
 			if s.metadata.ZeroOnNoReadyEndpoints {
-				s.logger.V(1).Info("no ready endpoints found; returning 0 because zeroOnNoReadyEndpoints is enabled")
+				s.logger.V(1).Info("no eligible endpoints found; returning 0 because zeroOnNoReadyEndpoints is enabled")
 				return 0, nil
 			}
 			return 0, fmt.Errorf("no endpoints URLs were given for the service name")
