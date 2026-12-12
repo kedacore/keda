@@ -10,7 +10,7 @@ Follow the [Zero-spam & PR authorization policy](CONTRIBUTING.md#zero-spam--pr-a
 
 ## Issue comments
 
-- If the reporter or anyone else has already said they want to contribute the fix, or the issue is assigned to someone else, the issue is taken. Do not comment on it and do not start work.
+- If the reporter or anyone else has already said they want to contribute the fix, or the issue is assigned to someone else, the issue is taken. Do not comment on it and do not start work. This does not apply when the user you work for is the reporter and the issue is assigned to that user.
 
 ## Pull request rules
 
