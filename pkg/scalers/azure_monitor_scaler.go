@@ -165,7 +165,11 @@ type azureMonitorScaler struct {
 	metricType v2.MetricTargetType
 	metadata   *azureMonitorMetadata
 	logger     logr.Logger
-	client     *azquery.MetricsClient
+	client     azureMonitorMetricsClient
+}
+
+type azureMonitorMetricsClient interface {
+	QueryResource(context.Context, string, *azquery.MetricsClientQueryResourceOptions) (azquery.MetricsClientQueryResourceResponse, error)
 }
 
 // NewAzureMonitorScaler creates a new AzureMonitorScaler
@@ -283,13 +287,14 @@ func (s *azureMonitorScaler) requestMetric(ctx context.Context) (float64, error)
 	opts.Timespan = timespan
 	opts.Aggregation = append(opts.Aggregation, &s.metadata.AggregationType)
 	response, err := s.client.QueryResource(ctx, s.metadata.MetricResourceURI(), opts)
-	if err != nil || len(response.Value) != 1 {
+	if err != nil {
 		s.logger.Error(err, "error getting azure monitor metric")
 		return -1, err
 	}
 
-	if len(response.Value) == 0 {
-		err := fmt.Errorf("got an empty response for metric %s/%s and aggregate type %s", "azMetricRequest.ResourceProviderNamespace", "azMetricRequest.MetricName", "azMetricRequest.Aggregation")
+	if len(response.Value) != 1 {
+		err := fmt.Errorf("expected exactly one Azure Monitor metric result, got %d", len(response.Value))
+		s.logger.Error(err, "error getting azure monitor metric")
 		return -1, err
 	}
 
