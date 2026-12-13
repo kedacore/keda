@@ -24,6 +24,7 @@ import (
 	"strings"
 
 	grpcprom "github.com/grpc-ecosystem/go-grpc-middleware/providers/prometheus"
+	"github.com/grpc-ecosystem/go-grpc-middleware/v2/interceptors"
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"go.uber.org/atomic"
 	codepb "google.golang.org/genproto/googleapis/rpc/code"
@@ -53,8 +54,14 @@ func GRPCClientDialOptions() []grpc.DialOption {
 	if promClientMetrics != nil {
 		labelsOption := grpcprom.WithLabelsFromContext(grpcPromLabelsFromContext)
 		options = append(options,
-			grpc.WithChainUnaryInterceptor(promClientMetrics.UnaryClientInterceptor(labelsOption)),
-			grpc.WithChainStreamInterceptor(promClientMetrics.StreamClientInterceptor(labelsOption)),
+			grpc.WithChainUnaryInterceptor(
+				promClientMetrics.counters.UnaryClientInterceptor(labelsOption),
+				interceptors.UnaryClientInterceptor(promClientMetrics),
+			),
+			grpc.WithChainStreamInterceptor(
+				promClientMetrics.counters.StreamClientInterceptor(labelsOption),
+				interceptors.StreamClientInterceptor(promClientMetrics),
+			),
 		)
 	}
 	if otelClientHandler != nil {

@@ -630,17 +630,14 @@ func (o *OtelMetrics) RecordHTTPClientRequest(durationSeconds float64, statusCod
 	}
 }
 
-func (o *OtelMetrics) grpcClientAttributes(labels scalerRequestLabels) []attribute.KeyValue {
-	attrs := []attribute.KeyValue{attribute.Key("scaler").String(labels.scaler)}
-	if o.enableHighCardinalityLabels {
-		attrs = append(attrs,
-			attribute.Key("namespace").String(labels.namespace),
-			attribute.Key("scaled_resource").String(labels.scaledResource),
-			attribute.Key("trigger_name").String(labels.triggerName),
-			attribute.Key("metric_name").String(labels.metricName),
-		)
+func grpcClientAttributes(labels scalerRequestLabels) []attribute.KeyValue {
+	return []attribute.KeyValue{
+		attribute.String("scaler", labels.scaler),
+		attribute.String("namespace", labels.namespace),
+		attribute.String("scaled_resource", labels.scaledResource),
+		attribute.String("trigger_name", labels.triggerName),
+		attribute.String("metric_name", labels.metricName),
 	}
-	return attrs
 }
 
 func (o *OtelMetrics) grpcClientAttributesFromContext(ctx context.Context) []attribute.KeyValue {
@@ -648,12 +645,15 @@ func (o *OtelMetrics) grpcClientAttributesFromContext(ctx context.Context) []att
 	if !ok {
 		return nil
 	}
-	return o.grpcClientAttributes(labels)
+	if !o.enableHighCardinalityLabels {
+		return []attribute.KeyValue{attribute.String("scaler", labels.scaler)}
+	}
+	return grpcClientAttributes(labels)
 }
 
 // RecordGRPCClientCall records a completed outbound external scaler gRPC call.
 func (o *OtelMetrics) RecordGRPCClientCall(ctx context.Context, statusCode, grpcMethod string, labels scalerRequestLabels) {
-	attrs := append(o.grpcClientAttributes(labels),
+	attrs := append(grpcClientAttributes(labels),
 		semconv.RPCSystemNameGRPC,
 		semconv.RPCMethod(grpcMethod),
 		semconv.RPCResponseStatusCode(statusCode),
@@ -663,7 +663,7 @@ func (o *OtelMetrics) RecordGRPCClientCall(ctx context.Context, statusCode, grpc
 
 // RecordGRPCClientStreamMessage records a successfully sent or received external scaler stream message.
 func (o *OtelMetrics) RecordGRPCClientStreamMessage(ctx context.Context, messageType, grpcMethod string, labels scalerRequestLabels) {
-	attrs := append(o.grpcClientAttributes(labels),
+	attrs := append(grpcClientAttributes(labels),
 		semconv.RPCSystemNameGRPC,
 		semconv.RPCMethod(grpcMethod),
 		attribute.Key("rpc.message.type").String(messageType),

@@ -37,7 +37,7 @@ const (
 var (
 	collectors        []MetricsCollector
 	promServerMetrics *grpcprom.ServerMetrics
-	promClientMetrics *grpcprom.ClientMetrics
+	promClientMetrics *promGRPCClientMetrics
 	otelClientHandler stats.Handler
 	newOtelMetrics    = NewOtelMetrics
 )

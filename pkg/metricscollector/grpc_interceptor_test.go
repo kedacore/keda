@@ -19,10 +19,12 @@ package metricscollector
 import (
 	"context"
 	"io"
+	"maps"
+	"net"
+	"strconv"
 	"testing"
 	"time"
 
-	grpcprom "github.com/grpc-ecosystem/go-grpc-middleware/providers/prometheus"
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
@@ -31,11 +33,13 @@ import (
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/stats"
 	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/test/bufconn"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/kedacore/keda/v2/pkg/scalers/externalscaler"
 	"github.com/kedacore/keda/v2/pkg/scalers/scalersconfig"
 )
 
@@ -44,18 +48,17 @@ const (
 	testGRPCMethod     = "externalscaler.ExternalScaler/GetMetrics"
 )
 
-type testGRPCClientStream struct {
-	ctx       context.Context
-	sendError error
-	recvError error
+type testExternalScalerServer struct {
+	externalscaler.UnimplementedExternalScalerServer
 }
 
-func (s *testGRPCClientStream) Header() (metadata.MD, error) { return nil, nil }
-func (s *testGRPCClientStream) Trailer() metadata.MD         { return nil }
-func (s *testGRPCClientStream) CloseSend() error             { return nil }
-func (s *testGRPCClientStream) Context() context.Context     { return s.ctx }
-func (s *testGRPCClientStream) SendMsg(any) error            { return s.sendError }
-func (s *testGRPCClientStream) RecvMsg(any) error            { return s.recvError }
+func (testExternalScalerServer) GetMetrics(context.Context, *externalscaler.GetMetricsRequest) (*externalscaler.GetMetricsResponse, error) {
+	return nil, status.Error(codes.Unavailable, "unavailable")
+}
+
+func (testExternalScalerServer) StreamIsActive(_ *externalscaler.ScaledObjectRef, stream grpc.ServerStreamingServer[externalscaler.IsActiveResponse]) error {
+	return stream.Send(&externalscaler.IsActiveResponse{Result: true})
+}
 
 func testGRPCRequestContext(ctx context.Context, suffix string) context.Context {
 	return BuildScalerRequestCtx(ctx, scalersconfig.ScalerConfig{
@@ -66,121 +69,91 @@ func testGRPCRequestContext(ctx context.Context, suffix string) context.Context 
 	}, "metric-"+suffix)
 }
 
-func newTestPromClientMetrics(t *testing.T, enableHighCardinalityLabels bool) (*grpcprom.ClientMetrics, *prometheus.Registry) {
-	t.Helper()
-	previousRegistry := ctrlmetrics.Registry
-	registry := prometheus.NewRegistry()
-	ctrlmetrics.Registry = registry
-	t.Cleanup(func() {
-		ctrlmetrics.Registry = previousRegistry
-	})
-	return newPromClientMetrics(enableHighCardinalityLabels), registry
-}
+func TestPromGRPCClientMetrics(t *testing.T) {
+	for _, enableHighCardinalityLabels := range []bool{false, true} {
+		t.Run("high-cardinality="+strconv.FormatBool(enableHighCardinalityLabels), func(t *testing.T) {
+			previousRegistry, previousClientMetrics := ctrlmetrics.Registry, promClientMetrics
+			registry := prometheus.NewRegistry()
+			ctrlmetrics.Registry = registry
+			promClientMetrics = newPromClientMetrics(enableHighCardinalityLabels)
+			t.Cleanup(func() {
+				ctrlmetrics.Registry, promClientMetrics = previousRegistry, previousClientMetrics
+			})
 
-func TestPromGRPCUnaryClientMetrics(t *testing.T) {
-	clientMetrics, registry := newTestPromClientMetrics(t, true)
-	ctx := testGRPCRequestContext(t.Context(), "unary")
-	wantErr := status.Error(codes.Unavailable, "unavailable")
-	err := clientMetrics.UnaryClientInterceptor(grpcprom.WithLabelsFromContext(grpcPromLabelsFromContext))(
-		ctx,
-		testGRPCFullMethod,
-		nil,
-		nil,
-		nil,
-		func(context.Context, string, any, any, *grpc.ClientConn, ...grpc.CallOption) error {
-			return wantErr
-		},
-	)
-	assert.ErrorIs(t, err, wantErr)
+			listener := bufconn.Listen(1024 * 1024)
+			server := grpc.NewServer()
+			externalscaler.RegisterExternalScalerServer(server, testExternalScalerServer{})
+			go func() { _ = server.Serve(listener) }()
+			t.Cleanup(server.Stop)
 
-	families, err := registry.Gather()
-	require.NoError(t, err)
-	labels := map[string]string{
-		"grpc_type":       "unary",
-		"grpc_service":    "externalscaler.ExternalScaler",
-		"grpc_method":     "GetMetrics",
-		"grpc_code":       codes.Unavailable.String(),
-		"scaler":          "external-unary",
-		"namespace":       "namespace-unary",
-		"scaled_resource": "resource-unary",
-		"trigger_name":    "trigger-unary",
-		"metric_name":     "metric-unary",
+			conn, err := grpc.NewClient("passthrough:///external-scaler", append(GRPCClientDialOptions(),
+				grpc.WithTransportCredentials(insecure.NewCredentials()),
+				grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+					return listener.DialContext(ctx)
+				}),
+			)...)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, conn.Close()) })
+
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			client := externalscaler.NewExternalScalerClient(conn)
+			_, err = client.GetMetrics(testGRPCRequestContext(ctx, "unary"), &externalscaler.GetMetricsRequest{})
+			require.Equal(t, codes.Unavailable, status.Code(err))
+			stream, err := client.StreamIsActive(testGRPCRequestContext(ctx, "stream"), &externalscaler.ScaledObjectRef{})
+			require.NoError(t, err)
+			_, err = stream.Recv()
+			require.NoError(t, err)
+			_, err = stream.Recv()
+			require.ErrorIs(t, err, io.EOF)
+
+			families, err := registry.Gather()
+			require.NoError(t, err)
+			for _, rpc := range []struct {
+				suffix, method, kind string
+				code                 codes.Code
+			}{
+				{"unary", "GetMetrics", "unary", codes.Unavailable},
+				{"stream", "StreamIsActive", "server_stream", codes.OK},
+			} {
+				histogramLabels := map[string]string{
+					"grpc_type":    rpc.kind,
+					"grpc_service": "externalscaler.ExternalScaler",
+					"grpc_method":  rpc.method,
+					"scaler":       "external-" + rpc.suffix,
+				}
+				resourceLabels := map[string]string{
+					"namespace":       "namespace-" + rpc.suffix,
+					"scaled_resource": "resource-" + rpc.suffix,
+					"trigger_name":    "trigger-" + rpc.suffix,
+					"metric_name":     "metric-" + rpc.suffix,
+				}
+				counterLabels := maps.Clone(histogramLabels)
+				maps.Copy(counterLabels, resourceLabels)
+				counters := []string{"keda_grpc_client_started_total"}
+				if rpc.suffix == "stream" {
+					counters = append(counters, "keda_grpc_client_msg_sent_total", "keda_grpc_client_msg_received_total")
+				}
+				for _, name := range counters {
+					metric := findPromMetric(families, name, counterLabels)
+					require.NotNil(t, metric, "%s: %s", rpc.method, name)
+					assert.EqualValues(t, 1, metric.GetCounter().GetValue())
+				}
+				counterLabels["grpc_code"] = rpc.code.String()
+				handled := findPromMetric(families, "keda_grpc_client_handled_total", counterLabels)
+				require.NotNil(t, handled, rpc.method)
+				assert.EqualValues(t, 1, handled.GetCounter().GetValue())
+
+				if enableHighCardinalityLabels {
+					maps.Copy(histogramLabels, resourceLabels)
+				}
+				duration := findPromMetric(families, "keda_grpc_client_handling_seconds", histogramLabels)
+				require.NotNil(t, duration, rpc.method)
+				assert.Len(t, duration.GetLabel(), len(histogramLabels))
+				assert.EqualValues(t, 1, duration.GetHistogram().GetSampleCount())
+			}
+		})
 	}
-	handled := findPromMetric(families, "keda_grpc_client_handled_total", labels)
-	require.NotNil(t, handled)
-	assert.EqualValues(t, 1, handled.GetCounter().GetValue())
-
-	delete(labels, "grpc_code")
-	duration := findPromMetric(families, "keda_grpc_client_handling_seconds", labels)
-	require.NotNil(t, duration)
-	assert.EqualValues(t, 1, duration.GetHistogram().GetSampleCount())
-}
-
-func TestPromGRPCClientMetricsLimitContextLabels(t *testing.T) {
-	clientMetrics, registry := newTestPromClientMetrics(t, false)
-	ctx := testGRPCRequestContext(t.Context(), "low-cardinality")
-	require.NoError(t, clientMetrics.UnaryClientInterceptor(grpcprom.WithLabelsFromContext(grpcPromLabelsFromContext))(
-		ctx,
-		testGRPCFullMethod,
-		nil,
-		nil,
-		nil,
-		func(context.Context, string, any, any, *grpc.ClientConn, ...grpc.CallOption) error {
-			return nil
-		},
-	))
-
-	families, err := registry.Gather()
-	require.NoError(t, err)
-	metric := findPromMetric(families, "keda_grpc_client_handled_total", map[string]string{
-		"grpc_method": "GetMetrics",
-		"grpc_code":   codes.OK.String(),
-		"scaler":      "external-low-cardinality",
-	})
-	require.NotNil(t, metric)
-	for _, name := range []string{"namespace", "scaled_resource", "trigger_name", "metric_name"} {
-		assert.Empty(t, prometheusLabelValue(metric, name), "label %s should be omitted", name)
-	}
-}
-
-func TestPromGRPCStreamClientMetrics(t *testing.T) {
-	clientMetrics, registry := newTestPromClientMetrics(t, true)
-	ctx := testGRPCRequestContext(t.Context(), "stream")
-	baseStream := &testGRPCClientStream{ctx: ctx}
-	stream, err := clientMetrics.StreamClientInterceptor(grpcprom.WithLabelsFromContext(grpcPromLabelsFromContext))(
-		ctx,
-		&grpc.StreamDesc{ServerStreams: true},
-		nil,
-		"/externalscaler.ExternalScaler/StreamIsActive",
-		func(context.Context, *grpc.StreamDesc, *grpc.ClientConn, string, ...grpc.CallOption) (grpc.ClientStream, error) {
-			return baseStream, nil
-		},
-	)
-	require.NoError(t, err)
-	require.NoError(t, stream.SendMsg(struct{}{}))
-	require.NoError(t, stream.RecvMsg(&struct{}{}))
-	baseStream.recvError = io.EOF
-	assert.ErrorIs(t, stream.RecvMsg(&struct{}{}), io.EOF)
-
-	families, err := registry.Gather()
-	require.NoError(t, err)
-	labels := map[string]string{
-		"grpc_type":       "server_stream",
-		"grpc_service":    "externalscaler.ExternalScaler",
-		"grpc_method":     "StreamIsActive",
-		"scaler":          "external-stream",
-		"namespace":       "namespace-stream",
-		"scaled_resource": "resource-stream",
-		"trigger_name":    "trigger-stream",
-		"metric_name":     "metric-stream",
-	}
-	sent := findPromMetric(families, "keda_grpc_client_msg_sent_total", labels)
-	require.NotNil(t, sent)
-	assert.EqualValues(t, 1, sent.GetCounter().GetValue())
-	received := findPromMetric(families, "keda_grpc_client_msg_received_total", labels)
-	require.NotNil(t, received)
-	// The upstream interceptor only counts successfully received messages, not the final EOF.
-	assert.EqualValues(t, 1, received.GetCounter().GetValue())
 }
 
 func TestOtelGRPCStreamClientMetrics(t *testing.T) {
@@ -280,33 +253,55 @@ func TestOtelGRPCUnaryStatusConsistency(t *testing.T) {
 	}
 }
 
-func TestOtelGRPCClientMetricsLimitContextAttributes(t *testing.T) {
+func TestOtelGRPCClientMetricsLimitHistogramAttributes(t *testing.T) {
 	resetTestOtel(false)
 	handler := newOtelGRPCClientHandler(testOtel)
 	ctx := testGRPCRequestContext(t.Context(), "low-cardinality")
-	ctx = handler.TagRPC(ctx, &stats.RPCTagInfo{FullMethodName: testGRPCFullMethod})
+	ctx = handler.TagRPC(ctx, &stats.RPCTagInfo{FullMethodName: "/externalscaler.ExternalScaler/StreamIsActive"})
 	now := time.Now()
-	handler.HandleRPC(ctx, &stats.Begin{Client: true, BeginTime: now})
+	handler.HandleRPC(ctx, &stats.Begin{Client: true, BeginTime: now, IsServerStream: true})
+	handler.HandleRPC(ctx, &stats.OutPayload{Client: true})
+	handler.HandleRPC(ctx, &stats.InPayload{Client: true})
 	handler.HandleRPC(ctx, &stats.End{Client: true, BeginTime: now, EndTime: now})
 
-	got := metricdata.ResourceMetrics{}
-	require.NoError(t, testReader.Collect(context.Background(), &got))
-	callCount := findOtelMetric(got, "keda.rpc.client.call.count")
-	require.NotNil(t, callCount)
-	point := callCount.Data.(metricdata.Sum[int64]).DataPoints[0]
-	for _, key := range []string{"namespace", "scaled_resource", "trigger_name", "metric_name"} {
-		_, ok := point.Attributes.Value(attribute.Key(key))
-		assert.False(t, ok, "attribute %s should be omitted", key)
+	var got metricdata.ResourceMetrics
+	require.NoError(t, testReader.Collect(t.Context(), &got))
+	resourceAttributes := map[string]string{
+		"namespace":       "namespace-low-cardinality",
+		"scaled_resource": "resource-low-cardinality",
+		"trigger_name":    "trigger-low-cardinality",
+		"metric_name":     "metric-low-cardinality",
 	}
-	assertOtelStringAttribute(t, point.Attributes, "scaler", "external-low-cardinality")
+	for _, counter := range []struct {
+		name   string
+		points int
+	}{
+		{"keda.rpc.client.call.count", 1},
+		{"keda.rpc.client.stream.message.count", 2},
+	} {
+		metric := findOtelMetric(got, counter.name)
+		require.NotNil(t, metric, counter.name)
+		points := metric.Data.(metricdata.Sum[int64]).DataPoints
+		require.Len(t, points, counter.points)
+		for _, point := range points {
+			assert.Equal(t, int64(1), point.Value)
+			assertOtelStringAttribute(t, point.Attributes, "scaler", "external-low-cardinality")
+			for key, value := range resourceAttributes {
+				assertOtelStringAttribute(t, point.Attributes, key, value)
+			}
+		}
+	}
+
 	duration := findOtelMetric(got, "keda.rpc.client.call.duration")
 	require.NotNil(t, duration)
-	durationPoint := duration.Data.(metricdata.Histogram[float64]).DataPoints[0]
-	for _, key := range []string{"namespace", "scaled_resource", "trigger_name", "metric_name"} {
-		_, ok := durationPoint.Attributes.Value(attribute.Key(key))
+	durationPoints := duration.Data.(metricdata.Histogram[float64]).DataPoints
+	require.Len(t, durationPoints, 1)
+	assert.Equal(t, uint64(1), durationPoints[0].Count)
+	for key := range resourceAttributes {
+		_, ok := durationPoints[0].Attributes.Value(attribute.Key(key))
 		assert.False(t, ok, "duration attribute %s should be omitted", key)
 	}
-	assertOtelStringAttribute(t, durationPoint.Attributes, "scaler", "external-low-cardinality")
+	assertOtelStringAttribute(t, durationPoints[0].Attributes, "scaler", "external-low-cardinality")
 }
 
 func TestGRPCStatusCode(t *testing.T) {
