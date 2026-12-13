@@ -293,7 +293,7 @@ func (s *azureMonitorScaler) requestMetric(ctx context.Context) (float64, error)
 	}
 
 	if len(response.Value) != 1 {
-		err := fmt.Errorf("expected exactly one Azure Monitor metric result, got %d", len(response.Value))
+		err := fmt.Errorf("expected exactly one Azure Monitor metric result for metric %s, got %d", s.metadata.Name, len(response.Value))
 		s.logger.Error(err, "error getting azure monitor metric")
 		return -1, err
 	}
