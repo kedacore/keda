@@ -210,14 +210,14 @@ func TestAzureMonitorGetMetricsAndActivityResponse(t *testing.T) {
 		{
 			name:          "empty value collection",
 			response:      azquery.MetricsClientQueryResourceResponse{Response: azquery.Response{Value: []*azquery.Metric{}}},
-			wantErrorText: "expected exactly one Azure Monitor metric result, got 0",
+			wantErrorText: "expected exactly one Azure Monitor metric result for metric requests, got 0",
 		},
 		{
 			name: "multiple values",
 			response: azquery.MetricsClientQueryResourceResponse{Response: azquery.Response{Value: []*azquery.Metric{
 				{}, {},
 			}}},
-			wantErrorText: "expected exactly one Azure Monitor metric result, got 2",
+			wantErrorText: "expected exactly one Azure Monitor metric result for metric requests, got 2",
 		},
 		{
 			name:       "one valid value",
