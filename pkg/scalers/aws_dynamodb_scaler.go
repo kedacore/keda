@@ -321,5 +321,5 @@ func attributeValueFromInterface(value any) (types.AttributeValue, error) {
 	default:
 		return nil, fmt.Errorf("unsupported data type for attribute value")
 	}
-	return nil, nil
+	return nil, ErrAwsDynamoInvalidExpressionAttributeValues
 }

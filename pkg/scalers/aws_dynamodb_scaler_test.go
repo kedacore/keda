@@ -229,6 +229,19 @@ var dynamoTestCases = []parseDynamoDBMetadataTestData{
 		expectedError: ErrAwsDynamoInvalidExpressionAttributeValues,
 	},
 	{
+		name: "expressionAttributeValues type object is empty",
+		metadata: map[string]string{
+			"tableName":                 "test",
+			"awsRegion":                 "eu-west-1",
+			"keyConditionExpression":    "#yr = :yyyy",
+			"expressionAttributeNames":  "{ \"#yr\" : \"year\" }",
+			"expressionAttributeValues": "{\":x\": {}}",
+			"targetValue":               "3",
+		},
+		authParams:    map[string]string{},
+		expectedError: ErrAwsDynamoInvalidExpressionAttributeValues,
+	},
+	{
 		name: "expressionAttributeValues map value is not a map",
 		metadata: map[string]string{
 			"tableName":                 "test",
