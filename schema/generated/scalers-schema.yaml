@@ -2595,6 +2595,10 @@ scalers:
           type: string
           default: "false"
           metadataVariableReadable: true
+        - name: onlyReadyPods
+          type: string
+          default: "false"
+          metadataVariableReadable: true
     - type: liiklus
       parameters:
         - name: lagThreshold
@@ -3114,6 +3118,13 @@ scalers:
         - name: activationLagThreshold
           type: string
           default: "0"
+          metadataVariableReadable: true
+        - name: lagStrategy
+          type: string
+          default: all
+          allowedValue:
+            - all
+            - pending
           metadataVariableReadable: true
         - name: useHttps
           type: string

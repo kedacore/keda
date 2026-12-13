@@ -27,6 +27,7 @@ import (
 	v2 "k8s.io/api/autoscaling/v2"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/api/validate/content"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
@@ -330,6 +331,86 @@ var _ = It("should validate the so creation when there is another unmanaged hpa 
 	Eventually(func() error {
 		return k8sClient.Create(context.Background(), so)
 	}).ShouldNot(HaveOccurred())
+})
+
+var _ = It("shouldn't validate the so creation when the configured hpa name belongs to an unmanaged hpa for another workload", func() {
+
+	hpaName := "test-foreign-hpa-other-workload"
+	namespaceName := "foreign-hpa-other-workload"
+	namespace := createNamespace(namespaceName)
+	hpa := createHpa(hpaName, namespaceName, "other-workload", "apps/v1", "Deployment", nil)
+	so := createScaledObject(soName, namespaceName, workloadName, "apps/v1", "Deployment", false, map[string]string{}, hpaName)
+
+	err := k8sClient.Create(context.Background(), namespace)
+	Expect(err).ToNot(HaveOccurred())
+
+	err = k8sClient.Create(context.Background(), hpa)
+	Expect(err).ToNot(HaveOccurred())
+	waitForHpaInWebhookCache(hpa)
+
+	Eventually(func() error {
+		return k8sClient.Create(context.Background(), so)
+	}).Should(MatchError(ContainSubstring("is not managed by the ScaledObject")))
+})
+
+var _ = It("shouldn't validate the so creation when the configured hpa name belongs to an hpa owned by another so", func() {
+
+	hpaName := "test-foreign-hpa-owned-by-other-so"
+	namespaceName := "foreign-hpa-owned-by-other-so"
+	namespace := createNamespace(namespaceName)
+	owner := createScaledObject("other-so", namespaceName, "other-workload", "apps/v1", "Deployment", false, map[string]string{}, hpaName)
+	hpa := createHpa(hpaName, namespaceName, "other-workload", "apps/v1", "Deployment", owner)
+	so := createScaledObject(soName, namespaceName, workloadName, "apps/v1", "Deployment", false, map[string]string{}, hpaName)
+
+	err := k8sClient.Create(context.Background(), namespace)
+	Expect(err).ToNot(HaveOccurred())
+
+	err = k8sClient.Create(context.Background(), hpa)
+	Expect(err).ToNot(HaveOccurred())
+	waitForHpaInWebhookCache(hpa)
+
+	Eventually(func() error {
+		return k8sClient.Create(context.Background(), so)
+	}).Should(MatchError(ContainSubstring("the HPA '" + hpaName + "' is already managed by the ScaledObject 'other-so'")))
+})
+
+var _ = It("shouldn't validate the so creation when transfer-hpa-ownership names an unmanaged hpa for another workload", func() {
+
+	hpaName := "test-foreign-hpa-other-workload-transfer"
+	namespaceName := "foreign-hpa-other-workload-transfer"
+	namespace := createNamespace(namespaceName)
+	hpa := createHpa(hpaName, namespaceName, "other-workload", "apps/v1", "Deployment", nil)
+	so := createScaledObject(soName, namespaceName, workloadName, "apps/v1", "Deployment", false, map[string]string{ScaledObjectTransferHpaOwnershipAnnotation: "true"}, hpaName)
+
+	err := k8sClient.Create(context.Background(), namespace)
+	Expect(err).ToNot(HaveOccurred())
+
+	err = k8sClient.Create(context.Background(), hpa)
+	Expect(err).ToNot(HaveOccurred())
+	waitForHpaInWebhookCache(hpa)
+
+	Eventually(func() error {
+		return k8sClient.Create(context.Background(), so)
+	}).Should(MatchError(ContainSubstring("is not managed by the ScaledObject")))
+})
+
+var _ = It("shouldn't validate the so creation when the default hpa name belongs to an unmanaged hpa for another workload", func() {
+
+	namespaceName := "foreign-hpa-default-name"
+	namespace := createNamespace(namespaceName)
+	hpa := createHpa("keda-hpa-"+soName, namespaceName, "other-workload", "apps/v1", "Deployment", nil)
+	so := createScaledObject(soName, namespaceName, workloadName, "apps/v1", "Deployment", false, map[string]string{}, "")
+
+	err := k8sClient.Create(context.Background(), namespace)
+	Expect(err).ToNot(HaveOccurred())
+
+	err = k8sClient.Create(context.Background(), hpa)
+	Expect(err).ToNot(HaveOccurred())
+	waitForHpaInWebhookCache(hpa)
+
+	Eventually(func() error {
+		return k8sClient.Create(context.Background(), so)
+	}).Should(MatchError(ContainSubstring("is not managed by the ScaledObject")))
 })
 
 var _ = It("shouldn't validate the so creation when there is another unmanaged hpa and so has transfer-hpa-ownership activated but no name specified", func() {
@@ -946,29 +1027,14 @@ var _ = It("should validate the so creation when the name is at the label value 
 	}).ShouldNot(HaveOccurred())
 })
 
-var _ = It("shouldn't validate the so creation when no custom HPA name is set and the generated HPA name would exceed the label value limit", func() {
+// Regression test for https://github.com/kedacore/keda/issues/8456
+var _ = It("should validate the so creation when no custom HPA name is set and the generated HPA name exceeds the label value limit", func() {
 
-	namespaceName := "so-generated-hpa-too-long"
+	namespaceName := "so-generated-hpa-over-label-limit"
 	namespace := createNamespace(namespaceName)
-	// 55 chars: keda-hpa- prefix (9) + 55 = 64, overflows
+	// 55 chars: keda-hpa- prefix (9) + 55 = 64, longer than a label value but a valid HPA name
 	longName := strings.Repeat("a", maxK8sLabelValueLength-len("keda-hpa-")+1)
 	so := createScaledObject(longName, namespaceName, workloadName, "apps/v1", "Deployment", false, map[string]string{}, "")
-
-	err := k8sClient.Create(context.Background(), namespace)
-	Expect(err).ToNot(HaveOccurred())
-
-	Eventually(func() error {
-		return k8sClient.Create(context.Background(), so)
-	}).Should(HaveOccurred())
-})
-
-var _ = It("should validate the so creation when no custom HPA name is set and the generated HPA name fits within the label value limit", func() {
-
-	namespaceName := "so-generated-hpa-max"
-	namespace := createNamespace(namespaceName)
-	// 54 chars: keda-hpa- prefix (9) + 54 = 63, fits
-	maxName := strings.Repeat("a", maxK8sLabelValueLength-len("keda-hpa-"))
-	so := createScaledObject(maxName, namespaceName, workloadName, "apps/v1", "Deployment", false, map[string]string{}, "")
 
 	err := k8sClient.Create(context.Background(), namespace)
 	Expect(err).ToNot(HaveOccurred())
@@ -978,11 +1044,33 @@ var _ = It("should validate the so creation when no custom HPA name is set and t
 	}).ShouldNot(HaveOccurred())
 })
 
-var _ = It("shouldn't validate the so update when removing the custom HPA name would make the generated HPA name exceed the label value limit", func() {
+// Regression test for https://github.com/kedacore/keda/issues/8456
+var _ = It("should validate the so creation and update when no custom HPA name is set and the name is at the label value limit", func() {
+
+	namespaceName := "so-generated-hpa-max-so-name"
+	namespace := createNamespace(namespaceName)
+	// 63 chars: keda-hpa- prefix (9) + 63 = 72, a valid HPA name
+	maxName := strings.Repeat("a", maxK8sLabelValueLength)
+	so := createScaledObject(maxName, namespaceName, workloadName, "apps/v1", "Deployment", false, map[string]string{}, "")
+
+	err := k8sClient.Create(context.Background(), namespace)
+	Expect(err).ToNot(HaveOccurred())
+
+	Eventually(func() error {
+		return k8sClient.Create(context.Background(), so)
+	}).ShouldNot(HaveOccurred())
+
+	so.Labels = map[string]string{"foo": "bar"}
+	Eventually(func() error {
+		return k8sClient.Update(context.Background(), so)
+	}).ShouldNot(HaveOccurred())
+})
+
+var _ = It("should validate the so update when removing the custom HPA name makes the generated HPA name exceed the label value limit", func() {
 
 	namespaceName := "so-update-remove-custom-hpa"
 	namespace := createNamespace(namespaceName)
-	// 60 chars: passes create with custom HPA name, but keda-hpa-<60> = 69 would overflow
+	// 60 chars: keda-hpa-<60> = 69, longer than a label value but a valid HPA name
 	longName := strings.Repeat("a", 60)
 	so := createScaledObject(longName, namespaceName, workloadName, "apps/v1", "Deployment", false, map[string]string{}, "short-hpa")
 
@@ -995,7 +1083,51 @@ var _ = It("shouldn't validate the so update when removing the custom HPA name w
 	so.Spec.Advanced.HorizontalPodAutoscalerConfig = nil
 	Eventually(func() error {
 		return k8sClient.Update(context.Background(), so)
-	}).Should(HaveOccurred())
+	}).ShouldNot(HaveOccurred())
+})
+
+var _ = It("should validate the so creation when the custom HPA name is at the HPA name length limit", func() {
+
+	namespaceName := "so-custom-hpa-max"
+	namespace := createNamespace(namespaceName)
+	hpaName := strings.Repeat("a", content.DNS1123SubdomainMaxLength)
+	so := createScaledObject(soName, namespaceName, workloadName, "apps/v1", "Deployment", false, map[string]string{}, hpaName)
+
+	err := k8sClient.Create(context.Background(), namespace)
+	Expect(err).ToNot(HaveOccurred())
+
+	Eventually(func() error {
+		return k8sClient.Create(context.Background(), so)
+	}).ShouldNot(HaveOccurred())
+})
+
+var _ = It("shouldn't validate the so creation when the custom HPA name exceeds the HPA name length limit", func() {
+
+	namespaceName := "so-custom-hpa-too-long"
+	namespace := createNamespace(namespaceName)
+	hpaName := strings.Repeat("a", content.DNS1123SubdomainMaxLength+1)
+	so := createScaledObject(soName, namespaceName, workloadName, "apps/v1", "Deployment", false, map[string]string{}, hpaName)
+
+	err := k8sClient.Create(context.Background(), namespace)
+	Expect(err).ToNot(HaveOccurred())
+
+	Eventually(func() error {
+		return k8sClient.Create(context.Background(), so)
+	}).Should(MatchError(ContainSubstring("is not a valid HPA name: must be no more than 253 bytes")))
+})
+
+var _ = It("shouldn't validate the so creation when the custom HPA name is not a valid DNS-1123 subdomain", func() {
+
+	namespaceName := "so-custom-hpa-invalid"
+	namespace := createNamespace(namespaceName)
+	so := createScaledObject(soName, namespaceName, workloadName, "apps/v1", "Deployment", false, map[string]string{}, "Invalid_HPA_Name")
+
+	err := k8sClient.Create(context.Background(), namespace)
+	Expect(err).ToNot(HaveOccurred())
+
+	Eventually(func() error {
+		return k8sClient.Create(context.Background(), so)
+	}).Should(MatchError(ContainSubstring("is not a valid HPA name: a lowercase RFC 1123 subdomain must consist of")))
 })
 
 var _ = It("shouldn't create so when stabilizationWindowSeconds exceeds 3600", func() {
@@ -1867,6 +1999,14 @@ func createScaledObject(name, namespace, targetName, targetAPI, targetKind strin
 			Advanced:         advancedConfig,
 		},
 	}
+}
+
+// waitForHpaInWebhookCache blocks until the webhook's cached client can see the given HPA,
+// so that validation tests do not race with the informer
+func waitForHpaInWebhookCache(hpa *v2.HorizontalPodAutoscaler) {
+	Eventually(func() error {
+		return kc.Get(context.Background(), types.NamespacedName{Namespace: hpa.Namespace, Name: hpa.Name}, &v2.HorizontalPodAutoscaler{})
+	}).Should(Succeed())
 }
 
 func createHpa(name, namespace, targetName, targetAPI, targetKind string, owner *ScaledObject) *v2.HorizontalPodAutoscaler {

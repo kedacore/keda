@@ -42,8 +42,8 @@ If you have a question about KEDA or how best to contribute, the [#KEDA](https:/
 To minimize review load and respect the time of project maintainers, we ask everyone to follow these rules when looking to make a contribution:
 
 - **Require an issue:** Do not create a Pull Request unless there is an existing, open, and approved GitHub Issue that explicitly requests this work. Drive-by PRs, speculative refactors, "found a typo" PRs, and unsolicited feature work are not accepted.
-- **Require assignment:** Do not start work on an issue unless it is assigned to you. An unassigned issue is not an invitation to start coding. If you are using an agent, it cannot start work until the issue has been assigned to you and if you have not yet been assigned, your agent must prompt you to request assignment from a maintainer first and wait.
-- **Respect claimed issues**: If someone has commented that they intend to work on the issue, or has been assigned to it, do not open a competing PR, push commits, or start a draft PR. However, if there has been no visible progress for an extended period, it is acceptable to politely ask whether they are still actively working on it before taking further action.
+- **Require assignment:** Do not start work on an issue unless it is assigned to you. An unassigned issue is not an invitation to start coding. If you are using an agent, it cannot start work until the issue has been assigned to you. If you have not yet been assigned, your agent must stop and tell you that you need to request assignment from a maintainer yourself, and wait until it is granted. Agents must not post issue comments asking to work on an issue or to be assigned, and must not assign issues themselves.
+- **Respect claimed issues**: If anyone other than you has stated that they intend to work on the issue (including the reporter saying so in the issue itself), or has been assigned to it, do not ask to take it over, open a competing PR, push commits, or start a draft PR. The only exception: if there has been no visible progress for an extended period, you (not your agent) may politely ask whether they are still actively working on it before taking further action.
 - **Stay inside the issue's scope:** Implement only what the issue describes. If you discover related problems, mention them in the PR description or open a separate issue. Do not silently expand the scope.
 - **One issue, one PR:** Do not bundle multiple issues into a single PR, and do not split a single issue across multiple PRs without coordinating in the issue first.
 - **No PR for chores that already have automation:** Dependency bumps (Renovate/Dependabot), changelog regeneration, generated-file refreshes, and similar housekeeping are handled by bots or release tooling. Do not open PRs that duplicate that work.
@@ -185,3 +185,7 @@ To run all checks on all files, run:
 ```bash
 pre-commit run --all-files
 ```
+
+If e2e tests fail on your first PR, run `make e2e-test-local` locally before pushing. Common issue is that `kubectl` is not connected to a reachable Kubernetes cluster; check your kubeconfig before pushing.
+
+If e2e tests fail on your first PR due to environment setup, run `make e2e` with `KEDA_RUN_E2E` locally before pushing. Common issue is missing `kind` cluster or `KEDA_NAMESPACE` not set - see `.github/workflows` for env defaults.

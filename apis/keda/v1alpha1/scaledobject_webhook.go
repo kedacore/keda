@@ -31,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/validate/content"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
@@ -54,8 +55,11 @@ var eventRecorder events.EventRecorder
 var memoryString = "memory"
 var cpuString = "cpu"
 
-// maxK8sLabelValueLength is the Kubernetes label value limit. The ScaledObject name is used as a label value (scaledobject.keda.sh/name=<so.Name>) on the SO and HPA, and the generated HPA name (keda-hpa-<so.Name> when no custom name is set) is itself a DNS-1123 label.
-const maxK8sLabelValueLength = 63
+// maxK8sLabelValueLength is the Kubernetes label value limit. The ScaledObject name is used as a label value
+// (scaledobject.keda.sh/name=<so.Name>) on the SO and in the HPA metric selectors, so it must fit this limit.
+// The HPA name is not subject to this limit: it is an object name, validated by Kubernetes as a DNS-1123
+// subdomain (max 253 characters), and is truncated by the controller where it is used as a label value.
+const maxK8sLabelValueLength = content.LabelValueMaxLength
 
 // Cache field indexes used by verifyScaledObjects and verifyHpas to avoid full
 // namespace List scans on every admission. Without these indexes each
@@ -247,10 +251,16 @@ func verifyName(incomingSo *ScaledObject, action string, _ bool) (admission.Warn
 		return nil, err
 	}
 	hpaName := getHpaName(*incomingSo)
-	if len(hpaName) > maxK8sLabelValueLength {
-		err := fmt.Errorf("HPA name %q derived from scaledobject is %d characters long; must be no more than %d characters; set spec.advanced.horizontalPodAutoscalerConfig.name to a shorter name or shorten the scaledobject name", hpaName, len(hpaName), maxK8sLabelValueLength)
+	// Validate the HPA name with the same rule Kubernetes applies to HPA names (DNS-1123 subdomain)
+	if errs := content.IsDNS1123Subdomain(hpaName); len(errs) > 0 {
+		err := fmt.Errorf("HPA name %q derived from scaledobject is not a valid HPA name: %s; set spec.advanced.horizontalPodAutoscalerConfig.name to a valid name", hpaName, strings.Join(errs, "; "))
 		scaledobjectlog.WithValues("name", incomingSo.Name).Error(err, "validation error")
-		metricscollector.RecordScaledObjectValidatingErrors(incomingSo.Namespace, action, "hpa-name-too-long")
+		// keep the "hpa-name-too-long" reason used since v2.20.0 for names that are too long
+		reason := "invalid-hpa-name"
+		if len(hpaName) > content.DNS1123SubdomainMaxLength {
+			reason = "hpa-name-too-long"
+		}
+		metricscollector.RecordScaledObjectValidatingErrors(incomingSo.Namespace, action, reason)
 		return nil, err
 	}
 	return nil, nil
@@ -309,6 +319,10 @@ func verifyHpas(incomingSo *ScaledObject, action string, _ bool) (admission.Warn
 		return nil, err
 	}
 
+	if err := verifyHpaNameNotTaken(incomingSo, action); err != nil {
+		return nil, err
+	}
+
 	for _, hpa := range hpaList.Items {
 		if hpa.Annotations[ValidationsHpaOwnershipAnnotation] == "false" {
 			continue
@@ -353,6 +367,46 @@ func verifyHpas(incomingSo *ScaledObject, action string, _ bool) (admission.Warn
 		}
 	}
 	return nil, nil
+}
+
+// verifyHpaNameNotTaken rejects a ScaledObject whose HPA name resolves to an existing HPA
+// that it neither owns nor is allowed to take over. The controller acts on that HPA by name,
+// so without this check a ScaledObject could delete or rewrite an HPA that belongs to a
+// different workload.
+func verifyHpaNameNotTaken(incomingSo *ScaledObject, action string) error {
+	hpaName := getHpaName(*incomingSo)
+	existingHpa := &autoscalingv2.HorizontalPodAutoscaler{}
+	err := getFromCacheOrDirect(context.Background(), types.NamespacedName{Namespace: incomingSo.Namespace, Name: hpaName}, existingHpa)
+	if err != nil {
+		if kerrors.IsNotFound(err) {
+			return nil
+		}
+		return err
+	}
+
+	manageable, err := incomingSo.CanManageHPA(restMapper, existingHpa)
+	if err != nil {
+		scaledobjectlog.Error(err, "Failed to parse Group, Version, Kind, Resource from HPA", "hpaName", existingHpa.Name, "apiVersion", existingHpa.Spec.ScaleTargetRef.APIVersion, "kind", existingHpa.Spec.ScaleTargetRef.Kind)
+		return err
+	}
+	if manageable {
+		return nil
+	}
+
+	// keep the message identical to the ScaledObject conflict check so the result does not depend on validator order
+	for _, owner := range existingHpa.OwnerReferences {
+		if owner.Kind == "ScaledObject" {
+			err = fmt.Errorf("the HPA '%s' is already managed by the ScaledObject '%s'", hpaName, owner.Name)
+			scaledobjectlog.Error(err, "validation error")
+			metricscollector.RecordScaledObjectValidatingErrors(incomingSo.Namespace, action, "other-scaled-object-hpa")
+			return err
+		}
+	}
+
+	err = fmt.Errorf("the hpa '%s' already exists and is not managed by the ScaledObject '%s'", hpaName, incomingSo.Name)
+	scaledobjectlog.Error(err, "validation error")
+	metricscollector.RecordScaledObjectValidatingErrors(incomingSo.Namespace, action, "hpa-name-taken")
+	return err
 }
 
 func verifyScaledObjects(incomingSo *ScaledObject, action string, _ bool) (admission.Warnings, error) {
