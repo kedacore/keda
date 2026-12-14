@@ -47,7 +47,7 @@ type scalerRequestLabels struct {
 }
 
 // GRPCClientDialOptions returns the enabled Prometheus and OpenTelemetry client
-// instrumentation for external scaler connections.
+// instrumentation for scaler connections.
 func GRPCClientDialOptions() []grpc.DialOption {
 	var options []grpc.DialOption
 	if unary, stream := GRPCClientPromInterceptors(); unary != nil {
