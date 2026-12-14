@@ -24,6 +24,7 @@ import (
 	kedav1alpha1 "github.com/kedacore/keda/v2/apis/keda/v1alpha1"
 	awsutils "github.com/kedacore/keda/v2/pkg/scalers/aws"
 	"github.com/kedacore/keda/v2/pkg/scalers/scalersconfig"
+	kedautil "github.com/kedacore/keda/v2/pkg/util"
 )
 
 type parsePostgreSQLMetadataTestData struct {
@@ -256,14 +257,17 @@ func testCAPEM(t *testing.T) []byte {
 	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 }
 
-// writeTestCABundle writes a self-signed CA certificate in PEM format and returns its path
-func writeTestCABundle(t *testing.T) string {
+// useCustomCAs registers the given PEM encoded CAs, if any, as KEDA's only custom CAs for the test
+func useCustomCAs(t *testing.T, caPEM []byte) {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "rds-ca.pem")
-	if err := os.WriteFile(path, testCAPEM(t), 0o600); err != nil {
-		t.Fatal(err)
+	dir := t.TempDir()
+	if len(caPEM) > 0 {
+		if err := os.WriteFile(filepath.Join(dir, "rds-ca.pem"), caPEM, 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
-	return path
+	kedautil.SetCACertDirs([]string{dir})
+	t.Cleanup(func() { kedautil.SetCACertDirs([]string{"/custom/ca"}) })
 }
 
 func awsRDSTriggerMetadata(overrides map[string]string) map[string]string {
@@ -288,7 +292,6 @@ func awsRDSTriggerMetadata(overrides map[string]string) map[string]string {
 }
 
 func TestParsePostgreSQLMetadataAwsIAM(t *testing.T) {
-	caBundle := writeTestCABundle(t)
 	caPEM := string(testCAPEM(t))
 	roleArn := "arn:aws:iam::123456789012:role/keda-rds"
 	keda := "keda"
@@ -299,83 +302,58 @@ func TestParsePostgreSQLMetadataAwsIAM(t *testing.T) {
 		authParams  map[string]string
 		resolvedEnv map[string]string
 		podIdentity kedav1alpha1.AuthPodIdentity
-		defaultCA   string
 		wantErr     string
 		wantConn    string
 	}{
 		"roleArn on pod identity": {
-			metadata:    awsRDSTriggerMetadata(map[string]string{"sslrootcert": caBundle}),
+			metadata:    awsRDSTriggerMetadata(nil),
 			podIdentity: kedav1alpha1.AuthPodIdentity{Provider: kedav1alpha1.PodIdentityProviderAws, RoleArn: &roleArn},
-			wantConn:    "host=mydb.abc123.us-east-2.rds.amazonaws.com port=5432 user=keda_user dbname=mydb sslmode=verify-full sslrootcert=" + caBundle,
+			wantConn:    "host=mydb.abc123.us-east-2.rds.amazonaws.com port=5432 user=keda_user dbname=mydb sslmode=verify-full",
 		},
 		"roleArn resolved from workload identity owner": {
-			metadata:    awsRDSTriggerMetadata(map[string]string{"sslrootcert": caBundle}),
+			metadata:    awsRDSTriggerMetadata(nil),
 			authParams:  map[string]string{"awsRoleArn": roleArn},
 			podIdentity: kedav1alpha1.AuthPodIdentity{Provider: kedav1alpha1.PodIdentityProviderAws, IdentityOwner: &workload},
 		},
 		"explicit keda identity owner": {
-			metadata:    awsRDSTriggerMetadata(map[string]string{"sslrootcert": caBundle}),
+			metadata:    awsRDSTriggerMetadata(nil),
 			podIdentity: kedav1alpha1.AuthPodIdentity{Provider: kedav1alpha1.PodIdentityProviderAws, IdentityOwner: &keda},
 		},
 		"connection params from trigger authentication": {
 			metadata:    map[string]string{"query": "SELECT 1", "targetQueryValue": "5"},
-			authParams:  map[string]string{"host": "mydb", "port": "5432", "userName": "keda_user", "dbName": "mydb", "sslmode": "verify-full", "sslrootcert": caBundle, "awsRegion": "us-east-2"},
+			authParams:  map[string]string{"host": "mydb", "port": "5432", "userName": "keda_user", "dbName": "mydb", "sslmode": "verify-full", "awsRegion": "us-east-2"},
 			podIdentity: kedav1alpha1.AuthPodIdentity{Provider: kedav1alpha1.PodIdentityProviderAws, RoleArn: &roleArn},
-			wantConn:    "host=mydb port=5432 user=keda_user dbname=mydb sslmode=verify-full sslrootcert=" + caBundle,
-		},
-		"default CA bundle path": {
-			metadata:    awsRDSTriggerMetadata(nil),
-			podIdentity: kedav1alpha1.AuthPodIdentity{Provider: kedav1alpha1.PodIdentityProviderAws, RoleArn: &roleArn},
-			defaultCA:   caBundle,
-			wantConn:    "host=mydb.abc123.us-east-2.rds.amazonaws.com port=5432 user=keda_user dbname=mydb sslmode=verify-full sslrootcert=" + caBundle,
+			wantConn:    "host=mydb port=5432 user=keda_user dbname=mydb sslmode=verify-full",
 		},
 		"ca PEM from trigger authentication": {
 			metadata:    awsRDSTriggerMetadata(nil),
 			authParams:  map[string]string{"ca": caPEM},
 			podIdentity: kedav1alpha1.AuthPodIdentity{Provider: kedav1alpha1.PodIdentityProviderAws, RoleArn: &roleArn},
-			defaultCA:   filepath.Join(t.TempDir(), "missing.pem"),
 			wantConn:    "host=mydb.abc123.us-east-2.rds.amazonaws.com port=5432 user=keda_user dbname=mydb sslmode=verify-full",
-		},
-		"ca and sslrootcert both set": {
-			metadata:    awsRDSTriggerMetadata(map[string]string{"sslrootcert": caBundle}),
-			authParams:  map[string]string{"ca": caPEM},
-			podIdentity: kedav1alpha1.AuthPodIdentity{Provider: kedav1alpha1.PodIdentityProviderAws, RoleArn: &roleArn},
-			wantErr:     "ca and sslrootcert are mutually exclusive",
 		},
 		"ca without valid certificates": {
 			metadata:    awsRDSTriggerMetadata(nil),
 			authParams:  map[string]string{"ca": "not a certificate"},
 			podIdentity: kedav1alpha1.AuthPodIdentity{Provider: kedav1alpha1.PodIdentityProviderAws, RoleArn: &roleArn},
-			wantErr:     "ca does not contain any valid PEM encoded certificates",
+			wantErr:     "error parsing ca",
 		},
 		"no role and no explicit identity owner": {
-			metadata:    awsRDSTriggerMetadata(map[string]string{"sslrootcert": caBundle}),
+			metadata:    awsRDSTriggerMetadata(nil),
 			podIdentity: kedav1alpha1.AuthPodIdentity{Provider: kedav1alpha1.PodIdentityProviderAws},
 			wantErr:     "requires either roleArn or identityOwner",
 		},
-		"default CA bundle missing": {
-			metadata:    awsRDSTriggerMetadata(nil),
-			podIdentity: kedav1alpha1.AuthPodIdentity{Provider: kedav1alpha1.PodIdentityProviderAws, RoleArn: &roleArn},
-			defaultCA:   filepath.Join(t.TempDir(), "missing.pem"),
-			wantErr:     "RDS CA bundle not found",
-		},
-		"sslrootcert missing": {
-			metadata:    awsRDSTriggerMetadata(map[string]string{"sslrootcert": filepath.Join(t.TempDir(), "missing.pem")}),
-			podIdentity: kedav1alpha1.AuthPodIdentity{Provider: kedav1alpha1.PodIdentityProviderAws, RoleArn: &roleArn},
-			wantErr:     "RDS CA bundle not found",
-		},
 		"sslmode not verify-full": {
-			metadata:    awsRDSTriggerMetadata(map[string]string{"sslmode": "require", "sslrootcert": caBundle}),
+			metadata:    awsRDSTriggerMetadata(map[string]string{"sslmode": "require"}),
 			podIdentity: kedav1alpha1.AuthPodIdentity{Provider: kedav1alpha1.PodIdentityProviderAws, RoleArn: &roleArn},
 			wantErr:     "sslmode must be verify-full",
 		},
 		"missing awsRegion": {
-			metadata:    awsRDSTriggerMetadata(map[string]string{"awsRegion": "", "sslrootcert": caBundle}),
+			metadata:    awsRDSTriggerMetadata(map[string]string{"awsRegion": ""}),
 			podIdentity: kedav1alpha1.AuthPodIdentity{Provider: kedav1alpha1.PodIdentityProviderAws, RoleArn: &roleArn},
 			wantErr:     "no awsRegion given",
 		},
 		"password set": {
-			metadata:    awsRDSTriggerMetadata(map[string]string{"sslrootcert": caBundle}),
+			metadata:    awsRDSTriggerMetadata(nil),
 			authParams:  map[string]string{"password": "secret"},
 			podIdentity: kedav1alpha1.AuthPodIdentity{Provider: kedav1alpha1.PodIdentityProviderAws, RoleArn: &roleArn},
 			wantErr:     "password must not be set",
@@ -387,7 +365,7 @@ func TestParsePostgreSQLMetadataAwsIAM(t *testing.T) {
 			wantErr:     "connection is not supported",
 		},
 		"multiple hosts": {
-			metadata:    awsRDSTriggerMetadata(map[string]string{"host": "host1,host2", "sslrootcert": caBundle}),
+			metadata:    awsRDSTriggerMetadata(map[string]string{"host": "host1,host2"}),
 			podIdentity: kedav1alpha1.AuthPodIdentity{Provider: kedav1alpha1.PodIdentityProviderAws, RoleArn: &roleArn},
 			wantErr:     "multiple hosts are not supported",
 		},
@@ -395,12 +373,6 @@ func TestParsePostgreSQLMetadataAwsIAM(t *testing.T) {
 
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
-			if tt.defaultCA != "" {
-				previous := defaultRDSRootCertPath
-				defaultRDSRootCertPath = tt.defaultCA
-				t.Cleanup(func() { defaultRDSRootCertPath = previous })
-			}
-
 			meta, podIdentity, err := parsePostgreSQLMetadata(logr.Discard(), &scalersconfig.ScalerConfig{
 				TriggerMetadata:  tt.metadata,
 				AuthParams:       tt.authParams,
@@ -447,7 +419,7 @@ func TestPostgreSQLAwsIAMSignsTokenPerConnection(t *testing.T) {
 
 	roleArn := "arn:aws:iam::123456789012:role/keda-rds"
 	meta, _, err := parsePostgreSQLMetadata(logr.Discard(), &scalersconfig.ScalerConfig{
-		TriggerMetadata:  awsRDSTriggerMetadata(map[string]string{"host": host, "port": port, "sslrootcert": writeTestCABundle(t)}),
+		TriggerMetadata:  awsRDSTriggerMetadata(map[string]string{"host": host, "port": port}),
 		PodIdentity:      kedav1alpha1.AuthPodIdentity{Provider: kedav1alpha1.PodIdentityProviderAws, RoleArn: &roleArn},
 		TriggerUniqueKey: "test-token-per-connection",
 	})
@@ -487,40 +459,69 @@ func TestPostgreSQLAwsIAMSignsTokenPerConnection(t *testing.T) {
 	}
 }
 
-func TestPostgreSQLAwsIAMUsesCAFromAuthParams(t *testing.T) {
+func TestPostgreSQLAwsIAMVerifiesServerCertificate(t *testing.T) {
 	roleArn := "arn:aws:iam::123456789012:role/keda-rds"
-	meta, _, err := parsePostgreSQLMetadata(logr.Discard(), &scalersconfig.ScalerConfig{
-		TriggerMetadata:  awsRDSTriggerMetadata(nil),
-		AuthParams:       map[string]string{"ca": string(testCAPEM(t))},
-		PodIdentity:      kedav1alpha1.AuthPodIdentity{Provider: kedav1alpha1.PodIdentityProviderAws, RoleArn: &roleArn},
-		TriggerUniqueKey: "test-ca-from-auth-params",
-	})
-	if err != nil {
-		t.Fatal("Could not parse metadata:", err)
-	}
-	if meta.rdsRootCAs == nil {
-		t.Fatal("expected the ca auth param to be parsed into a certificate pool")
+	customCA := testCAPEM(t)
+	authParamCA := testCAPEM(t)
+
+	tests := map[string]struct {
+		customCAs  []byte
+		authParams map[string]string
+		wantCAs    []byte
+	}{
+		"system CAs": {},
+		"KEDA custom CAs": {
+			customCAs: customCA,
+			wantCAs:   customCA,
+		},
+		"KEDA custom CAs and the ca auth param": {
+			customCAs:  customCA,
+			authParams: map[string]string{"ca": string(authParamCA)},
+			wantCAs:    append(append([]byte{}, customCA...), authParamCA...),
+		},
 	}
 
-	connConfig, err := awsRDSConnConfig(meta)
-	if err != nil {
-		t.Fatal("Could not build connection config:", err)
-	}
-	if connConfig.TLSConfig == nil {
-		t.Fatal("expected TLS to be configured for sslmode=verify-full")
-	}
-	if connConfig.TLSConfig.RootCAs != meta.rdsRootCAs {
-		t.Error("expected the server certificate to be verified against the ca auth param")
-	}
-	if connConfig.TLSConfig.ServerName != "mydb.abc123.us-east-2.rds.amazonaws.com" {
-		t.Errorf("expected the server name to be verified, got %q", connConfig.TLSConfig.ServerName)
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			useCustomCAs(t, tt.customCAs)
+
+			meta, _, err := parsePostgreSQLMetadata(logr.Discard(), &scalersconfig.ScalerConfig{
+				TriggerMetadata:  awsRDSTriggerMetadata(nil),
+				AuthParams:       tt.authParams,
+				PodIdentity:      kedav1alpha1.AuthPodIdentity{Provider: kedav1alpha1.PodIdentityProviderAws, RoleArn: &roleArn},
+				TriggerUniqueKey: "test-" + name,
+			})
+			if err != nil {
+				t.Fatal("Could not parse metadata:", err)
+			}
+			t.Cleanup(func() { awsutils.ClearAwsConfig(meta.awsAuthorization) })
+
+			connConfig, err := awsRDSConnConfig(meta)
+			if err != nil {
+				t.Fatal("Could not build connection config:", err)
+			}
+			if connConfig.TLSConfig == nil {
+				t.Fatal("expected TLS to be configured for sslmode=verify-full")
+			}
+			want, err := x509.SystemCertPool()
+			if err != nil {
+				t.Fatal(err)
+			}
+			want.AppendCertsFromPEM(tt.wantCAs)
+			if !connConfig.TLSConfig.RootCAs.Equal(want) {
+				t.Error("expected the server certificate to be verified against KEDA's trusted CAs and the ca auth param")
+			}
+			if connConfig.TLSConfig.ServerName != "mydb.abc123.us-east-2.rds.amazonaws.com" {
+				t.Errorf("expected the server name to be verified, got %q", connConfig.TLSConfig.ServerName)
+			}
+		})
 	}
 }
 
 func TestPostgreSQLAwsIAMConnectionHonoursContext(t *testing.T) {
 	roleArn := "arn:aws:iam::123456789012:role/keda-rds"
 	meta, podIdentity, err := parsePostgreSQLMetadata(logr.Discard(), &scalersconfig.ScalerConfig{
-		TriggerMetadata:  awsRDSTriggerMetadata(map[string]string{"sslrootcert": writeTestCABundle(t)}),
+		TriggerMetadata:  awsRDSTriggerMetadata(nil),
 		PodIdentity:      kedav1alpha1.AuthPodIdentity{Provider: kedav1alpha1.PodIdentityProviderAws, RoleArn: &roleArn},
 		TriggerUniqueKey: "test-cancelled-context",
 	})

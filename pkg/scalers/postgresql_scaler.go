@@ -6,7 +6,6 @@ import (
 	"database/sql"
 	"fmt"
 	"net"
-	"os"
 	"regexp"
 	"strings"
 	"time"
@@ -38,10 +37,6 @@ const (
 var (
 	passwordConnPattern = regexp.MustCompile(`%PASSWORD%`)
 
-	// defaultRDSRootCertPath is where the Amazon RDS CA bundle is expected when using
-	// AWS IAM authentication and neither ca nor sslrootcert is set
-	defaultRDSRootCertPath = "/etc/keda/certs/rds-global-bundle.pem"
-
 	// buildRDSAuthToken signs an RDS IAM auth token, and it's a variable so tests can stub it
 	buildRDSAuthToken = rdsauth.BuildAuthToken
 )
@@ -62,7 +57,7 @@ type postgreSQLMetadata struct {
 	triggerIndex               int
 	azureAuthContext           azureAuthContext
 	awsAuthorization           awsutils.AuthorizationMetadata
-	rdsRootCAs                 *x509.CertPool
+	rootCAs                    *x509.CertPool
 
 	Host     string `keda:"name=host,     order=authParams;triggerMetadata, optional"`
 	Port     string `keda:"name=port,     order=authParams;triggerMetadata, optional"`
@@ -70,9 +65,8 @@ type postgreSQLMetadata struct {
 	DBName   string `keda:"name=dbName,   order=authParams;triggerMetadata, optional"`
 	SslMode  string `keda:"name=sslmode,  order=authParams;triggerMetadata, optional"`
 
-	SslRootCert string `keda:"name=sslrootcert, order=authParams;triggerMetadata, optional"`
-	CA          string `keda:"name=ca,          order=authParams, optional"`
-	AwsRegion   string `keda:"name=awsRegion,   order=triggerMetadata;authParams, optional"`
+	CA        string `keda:"name=ca,        order=authParams, optional"`
+	AwsRegion string `keda:"name=awsRegion, order=triggerMetadata;authParams, optional"`
 
 	Password string `keda:"name=password, order=authParams;resolvedEnv, optional"`
 }
@@ -201,15 +195,12 @@ func buildConnArray(meta *postgreSQLMetadata) []string {
 	params = append(params, "user="+escapePostgreConnectionParameter(meta.UserName))
 	params = append(params, "dbname="+escapePostgreConnectionParameter(meta.DBName))
 	params = append(params, "sslmode="+escapePostgreConnectionParameter(meta.SslMode))
-	if meta.SslRootCert != "" {
-		params = append(params, "sslrootcert="+escapePostgreConnectionParameter(meta.SslRootCert))
-	}
 
 	return params
 }
 
 // validateAwsRDSMetadata checks that the trigger is configured for AWS RDS IAM authentication
-// including a CA bundle to verify the server certificate: ca, sslrootcert, or the default RDS root certificate bundle
+// and collects the CAs to verify the server certificate against
 func validateAwsRDSMetadata(meta *postgreSQLMetadata) error {
 	if meta.Connection != "" {
 		return fmt.Errorf("connection is not supported with aws pod identity, set host, port, userName and dbName instead")
@@ -226,23 +217,13 @@ func validateAwsRDSMetadata(meta *postgreSQLMetadata) error {
 	if meta.SslMode != "verify-full" {
 		return fmt.Errorf("sslmode must be verify-full with aws pod identity, got %q", meta.SslMode)
 	}
-	if meta.CA != "" {
-		if meta.SslRootCert != "" {
-			return fmt.Errorf("ca and sslrootcert are mutually exclusive")
-		}
-		pool := x509.NewCertPool()
-		if !pool.AppendCertsFromPEM([]byte(meta.CA)) {
-			return fmt.Errorf("ca does not contain any valid PEM encoded certificates")
-		}
-		meta.rdsRootCAs = pool
-		return nil
+	// KEDA's trusted CAs (system and custom CAs), plus the ca auth param if given
+	// The Amazon RDS CAs aren't publicly trusted, so they must be registered as custom CAs or passed with ca
+	tlsConfig, err := kedautil.NewTLSConfig("", "", meta.CA, false)
+	if err != nil {
+		return fmt.Errorf("error parsing ca: %w", err)
 	}
-	if meta.SslRootCert == "" {
-		meta.SslRootCert = defaultRDSRootCertPath
-	}
-	if _, err := os.Stat(meta.SslRootCert); err != nil {
-		return fmt.Errorf("RDS CA bundle not found at %q, set ca or sslrootcert or mount the bundle at %q: %w", meta.SslRootCert, defaultRDSRootCertPath, err)
-	}
+	meta.rootCAs = tlsConfig.RootCAs
 	return nil
 }
 
@@ -276,24 +257,23 @@ func openAwsRDSConnection(ctx context.Context, meta *postgreSQLMetadata) (*sql.D
 	return stdlib.OpenDB(*connConfig, stdlib.OptionBeforeConnect(beforeConnect)), nil
 }
 
-// awsRDSConnConfig parses the connection string and, if the ca auth param was provided, uses it to verify the server certificate
+// awsRDSConnConfig parses the connection string and verifies the server certificate against KEDA's trusted CAs
+// Without this, pgx would only trust the system CAs
 func awsRDSConnConfig(meta *postgreSQLMetadata) (*pgx.ConnConfig, error) {
 	connConfig, err := pgx.ParseConfig(meta.Connection)
 	if err != nil {
 		return nil, fmt.Errorf("error parsing postgreSQL connection config: %w", err)
 	}
-	if meta.rdsRootCAs != nil {
-		// sslmode=verify-full verifies the server certificate against RootCAs during the handshake
-		for _, fallback := range connConfig.Fallbacks {
-			if fallback.TLSConfig != nil {
-				fallback.TLSConfig.RootCAs = meta.rdsRootCAs
-			}
+	// sslmode=verify-full verifies the server certificate against RootCAs during the handshake
+	for _, fallback := range connConfig.Fallbacks {
+		if fallback.TLSConfig != nil {
+			fallback.TLSConfig.RootCAs = meta.rootCAs
 		}
-		if connConfig.TLSConfig == nil {
-			return nil, fmt.Errorf("TLS is not configured for the postgreSQL connection")
-		}
-		connConfig.TLSConfig.RootCAs = meta.rdsRootCAs
 	}
+	if connConfig.TLSConfig == nil {
+		return nil, fmt.Errorf("TLS is not configured for the postgreSQL connection")
+	}
+	connConfig.TLSConfig.RootCAs = meta.rootCAs
 	return connConfig, nil
 }
 

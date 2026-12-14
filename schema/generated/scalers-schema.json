@@ -5119,13 +5119,6 @@
                     "triggerAuthenticationVariableReadable": true
                 },
                 {
-                    "name": "sslrootcert",
-                    "type": "string",
-                    "optional": true,
-                    "metadataVariableReadable": true,
-                    "triggerAuthenticationVariableReadable": true
-                },
-                {
                     "name": "ca",
                     "type": "string",
                     "optional": true,
