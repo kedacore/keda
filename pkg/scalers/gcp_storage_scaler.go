@@ -73,6 +73,8 @@ func NewGcsScaler(config *scalersconfig.ScalerConfig) (Scaler, error) {
 	var client *storage.Client
 
 	switch {
+	case meta.gcpAuthorization.ServiceAccountTokenProvider != nil:
+		client, err = newGcsServiceAccountClient(ctx, meta.gcpAuthorization)
 	case meta.gcpAuthorization.PodIdentityProviderEnabled:
 		client, err = storage.NewClient(ctx)
 	case meta.gcpAuthorization.GoogleApplicationCredentialsFile != "":
@@ -99,6 +101,16 @@ func NewGcsScaler(config *scalersconfig.ScalerConfig) (Scaler, error) {
 		metadata:   meta,
 		logger:     logger,
 	}, nil
+}
+
+func newGcsServiceAccountClient(ctx context.Context, auth *gcp.AuthorizationMetadata) (*storage.Client, error) {
+	tokenSource, err := auth.TokenSource(ctx, storage.ScopeReadOnly)
+	if err != nil {
+		return nil, err
+	}
+	// Client metrics need a Cloud Monitoring write scope that the selected
+	// service account does not receive.
+	return storage.NewClient(ctx, option.WithTokenSource(tokenSource), storage.WithDisabledClientMetrics())
 }
 
 func parseGcsMetadata(config *scalersconfig.ScalerConfig) (*gcsMetadata, error) {
