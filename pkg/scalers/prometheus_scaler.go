@@ -306,7 +306,12 @@ func (s *prometheusScaler) ExecutePromQuery(ctx context.Context) (float64, error
 
 	val := result.Data.Result[0].Value[1]
 	if val != nil {
-		str := val.(string)
+		str, ok := val.(string)
+		if !ok {
+			err := fmt.Errorf("prometheus query %s returned non-string value %v (%T)", s.metadata.Query, val, val)
+			s.logger.Error(err, "Error converting prometheus value")
+			return -1, err
+		}
 		v, err = strconv.ParseFloat(str, 64)
 		if err != nil {
 			s.logger.Error(err, "Error converting prometheus value", "prometheus_value", str)
