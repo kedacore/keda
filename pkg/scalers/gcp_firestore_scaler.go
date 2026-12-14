@@ -238,8 +238,8 @@ func parseGcpFirestoreMetadata(config *scalersconfig.ScalerConfig) (*gcpFirestor
 }
 
 // gcpFirestoreClientOptions returns the options of the Firestore client: the credentials of the trigger and
-// the gRPC dial options of the metrics collectors that instrument the outbound calls. The SDK ignores dial
-// options when it talks to the emulator (FIRESTORE_EMULATOR_HOST), because it then uses a connection of its own.
+// the gRPC client metrics of KEDA (gcp.GRPCClientOptions). The SDK ignores these options when it talks to the
+// emulator (FIRESTORE_EMULATOR_HOST), because it then uses a connection of its own.
 func gcpFirestoreClientOptions(meta *gcpFirestoreMetadata) []option.ClientOption {
 	var opts []option.ClientOption
 
@@ -259,10 +259,7 @@ func gcpFirestoreClientOptions(meta *gcpFirestoreMetadata) []option.ClientOption
 		// GetGCPAuthorization does not check (the same as for the other GCP scalers).
 	}
 
-	for _, dialOption := range metricscollector.GRPCClientDialOptions() {
-		opts = append(opts, option.WithGRPCDialOption(dialOption))
-	}
-	return opts
+	return append(opts, gcp.GRPCClientOptions()...)
 }
 
 // newGcpFirestoreQuery builds the query whose documents are counted: the whole collection,

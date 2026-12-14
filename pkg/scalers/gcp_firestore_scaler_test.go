@@ -12,6 +12,10 @@ import (
 	"cloud.google.com/go/firestore"
 	"cloud.google.com/go/firestore/apiv1/firestorepb"
 	"github.com/go-logr/logr"
+	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
+	"go.opentelemetry.io/otel"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"google.golang.org/api/option"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -205,6 +209,50 @@ func TestFirestoreCallsCarryScalerLabels(t *testing.T) {
 	}
 	if recorder.scaler[0] != "gcp-firestore" || recorder.metric[0] != "s0-gcp-firestore-jobs" {
 		t.Errorf("labels of the call = scaler %v, metric %v, want gcp-firestore and s0-gcp-firestore-jobs", recorder.scaler[0], recorder.metric[0])
+	}
+}
+
+// The transport of Google adds an otelgrpc handler of its own on the global meter provider, which would count
+// every call a second time next to the gRPC metrics of KEDA. gcp.GRPCClientOptions turns it off, and this test
+// checks that the Firestore client is created with those options.
+func TestFirestoreClientDisablesGoogleTelemetry(t *testing.T) {
+	// With the emulator the SDK uses a connection of its own and ignores the options.
+	t.Setenv("FIRESTORE_EMULATOR_HOST", "")
+	fake, addr := serveFakeFirestore(t)
+	fake.setReply(countReply(1))
+
+	reader := sdkmetric.NewManualReader()
+	previous := otel.GetMeterProvider()
+	otel.SetMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)))
+	t.Cleanup(func() { otel.SetMeterProvider(previous) })
+
+	meta := &gcpFirestoreMetadata{ProjectID: "my-project", DatabaseID: "(default)", Collection: "jobs", gcpAuthorization: &gcp.AuthorizationMetadata{}}
+	opts := append(gcpFirestoreClientOptions(meta),
+		option.WithEndpoint(addr),
+		option.WithoutAuthentication(),
+		// The fake backend listens on 127.0.0.1 without TLS, like the Firestore emulator.
+		// nosemgrep: go.grpc.tls.grpc-client-new-insecure-connection.grpc-client-new-insecure-connection
+		option.WithGRPCDialOption(grpc.WithTransportCredentials(insecure.NewCredentials())),
+	)
+	client, err := firestore.NewClientWithDatabase(context.Background(), meta.ProjectID, meta.DatabaseID, opts...)
+	if err != nil {
+		t.Fatalf("creating the client: %v", err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+
+	scaler := &gcpFirestoreScaler{client: client, query: newGcpFirestoreQuery(client, meta), timeout: 5 * time.Second, logger: logr.Discard()}
+	if _, err := scaler.count(context.Background()); err != nil {
+		t.Fatalf("count: %v", err)
+	}
+
+	var got metricdata.ResourceMetrics
+	if err := reader.Collect(context.Background(), &got); err != nil {
+		t.Fatalf("collecting the metrics: %v", err)
+	}
+	for _, scope := range got.ScopeMetrics {
+		if scope.Scope.Name == otelgrpc.ScopeName {
+			t.Errorf("the client of Google records gRPC metrics of its own (scope %q)", scope.Scope.Name)
+		}
 	}
 }
 
