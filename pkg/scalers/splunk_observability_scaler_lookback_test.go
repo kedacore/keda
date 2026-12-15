@@ -23,6 +23,8 @@ const (
 	splunkO11yLookbackData splunkO11yLookbackResponse = iota
 	splunkO11yLookbackNoData
 	splunkO11yLookbackWaitForStop
+	splunkO11yLookbackDataThenWaitForStop
+	splunkO11yLookbackDataThenError
 )
 
 type splunkO11yLookbackRequest struct {
@@ -133,7 +135,7 @@ func (b *splunkO11yLookbackBackend) serveHTTP(w http.ResponseWriter, r *http.Req
 			}
 
 			switch b.response {
-			case splunkO11yLookbackData:
+			case splunkO11yLookbackData, splunkO11yLookbackDataThenError:
 				if err := b.sendData(conn, request.Channel); err != nil {
 					return
 				}
@@ -142,7 +144,14 @@ func (b *splunkO11yLookbackBackend) serveHTTP(w http.ResponseWriter, r *http.Req
 				case <-b.done:
 					return
 				}
-				if err := b.endChannel(conn, request.Channel, handle); err != nil {
+				if b.response == splunkO11yLookbackDataThenError {
+					if err := conn.WriteJSON(map[string]any{
+						"type": "error", "channel": request.Channel, "error": 500,
+						"message": "computation failed", "errorType": "ANALYTICS_INTERNAL_ERROR",
+					}); err != nil {
+						return
+					}
+				} else if err := b.endChannel(conn, request.Channel, handle); err != nil {
 					return
 				}
 			case splunkO11yLookbackNoData:
@@ -150,6 +159,10 @@ func (b *splunkO11yLookbackBackend) serveHTTP(w http.ResponseWriter, r *http.Req
 					return
 				}
 			case splunkO11yLookbackWaitForStop:
+			case splunkO11yLookbackDataThenWaitForStop:
+				if err := b.sendData(conn, request.Channel); err != nil {
+					return
+				}
 			}
 		case "stop":
 			if err := b.endChannel(conn, channels[request.Handle], request.Handle); err != nil {
@@ -218,5 +231,34 @@ func TestSplunkObservabilityLookbackHonorsContextTimeout(t *testing.T) {
 	_, err := scaler.getQueryResult(ctx)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected context deadline error, got %v", err)
+	}
+}
+
+func TestSplunkObservabilityLookbackTimesOutAfterPartialData(t *testing.T) {
+	scaler, backend := newSplunkO11yLookbackScaler(t, splunkO11yLookbackDataThenWaitForStop)
+	scaler.metadata.Duration = 1
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	value, err := scaler.getQueryResult(ctx)
+	if !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+		t.Fatalf("expected configured duration to time out, got value %v and error %v", value, err)
+	}
+	select {
+	case <-backend.processed:
+	default:
+		t.Fatal("expected a datapoint to be processed before timing out")
+	}
+}
+
+func TestSplunkObservabilityLookbackReportsComputationErrorAfterPartialData(t *testing.T) {
+	scaler, _ := newSplunkO11yLookbackScaler(t, splunkO11yLookbackDataThenError)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	value, err := scaler.getQueryResult(ctx)
+	var computationErr *signalflow.ComputationError
+	if !errors.As(err, &computationErr) || computationErr.ErrorType != "ANALYTICS_INTERNAL_ERROR" {
+		t.Fatalf("expected SignalFlow computation error, got value %v and error %v", value, err)
 	}
 }

@@ -233,13 +233,19 @@ func (s *splunkObservabilityScaler) getQueryResult(ctx context.Context) (float64
 
 	s.logger.V(1).Info("Started MTS stream.")
 
+	historical := s.metadata.LookbackDuration > 0
 	streamDuration := time.Duration(s.metadata.Duration) * time.Second
-	// Hard deadline beyond the Duration window so a non-responsive backend cannot block forever.
-	streamCtx, cancel := context.WithTimeout(queryCtx, streamDuration+splunkO11yStreamMargin)
+	streamTimeout := streamDuration
+	var stop <-chan time.Time
+	if !historical {
+		// Live streams use Duration as the collection window, with a separate hard deadline.
+		streamTimeout += splunkO11yStreamMargin
+		stopTimer := time.NewTimer(streamDuration)
+		defer stopTimer.Stop()
+		stop = stopTimer.C
+	}
+	streamCtx, cancel := context.WithTimeout(queryCtx, streamTimeout)
 	defer cancel()
-
-	stopTimer := time.NewTimer(streamDuration)
-	defer stopTimer.Stop()
 
 	maxValue := math.Inf(-1)
 	minValue := math.Inf(1)
@@ -298,7 +304,7 @@ loop:
 		select {
 		case <-streamCtx.Done():
 			return timedOut()
-		case <-stopTimer.C:
+		case <-stop:
 			s.logger.V(1).Info("Stopping MTS stream after duration.")
 			// Stop, but keep processing any remaining buffered messages for this window.
 			if err := s.stopAndDrain(comp, process); err != nil {
@@ -326,6 +332,12 @@ loop:
 			if !ok {
 				expirationsCh = nil
 			}
+		}
+	}
+
+	if historical {
+		if err := comp.Err(); err != nil {
+			return -1, fmt.Errorf("signalflow computation failed: %w", err)
 		}
 	}
 

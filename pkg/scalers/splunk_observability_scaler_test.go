@@ -4,6 +4,7 @@ import (
 	"context"
 	"log"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -111,12 +112,14 @@ func TestSplunkObservabilityLookbackDurationMetadata(t *testing.T) {
 		name          string
 		value         string
 		include       bool
-		want          int
+		want          int64
 		expectFailure bool
 	}{
 		{name: "omitted", want: 0},
 		{name: "zero", value: "0", include: true, want: 0},
 		{name: "positive", value: "60", include: true, want: 60},
+		{name: "maximum duration", value: "9223372036", include: true, want: 9223372036, expectFailure: strconv.IntSize == 32},
+		{name: "above maximum duration", value: "9223372037", include: true, expectFailure: true},
 		{name: "negative", value: "-1", include: true, expectFailure: true},
 		{name: "malformed", value: "not-a-number", include: true, expectFailure: true},
 	}
@@ -144,7 +147,7 @@ func TestSplunkObservabilityLookbackDurationMetadata(t *testing.T) {
 			if err != nil {
 				t.Fatal("expected metadata parsing to succeed:", err)
 			}
-			if meta.LookbackDuration != tt.want {
+			if int64(meta.LookbackDuration) != tt.want {
 				t.Fatalf("expected lookbackDuration %d, got %d", tt.want, meta.LookbackDuration)
 			}
 		})
