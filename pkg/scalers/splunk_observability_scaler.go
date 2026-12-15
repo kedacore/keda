@@ -41,6 +41,10 @@ func (m *splunkObservabilityMetadata) Validate() error {
 	if m.LookbackDuration < 0 {
 		return fmt.Errorf("lookbackDuration must be greater than or equal to 0")
 	}
+	const maxLookbackSeconds = math.MaxInt64 / int64(time.Second)
+	if int64(m.LookbackDuration) > maxLookbackSeconds {
+		return fmt.Errorf("lookbackDuration must be at most %d seconds", maxLookbackSeconds)
+	}
 	return nil
 }
 
