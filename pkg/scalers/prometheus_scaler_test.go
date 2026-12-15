@@ -261,6 +261,15 @@ var testPromQueryResult = []prometheusPromQueryResultTestData{
 		unsafeSsl:        true,
 	},
 	{
+		name:             "non-string value",
+		bodyStr:          `{"data":{"result":[{"value": [1, 2]}]}}`,
+		responseStatus:   http.StatusOK,
+		expectedValue:    -1,
+		isError:          true,
+		ignoreNullValues: true,
+		unsafeSsl:        true,
+	},
+	{
 		name:             "not enough values",
 		bodyStr:          `{"data":{"result":[{"value": ["1"]}]}}`,
 		responseStatus:   http.StatusOK,
