@@ -127,6 +127,7 @@ func TestNodecodeRequestsLeft(t *testing.T) {
 					assert.Equal(t, "Bearer sk-nc-test", r.Header.Get("Authorization"))
 				}
 				w.WriteHeader(tc.statusCode)
+				// nosemgrep: no-direct-write-to-responsewriter
 				_, err := w.Write([]byte(tc.body))
 				require.NoError(t, err)
 			}))
@@ -158,6 +159,7 @@ func TestNodecodeGetMetricsAndActivity(t *testing.T) {
 	body := nodecodeUsageWithPlan
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
+		// nosemgrep: no-direct-write-to-responsewriter
 		_, _ = w.Write([]byte(body))
 	}))
 	defer server.Close()
