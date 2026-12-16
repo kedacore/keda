@@ -31,7 +31,7 @@ var (
 	maxReplicaCount          = 2
 	topicName                = "test_topic"
 	channelName              = "test_channel"
-	depthThreshold           = 1
+	depthThreshold           = 10
 	activationDepthThreshold = 5
 )
 
