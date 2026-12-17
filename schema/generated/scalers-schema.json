@@ -4797,6 +4797,42 @@
             ]
         },
         {
+            "type": "nodecode",
+            "parameters": [
+                {
+                    "name": "apiKey",
+                    "type": "string",
+                    "envVariableReadable": true,
+                    "triggerAuthenticationVariableReadable": true
+                },
+                {
+                    "name": "nodecodeAPIURL",
+                    "type": "string",
+                    "default": "https://api.nodecode.ai/v1",
+                    "metadataVariableReadable": true,
+                    "triggerAuthenticationVariableReadable": true
+                },
+                {
+                    "name": "targetRequestsLeft",
+                    "type": "string",
+                    "default": "1000",
+                    "metadataVariableReadable": true
+                },
+                {
+                    "name": "activationRequestsLeft",
+                    "type": "string",
+                    "default": "0",
+                    "metadataVariableReadable": true
+                },
+                {
+                    "name": "unsafeSsl",
+                    "type": "string",
+                    "default": "false",
+                    "metadataVariableReadable": true
+                }
+            ]
+        },
+        {
             "type": "opensearch",
             "parameters": [
                 {
