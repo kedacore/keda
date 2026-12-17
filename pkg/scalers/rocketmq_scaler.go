@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package rocketmq
+package scalers
 
 import (
 	"context"
@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/apache/rocketmq-client-go/v2"
 	"github.com/apache/rocketmq-client-go/v2/admin"
@@ -31,7 +32,6 @@ import (
 	v2 "k8s.io/api/autoscaling/v2"
 	"k8s.io/metrics/pkg/apis/external_metrics"
 
-	"github.com/kedacore/keda/v2/pkg/scalers"
 	"github.com/kedacore/keda/v2/pkg/scalers/scalersconfig"
 )
 
@@ -41,6 +41,8 @@ type rocketmqScaler struct {
 	pullConsumer rocketmq.PullConsumer
 	admin       admin.Admin
 	logger      logr.Logger
+	mu          sync.Mutex
+	closed      bool
 }
 
 type rocketmqMetadata struct {
@@ -89,13 +91,13 @@ var (
 )
 
 // NewRocketmqScaler creates a new rocketmqScaler
-func NewRocketmqScaler(ctx context.Context, config *scalersconfig.ScalerConfig) (scalers.Scaler, error) {
-	metricType, err := scalers.GetMetricTargetType(config)
+func NewRocketmqScaler(ctx context.Context, config *scalersconfig.ScalerConfig) (Scaler, error) {
+	metricType, err := GetMetricTargetType(config)
 	if err != nil {
 		return nil, fmt.Errorf("error getting scaler metric type: %w", err)
 	}
 
-	logger := scalers.InitializeLogger(config, rocketmqScalerName)
+	logger := InitializeLogger(config, rocketmqScalerName)
 
 	metadata, err := parseRocketmqMetadata(config, logger)
 	if err != nil {
@@ -107,13 +109,18 @@ func NewRocketmqScaler(ctx context.Context, config *scalersconfig.ScalerConfig) 
 		return nil, fmt.Errorf("error creating rocketmq clients: %w", err)
 	}
 
-	return &rocketmqScaler{
+	s := &rocketmqScaler{
 		pullConsumer: pullConsumer,
 		admin:        adminClient,
 		metricType:   metricType,
 		metadata:     metadata,
 		logger:       logger,
-	}, nil
+	}
+
+	// Start a background goroutine to periodically check connection health
+	go s.healthCheck(ctx)
+
+	return s, nil
 }
 
 func parseRocketmqMetadata(config *scalersconfig.ScalerConfig, logger logr.Logger) (rocketmqMetadata, error) {
@@ -188,7 +195,7 @@ func getRocketmqClients(ctx context.Context, metadata rocketmqMetadata) (rocketm
 	}
 
 	// Create admin client for getting queue info
-	adminClient, adminErr := admin.NewAdmin(
+	adminClient, err := admin.NewAdmin(
 		admin.WithResolver(primitive.NewPassthroughResolver(strings.Split(metadata.NameServers, ";"))),
 		admin.WithCredentials(primitive.Credentials{
 			AccessKey: metadata.AccessKey,
@@ -196,20 +203,30 @@ func getRocketmqClients(ctx context.Context, metadata rocketmqMetadata) (rocketm
 		}),
 		admin.WithNamespace(metadata.Namespace),
 	)
-	if adminErr != nil {
+	if err != nil {
 		pullConsumer.Shutdown()
-		return nil, nil, fmt.Errorf("error creating admin client: %w", adminErr)
+		return nil, nil, fmt.Errorf("error creating admin client: %w", err)
 	}
 
 	return pullConsumer, adminClient, nil
 }
 
 func (s *rocketmqScaler) GetMetricsAndActivity(ctx context.Context, metricName string) ([]external_metrics.ExternalMetricValue, bool, error) {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return []external_metrics.ExternalMetricValue{}, false, fmt.Errorf("scaler is closed")
+	}
+	s.mu.Unlock()
+
 	totalLag := int64(0)
 	active := false
 
 	// Get message queues for the topic using admin client
-	queues, err := s.admin.FetchPublishMessageQueues(ctx, s.metadata.Topic)
+	ctxWithTimeout, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	queues, err := s.admin.FetchPublishMessageQueues(ctxWithTimeout, s.metadata.Topic)
 	if err != nil {
 		s.logger.Error(err, "Failed to get message queues for topic")
 		return []external_metrics.ExternalMetricValue{}, false, fmt.Errorf("failed to get message queues: %w", err)
@@ -249,7 +266,7 @@ func (s *rocketmqScaler) GetMetricsAndActivity(ctx context.Context, metricName s
 
 	wg.Wait()
 
-	metric := scalers.GenerateMetricInMili(metricName, float64(totalLag))
+	metric := GenerateMetricInMili(metricName, float64(totalLag))
 	return []external_metrics.ExternalMetricValue{metric}, active, nil
 }
 
@@ -310,8 +327,8 @@ func (s *rocketmqScaler) getLagForQueue(ctx context.Context, brokerName, topic s
 }
 
 func (s *rocketmqScaler) GetMetricSpecForScaling(ctx context.Context) []v2.MetricSpec {
-	metricName := scalers.GenerateMetricNameWithIndex(s.metadata.triggerIndex, rocketmqMetricName)
-	target := scalers.GetMetricTarget(s.metricType, s.metadata.LagThreshold)
+	metricName := GenerateMetricNameWithIndex(s.metadata.triggerIndex, rocketmqMetricName)
+	target := GetMetricTarget(s.metricType, s.metadata.LagThreshold)
 
 	externalMetric := &v2.ExternalMetricSource{
 		Metric: v2.MetricIdentifier{
@@ -328,12 +345,86 @@ func (s *rocketmqScaler) GetMetricSpecForScaling(ctx context.Context) []v2.Metri
 	}
 }
 
-func (s *rocketmqScaler) Close(ctx context.Context) error {
+func (s *rocketmqScaler) healthCheck(ctx context.Context) {
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.mu.Lock()
+			if s.closed {
+				s.mu.Unlock()
+				return
+			}
+			s.mu.Unlock()
+
+			// Check if pull consumer is still running
+			_, err := s.pullConsumer.CurrentOffset(&primitive.MessageQueue{
+				Topic:      s.metadata.Topic,
+				BrokerName: "", // Will use default
+				QueueId:    0,
+			})
+			if err != nil {
+				s.logger.Error(err, "Health check failed, attempting to reconnect")
+				s.reconnect()
+			}
+		}
+	}
+}
+
+func (s *rocketmqScaler) reconnect() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.closed {
+		return
+	}
+
+	// Shutdown existing connections
 	if s.pullConsumer != nil {
 		s.pullConsumer.Shutdown()
 	}
 	if s.admin != nil {
 		s.admin.Close()
+	}
+
+	// Recreate clients
+	pullConsumer, adminClient, err := getRocketmqClients(context.Background(), s.metadata)
+	if err != nil {
+		s.logger.Error(err, "Failed to reconnect to RocketMQ")
+		return
+	}
+
+	s.pullConsumer = pullConsumer
+	s.admin = adminClient
+}
+
+func (s *rocketmqScaler) Close(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.closed {
+		return nil
+	}
+	s.closed = true
+
+	var errs []error
+	if s.pullConsumer != nil {
+		if err := s.pullConsumer.Shutdown(); err != nil {
+			errs = append(errs, fmt.Errorf("error shutting down pull consumer: %w", err))
+		}
+	}
+	if s.admin != nil {
+		if err := s.admin.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("error closing admin client: %w", err))
+		}
+	}
+
+	if len(errs) > 0 {
+		return fmt.Errorf("errors during close: %v", errs)
 	}
 	return nil
 }
