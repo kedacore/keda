@@ -170,10 +170,17 @@ func (s *huaweiCloudeyeScaler) GetCloudeyeMetrics() (float64, error) {
 
 	s.logger.V(1).Info("Received Metric Data", "data", metricdatas)
 
+	return cloudEyeMetricValue(metricdatas, s.metadata.MetricFilter)
+}
+
+func cloudEyeMetricValue(metricdatas []metricdata.MetricData, filter string) (float64, error) {
 	var metricValue float64
 
+	if len(metricdatas) == 0 {
+		return -1, fmt.Errorf("metric Data list is empty")
+	}
 	if len(metricdatas[0].Datapoints) > 0 {
-		v, ok := metricdatas[0].Datapoints[0][s.metadata.MetricFilter].(float64)
+		v, ok := metricdatas[0].Datapoints[0][filter].(float64)
 		if ok {
 			metricValue = v
 		} else {
