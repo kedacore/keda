@@ -4274,6 +4274,12 @@
                     "metadataVariableReadable": true
                 },
                 {
+                    "name": "includeUnreadyEndpoints",
+                    "type": "string",
+                    "default": "false",
+                    "metadataVariableReadable": true
+                },
+                {
                     "name": "aggregationType",
                     "type": "string",
                     "default": "average",
