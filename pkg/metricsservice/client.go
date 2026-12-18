@@ -28,6 +28,8 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/connectivity"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/keepalive"
 	"k8s.io/metrics/pkg/apis/external_metrics"
 
@@ -47,7 +49,14 @@ type Measurement struct {
 	Timestamp *time.Time
 }
 
+// NewGrpcClient creates a Metrics Service client using mutual TLS.
 func NewGrpcClient(ctx context.Context, url, certDir, authority, confOptions string, clientMetrics *grpcprom.ClientMetrics, rawStream bool) (*GrpcClient, error) {
+	return NewGrpcClientWithTransport(ctx, url, certDir, authority, confOptions, clientMetrics, rawStream, false)
+}
+
+// NewGrpcClientWithTransport creates a Metrics Service client with plaintext gRPC
+// only when insecurePlaintext is true.
+func NewGrpcClientWithTransport(ctx context.Context, url, certDir, authority, confOptions string, clientMetrics *grpcprom.ClientMetrics, rawStream, insecurePlaintext bool) (*GrpcClient, error) {
 	defaultConfig := `{
 		"methodConfig": [{
 		  "timeout": "3s",
@@ -63,9 +72,15 @@ func NewGrpcClient(ctx context.Context, url, certDir, authority, confOptions str
 		confOptions = defaultConfig
 	}
 
-	creds, err := utils.LoadGrpcTLSCredentials(ctx, certDir, false)
-	if err != nil {
-		return nil, err
+	var creds credentials.TransportCredentials
+	if insecurePlaintext {
+		creds = insecure.NewCredentials()
+	} else {
+		var err error
+		creds, err = utils.LoadGrpcTLSCredentials(ctx, certDir, false)
+		if err != nil {
+			return nil, err
+		}
 	}
 	opts := []grpc.DialOption{
 		grpc.WithTransportCredentials(creds),
@@ -88,9 +103,7 @@ func NewGrpcClient(ctx context.Context, url, certDir, authority, confOptions str
 	)
 
 	if authority != "" {
-		// If an Authority header override is specified, add it to the client so it is set on every request.
-		// This is useful when the address used to dial the GRPC server does not match any hosts provided in the TLS certificate's
-		// SAN
+		// Set the authority on every request for proxy routing or TLS certificate name matching.
 		opts = append(opts, grpc.WithAuthority(authority))
 	}
 
