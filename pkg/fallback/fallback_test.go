@@ -30,10 +30,13 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	autoscalingv1 "k8s.io/api/autoscaling/v1"
 	v2 "k8s.io/api/autoscaling/v2"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/metrics/pkg/apis/external_metrics"
+	runtimeclient "sigs.k8s.io/controller-runtime/pkg/client"
 
 	kedav1alpha1 "github.com/kedacore/keda/v2/apis/keda/v1alpha1"
 	"github.com/kedacore/keda/v2/pkg/mock/mock_client"
@@ -447,7 +450,46 @@ var _ = Describe("fallback", func() {
 		Expect(value).Should(Equal(expectedValue))
 	})
 
-	It("should ignore current replicas when behavior is 'static'", func() {
+	It("should count only running, ready Pods via the API reader for Value fallback", func() {
+		so := buildScaledObject(&kedav1alpha1.Fallback{
+			Behavior: kedav1alpha1.FallbackBehaviorStatic,
+			Replicas: 5,
+		}, nil)
+		so.Namespace = "workloads"
+		expectStatusPatch(ctrl, client)
+
+		scale := mock_scale.NewMockScaleInterface(ctrl)
+		scaleClient.EXPECT().Scales(so.Namespace).Return(scale)
+		scale.EXPECT().Get(gomock.Any(), so.Status.ScaleTargetGVKR.GroupVersionResource(), so.Spec.ScaleTargetRef.Name, metav1.GetOptions{}).
+			Return(&autoscalingv1.Scale{Status: autoscalingv1.ScaleStatus{Selector: "app=myapp"}}, nil)
+
+		selector, err := labels.Parse("app=myapp")
+		Expect(err).NotTo(HaveOccurred())
+		ready := []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+		apiReader := mock_client.NewMockReader(ctrl)
+		apiReader.EXPECT().List(gomock.Any(), gomock.Any(), runtimeclient.InNamespace(so.Namespace), runtimeclient.MatchingLabelsSelector{Selector: selector}).
+			SetArg(1, corev1.PodList{Items: []corev1.Pod{
+				{Status: corev1.PodStatus{Phase: corev1.PodRunning, Conditions: ready}},
+				{Status: corev1.PodStatus{Phase: corev1.PodRunning, Conditions: ready}},
+				{Status: corev1.PodStatus{Phase: corev1.PodRunning}},
+				{Status: corev1.PodStatus{Phase: corev1.PodPending, Conditions: ready}},
+			}})
+
+		soh := newHandler(client, scaleClient, so)
+		soh.APIReader = apiReader
+		metricSpec := v2.MetricSpec{External: &v2.ExternalMetricSource{Target: v2.MetricTarget{
+			Type:  v2.ValueMetricType,
+			Value: resource.NewQuantity(10, resource.DecimalSI),
+		}}}
+		metrics, active, err := GetMetricsWithFallback(soh, nil, errors.New("scaler error"), metricName, metricSpec)
+
+		Expect(err).NotTo(HaveOccurred())
+		Expect(active).To(BeTrue())
+		Expect(metrics).To(HaveLen(1))
+		Expect(metrics[0].Value.AsApproximateFloat64()).To(Equal(25.0)) // 10 target * 5 replicas / 2 ready Pods
+	})
+
+	It("should ignore current replicas and skip Pod lookup for static AverageValue fallback", func() {
 		scaler.EXPECT().GetMetricsAndActivity(gomock.Any(), gomock.Eq(metricName)).Return(nil, false, errors.New("some error"))
 		startingNumberOfFailures := int32(3)
 		behavior := "static"
@@ -470,8 +512,10 @@ var _ = Describe("fallback", func() {
 		metricSpec := createMetricSpec(10)
 		expectStatusPatch(ctrl, client)
 
+		soh := newHandler(client, scaleClient, so)
+		soh.APIReader = mock_client.NewMockReader(ctrl)
 		metrics, _, err := scaler.GetMetricsAndActivity(context.Background(), metricName)
-		metrics, _, err = GetMetricsWithFallback(newHandler(client, scaleClient, so), metrics, err, metricName, metricSpec)
+		metrics, _, err = GetMetricsWithFallback(soh, metrics, err, metricName, metricSpec)
 
 		Expect(err).ToNot(HaveOccurred())
 		value := metrics[0].Value.AsApproximateFloat64()
