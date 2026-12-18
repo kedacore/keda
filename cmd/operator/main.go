@@ -51,6 +51,7 @@ import (
 	"github.com/kedacore/keda/v2/pkg/k8s"
 	"github.com/kedacore/keda/v2/pkg/metricscollector"
 	"github.com/kedacore/keda/v2/pkg/metricsservice"
+	"github.com/kedacore/keda/v2/pkg/scalerfilter"
 	"github.com/kedacore/keda/v2/pkg/scalers/authentication"
 	"github.com/kedacore/keda/v2/pkg/scaling"
 	"github.com/kedacore/keda/v2/pkg/scaling/resolver"
@@ -101,6 +102,8 @@ func main() {
 	var httpIdleConnTimeout time.Duration
 	var serviceAccountTokenMode string
 	var vaultKubernetesAuthTokenFile string
+	var enabledScalers []string
+	var disabledScalers []string
 	pflag.BoolVar(&enablePrometheusMetrics, "enable-prometheus-metrics", true, "Enable the prometheus metric of keda-operator.")
 	pflag.BoolVar(&enableOpenTelemetryMetrics, "enable-opentelemetry-metrics", false, "Enable the opentelemetry metric of keda-operator.")
 	pflag.BoolVar(&enableHighCardinalityLabels, "enable-high-cardinality-metrics-labels", false, "Enable high-cardinality labels for scaler HTTP request duration and external scaler gRPC client metrics.")
@@ -132,6 +135,8 @@ func main() {
 	pflag.IntVar(&httpMaxIdleConnsPerHost, "http-max-idle-conns-per-host", 1000, "Maximum number of idle HTTP connections to keep per host.")
 	pflag.DurationVar(&httpIdleConnTimeout, "http-idle-conn-timeout", 90*time.Second, "Maximum time an idle HTTP connection remains in the pool. Must be greater than zero.")
 	pflag.StringVar(&serviceAccountTokenMode, "service-account-token-mode", "enforce-audience", "Service account token mode for Vault file tokens and all boundServiceAccountToken minting: enforce-audience (default) or legacy (explicit insecure bypass). Legacy may expose Kubernetes API credentials and logs warnings at startup and on use.")
+	pflag.StringSliceVar(&enabledScalers, scalerfilter.EnabledScalersFlag, nil, "Comma-separated allow-list of scaler trigger types. When set, only these types can be used. Mutually exclusive with --disabled-scalers. Defaults to empty, which enables every scaler.")
+	pflag.StringSliceVar(&disabledScalers, scalerfilter.DisabledScalersFlag, nil, "Comma-separated deny-list of scaler trigger types that cannot be used. Mutually exclusive with --enabled-scalers. Defaults to empty, which enables every scaler.")
 	pflag.StringVar(&vaultKubernetesAuthTokenFile, "vault-kubernetes-auth-token-file", resolver.DefaultVaultKubernetesAuthTokenFile, "Dedicated projected token for the operator's Vault Kubernetes login. The kubelet mints and rotates this token; KEDA needs no TokenRequest permission for this path.")
 	opts := zap.Options{}
 	opts.BindFlags(flag.CommandLine)
@@ -155,6 +160,8 @@ func main() {
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
 	configureHTTPTransportOrDie(httpMaxIdleConns, httpMaxIdleConnsPerHost, httpIdleConnTimeout)
+
+	configureScalerFilterOrDie(enabledScalers, disabledScalers)
 
 	ctx := ctrl.SetupSignalHandler()
 
@@ -420,6 +427,19 @@ func resolveKubernetesAPITimeout() (time.Duration, error) {
 	}
 
 	return *timeoutValue, nil
+}
+
+// configureScalerFilterOrDie installs the scaler filter built from the
+// --enabled-scalers and --disabled-scalers flags.
+func configureScalerFilterOrDie(enabledScalers, disabledScalers []string) {
+	scalerFilter, err := scalerfilter.ConfigureFromFlags(pflag.CommandLine, enabledScalers, disabledScalers)
+	if err != nil {
+		setupLog.Error(err, "invalid scaler filter")
+		os.Exit(1)
+	}
+	if scalerFilter.Active() {
+		setupLog.Info("Scaler filter is active; KEDA will not build scalers for ScaledObjects and ScaledJobs that use a filtered scaler type", "enabledScalers", enabledScalers, "disabledScalers", disabledScalers)
+	}
 }
 
 func configureHTTPTransportOrDie(maxIdleConns, maxIdleConnsPerHost int, idleConnTimeout time.Duration) {

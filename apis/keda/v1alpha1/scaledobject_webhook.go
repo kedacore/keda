@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -42,6 +43,7 @@ import (
 
 	"github.com/kedacore/keda/v2/pkg/eventreason"
 	metricscollector "github.com/kedacore/keda/v2/pkg/metricscollector/webhook"
+	"github.com/kedacore/keda/v2/pkg/scalerfilter"
 )
 
 var scaledobjectlog = logf.Log.WithName("scaledobject-validation-webhook")
@@ -172,6 +174,9 @@ var _ admission.Validator[*ScaledObject] = &ScaledObjectCustomValidator{}
 // ValidateCreate implements webhook.Validator so a webhook will be registered for the type
 func (so *ScaledObject) ValidateCreate(dryRun *bool) (admission.Warnings, error) {
 	scaledobjectlog.V(1).Info("validating scaledobject creation", "namespace", so.Namespace, "name", so.Name, "scaledobject", so)
+	if err := verifyScalerFilter(so.Namespace, so.Name, "create", so.Spec.Triggers, nil); err != nil {
+		return nil, err
+	}
 	return validateWorkload(so, "create", *dryRun)
 }
 
@@ -183,6 +188,9 @@ func (so *ScaledObject) ValidateUpdate(old runtime.Object, dryRun *bool) (admiss
 		return nil, nil
 	}
 
+	if err := verifyScalerFilter(so.Namespace, so.Name, "update", so.Spec.Triggers, old.(*ScaledObject).Spec.Triggers); err != nil {
+		return nil, err
+	}
 	return validateWorkload(so, "update", *dryRun)
 }
 
@@ -298,6 +306,25 @@ func verifyTriggers(incomingObject any, action string, _ bool) error {
 		metricscollector.RecordScaledObjectValidatingErrors(namespace, action, "incorrect-triggers")
 	}
 	return err
+}
+
+// verifyScalerFilter rejects triggers whose scaler type is filtered on this
+// KEDA instance. Types that the object already used before the update are
+// exempt, so an existing object can still be paused, relabelled or deleted
+// after its scaler type was filtered. The operator refuses to build a filtered
+// scaler in any case.
+func verifyScalerFilter(namespace, name, action string, triggers, oldTriggers []ScaleTriggers) error {
+	for _, trigger := range triggers {
+		if slices.ContainsFunc(oldTriggers, func(old ScaleTriggers) bool { return old.Type == trigger.Type }) {
+			continue
+		}
+		if err := scalerfilter.Check(trigger.Type); err != nil {
+			scaledobjectlog.WithValues("name", name).Error(err, "validation error")
+			metricscollector.RecordScaledObjectValidatingErrors(namespace, action, "disabled-scaler")
+			return err
+		}
+	}
+	return nil
 }
 
 func verifyHpas(incomingSo *ScaledObject, action string, _ bool) (admission.Warnings, error) {
