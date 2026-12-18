@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -499,6 +500,40 @@ var _ = Describe("fallback", func() {
 		Expect(active).To(BeTrue())
 		Expect(metrics).To(HaveLen(1))
 		Expect(metrics[0].Value.AsApproximateFloat64()).To(Equal(25.0)) // 10 target * 5 replicas / 2 ready Pods
+	})
+
+	It("should bound the scale lookup and a stalled Pod list with one deadline", func() {
+		so := buildScaledObject(nil, nil)
+		so.Spec.PollingInterval = new(int32(0))
+		uncachedPodReader := mock_client.NewMockReader(ctrl)
+		soh := newHandler(client, scaleClient, so)
+		soh.UncachedPodReader = uncachedPodReader
+		soh.KubernetesAPITimeout = 20 * time.Millisecond
+
+		var scaleDeadline time.Time
+		scale := mock_scale.NewMockScaleInterface(ctrl)
+		scaleClient.EXPECT().Scales(so.Namespace).Return(scale)
+		scale.EXPECT().Get(gomock.Any(), gomock.Any(), so.Spec.ScaleTargetRef.Name, gomock.Any()).
+			DoAndReturn(func(ctx context.Context, _ schema.GroupVersionResource, _ string, _ metav1.GetOptions) (*autoscalingv1.Scale, error) {
+				var ok bool
+				scaleDeadline, ok = ctx.Deadline()
+				Expect(ok).To(BeTrue())
+				Expect(scaleDeadline).To(BeTemporally("<=", time.Now().Add(soh.KubernetesAPITimeout)))
+				return &autoscalingv1.Scale{Status: autoscalingv1.ScaleStatus{Selector: "app=myapp"}}, nil
+			})
+		uncachedPodReader.EXPECT().List(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+			DoAndReturn(func(ctx context.Context, _ runtimeclient.ObjectList, _ ...runtimeclient.ListOption) error {
+				deadline, ok := ctx.Deadline()
+				Expect(ok).To(BeTrue())
+				Expect(deadline).To(Equal(scaleDeadline))
+				<-ctx.Done()
+				return ctx.Err()
+			})
+
+		startedAt := time.Now()
+		_, err := getReadyReplicasCount(soh)
+		Expect(err).To(MatchError(context.DeadlineExceeded))
+		Expect(scaleDeadline).To(BeTemporally(">=", startedAt.Add(soh.KubernetesAPITimeout)))
 	})
 
 	It("should ignore current replicas when behavior is 'static'", func() {
