@@ -451,19 +451,19 @@ var _ = Describe("fallback", func() {
 	})
 
 	It("should list Pods only for the Value metric on a ScaledObject with both metric types", func() {
-		scaledObject := buildScaledObject(&kedav1alpha1.Fallback{
+		so := buildScaledObject(&kedav1alpha1.Fallback{
 			Behavior: kedav1alpha1.FallbackBehaviorStatic,
 			Replicas: 5,
 		}, nil)
-		scaledObject.Namespace = "workloads"
+		so.Namespace = "workloads"
 		uncachedPodReader := mock_client.NewMockReader(ctrl)
-		handler := newHandler(client, scaleClient, scaledObject)
-		handler.UncachedPodReader = uncachedPodReader
+		soh := newHandler(client, scaleClient, so)
+		soh.UncachedPodReader = uncachedPodReader
 		scalerErr := errors.New("scaler error")
 
 		By("patching status without reading the scale or Pods for AverageValue")
 		expectStatusPatch(ctrl, client)
-		metrics, active, err := GetMetricsWithFallback(handler, nil, scalerErr, "requests-per-pod", createMetricSpec(10))
+		metrics, active, err := GetMetricsWithFallback(soh, nil, scalerErr, "requests-per-pod", createMetricSpec(10))
 		Expect(err).NotTo(HaveOccurred())
 		Expect(active).To(BeTrue())
 		Expect(metrics).To(HaveLen(1))
@@ -472,14 +472,14 @@ var _ = Describe("fallback", func() {
 		By("patching status and counting running, ready Pods through the uncached reader for Value")
 		expectStatusPatch(ctrl, client)
 		scale := mock_scale.NewMockScaleInterface(ctrl)
-		scaleClient.EXPECT().Scales(scaledObject.Namespace).Return(scale)
-		scale.EXPECT().Get(gomock.Any(), scaledObject.Status.ScaleTargetGVKR.GroupVersionResource(), scaledObject.Spec.ScaleTargetRef.Name, metav1.GetOptions{}).
+		scaleClient.EXPECT().Scales(so.Namespace).Return(scale)
+		scale.EXPECT().Get(gomock.Any(), so.Status.ScaleTargetGVKR.GroupVersionResource(), so.Spec.ScaleTargetRef.Name, metav1.GetOptions{}).
 			Return(&autoscalingv1.Scale{Status: autoscalingv1.ScaleStatus{Selector: "app=myapp"}}, nil)
 
 		selector, err := labels.Parse("app=myapp")
 		Expect(err).NotTo(HaveOccurred())
 		ready := []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
-		uncachedPodReader.EXPECT().List(gomock.Any(), gomock.Any(), runtimeclient.InNamespace(scaledObject.Namespace), runtimeclient.MatchingLabelsSelector{Selector: selector}).
+		uncachedPodReader.EXPECT().List(gomock.Any(), gomock.Any(), runtimeclient.InNamespace(so.Namespace), runtimeclient.MatchingLabelsSelector{Selector: selector}).
 			SetArg(1, corev1.PodList{Items: []corev1.Pod{
 				{Status: corev1.PodStatus{Phase: corev1.PodRunning, Conditions: ready}},
 				{Status: corev1.PodStatus{Phase: corev1.PodRunning, Conditions: ready}},
@@ -487,7 +487,7 @@ var _ = Describe("fallback", func() {
 				{Status: corev1.PodStatus{Phase: corev1.PodPending, Conditions: ready}},
 			}})
 
-		metrics, active, err = GetMetricsWithFallback(handler, nil, scalerErr, "queue-depth", v2.MetricSpec{
+		metrics, active, err = GetMetricsWithFallback(soh, nil, scalerErr, "queue-depth", v2.MetricSpec{
 			External: &v2.ExternalMetricSource{
 				Target: v2.MetricTarget{
 					Type:  v2.ValueMetricType,
