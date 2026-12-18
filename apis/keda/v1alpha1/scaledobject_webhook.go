@@ -174,10 +174,7 @@ var _ admission.Validator[*ScaledObject] = &ScaledObjectCustomValidator{}
 // ValidateCreate implements webhook.Validator so a webhook will be registered for the type
 func (so *ScaledObject) ValidateCreate(dryRun *bool) (admission.Warnings, error) {
 	scaledobjectlog.V(1).Info("validating scaledobject creation", "namespace", so.Namespace, "name", so.Name, "scaledobject", so)
-	if err := verifyScalerFilter(so.Namespace, so.Name, "create", so.Spec.Triggers, nil); err != nil {
-		return nil, err
-	}
-	return validateWorkload(so, "create", *dryRun)
+	return validateWorkload(so, nil, "create", *dryRun)
 }
 
 func (so *ScaledObject) ValidateUpdate(old runtime.Object, dryRun *bool) (admission.Warnings, error) {
@@ -188,10 +185,7 @@ func (so *ScaledObject) ValidateUpdate(old runtime.Object, dryRun *bool) (admiss
 		return nil, nil
 	}
 
-	if err := verifyScalerFilter(so.Namespace, so.Name, "update", so.Spec.Triggers, old.(*ScaledObject).Spec.Triggers); err != nil {
-		return nil, err
-	}
-	return validateWorkload(so, "update", *dryRun)
+	return validateWorkload(so, old.(*ScaledObject).Spec.Triggers, "update", *dryRun)
 }
 
 func (so *ScaledObject) ValidateDelete(_ *bool) (admission.Warnings, error) {
@@ -203,8 +197,14 @@ func isRemovingFinalizer(so *ScaledObject, old runtime.Object) bool {
 	return len(so.Finalizers) < len(oldSo.Finalizers) && equality.Semantic.DeepEqual(so.Spec, oldSo.Spec)
 }
 
-func validateWorkload(so *ScaledObject, action string, dryRun bool) (admission.Warnings, error) {
+// validateWorkload validates a ScaledObject. oldTriggers holds the triggers the
+// object had before an update and is nil on create.
+func validateWorkload(so *ScaledObject, oldTriggers []ScaleTriggers, action string, dryRun bool) (admission.Warnings, error) {
 	metricscollector.RecordScaledObjectValidatingTotal(so.Namespace, action)
+
+	if err := verifyScalerFilter(so.Namespace, so.Name, action, so.Spec.Triggers, oldTriggers); err != nil {
+		return nil, err
+	}
 
 	var allWarnings admission.Warnings
 

@@ -43,6 +43,7 @@ import (
 	"github.com/kedacore/keda/v2/pkg/eventemitter"
 	"github.com/kedacore/keda/v2/pkg/eventreason"
 	"github.com/kedacore/keda/v2/pkg/metricscollector"
+	"github.com/kedacore/keda/v2/pkg/scalerfilter"
 	"github.com/kedacore/keda/v2/pkg/scalers/authentication"
 	"github.com/kedacore/keda/v2/pkg/scaling"
 	kedastatus "github.com/kedacore/keda/v2/pkg/status"
@@ -203,6 +204,13 @@ func (r *ScaledJobReconciler) reconcileScaledJob(ctx context.Context, logger log
 		return "Cannot update ScaledJob status with triggers'names and authentications'names", err
 	}
 
+	// Checked before the Jobs of the previous version are cleaned up, so that
+	// a ScaledJob with a filtered scaler type does not lose its running Jobs
+	// only to find out afterwards that its scalers cannot be built.
+	if msg, err := r.checkScalerFilter(ctx, logger, scaledJob); err != nil {
+		return msg, err
+	}
+
 	// nosemgrep: trailofbits.go.invalid-usage-of-modified-variable.invalid-usage-of-modified-variable
 	msg, err := r.deletePreviousVersionScaleJobs(ctx, logger, scaledJob)
 	if err != nil {
@@ -264,6 +272,22 @@ func (r *ScaledJobReconciler) checkIfPaused(ctx context.Context, logger logr.Log
 		r.EventEmitter.Emit(scaledJob, scaledJob.Namespace, corev1.EventTypeNormal, eventingv1alpha1.ScaledJobUnpausedType, eventreason.ScaledJobUnpaused, msg)
 	}
 	return false, nil
+}
+
+// checkScalerFilter returns an error when the ScaledJob uses a scaler type that
+// is filtered on this KEDA instance. It also stops the scale loop, because a
+// loop that was started before the trigger was added or filtered would keep
+// acting on the ScaledJob.
+func (r *ScaledJobReconciler) checkScalerFilter(ctx context.Context, logger logr.Logger, scaledJob *kedav1alpha1.ScaledJob) (string, error) {
+	for _, trigger := range scaledJob.Spec.Triggers {
+		if err := scalerfilter.Check(trigger.Type); err != nil {
+			if stopErr := r.stopScaleLoop(ctx, logger, scaledJob); stopErr != nil {
+				return "Failed to stop the scale loop of a ScaledJob that uses a disabled scaler", stopErr
+			}
+			return fmt.Sprintf("ScaledJob cannot be scaled: %s", err), err
+		}
+	}
+	return "", nil
 }
 
 // Delete Jobs owned by the previous version of the scaledJob based on the rolloutStrategy given for this scaledJob, if any

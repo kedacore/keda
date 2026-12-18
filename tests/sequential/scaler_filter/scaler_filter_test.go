@@ -13,8 +13,10 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	appsv1 "k8s.io/api/apps/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/util/retry"
 
 	. "github.com/kedacore/keda/v2/tests/helper"
 )
@@ -169,9 +171,14 @@ func TestScalerFilter(t *testing.T) {
 	testScalesWithoutFilter(t, kc)
 
 	// Registered before the filter is set so that the KEDA installation is
-	// restored for the tests that follow, also when an assertion fails.
+	// restored for the tests that follow, also when an assertion fails. Each
+	// deployment has its own cleanup, so a failure to restore one of them
+	// does not keep the other from being restored.
 	t.Cleanup(func() {
-		enableAllScalers(t, kc)
+		removeDisabledScalersArg(t, kc, KEDAAdmissionWebhooks, webhooksContainerName)
+	})
+	t.Cleanup(func() {
+		removeDisabledScalersArg(t, kc, KEDAOperator, KEDAOperator)
 	})
 	disableScaler(t, kc)
 
@@ -275,15 +282,17 @@ func disableScaler(t *testing.T, kc *kubernetes.Clientset) {
 func enableAllScalers(t *testing.T, kc *kubernetes.Clientset) {
 	t.Log("--- enabling all scalers ---")
 
-	removeDeploymentContainerArg(t, kc, KEDAOperator, KEDANamespace, KEDAOperator, disabledScalersFlag)
-	removeDeploymentContainerArg(t, kc, KEDAAdmissionWebhooks, KEDANamespace, webhooksContainerName, disabledScalersFlag)
+	removeDisabledScalersArg(t, kc, KEDAOperator, KEDAOperator)
+	removeDisabledScalersArg(t, kc, KEDAAdmissionWebhooks, webhooksContainerName)
 }
 
-// removeDeploymentContainerArg removes a flag from a container and waits for
-// the rollout. The flag has to be removed instead of emptied, because KEDA
-// refuses to start with an empty scaler list. It does nothing when the flag is
-// not set, so it is safe to call more than once.
-func removeDeploymentContainerArg(t *testing.T, kc *kubernetes.Clientset, name, namespace, containerName, flagName string) {
+// removeDisabledScalersArg removes the --disabled-scalers flag from a container
+// of a KEDA deployment and waits for the rollout. The flag has to be removed
+// instead of emptied, because KEDA refuses to start with an empty scaler list.
+// It does nothing when the flag is not set, so it is safe to call more than
+// once.
+func removeDisabledScalersArg(t *testing.T, kc *kubernetes.Clientset, name, containerName string) {
+	const namespace, flagName = KEDANamespace, disabledScalersFlag
 	t.Helper()
 
 	// Not t.Context(): this also runs from t.Cleanup, where that context is
@@ -291,26 +300,37 @@ func removeDeploymentContainerArg(t *testing.T, kc *kubernetes.Clientset, name, 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 
-	deployment, err := kc.AppsV1().Deployments(namespace).Get(ctx, name, metav1.GetOptions{})
-	require.NoErrorf(t, err, "cannot get deployment %s/%s - %s", namespace, name, err)
-
-	removed := false
-	for i, container := range deployment.Spec.Template.Spec.Containers {
-		if container.Name != containerName {
-			continue
+	// The deployment controller can update the deployment between the read
+	// and the write, for example while a rollout is still in progress.
+	var updatedDeployment *appsv1.Deployment
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		deployment, err := kc.AppsV1().Deployments(namespace).Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			return err
 		}
-		args := slices.DeleteFunc(slices.Clone(container.Args), func(arg string) bool {
-			return arg == flagName || strings.HasPrefix(arg, flagName+"=")
-		})
-		removed = len(args) != len(container.Args)
-		deployment.Spec.Template.Spec.Containers[i].Args = args
-	}
-	if !removed {
+
+		removed := false
+		for i, container := range deployment.Spec.Template.Spec.Containers {
+			if container.Name != containerName {
+				continue
+			}
+			args := slices.DeleteFunc(slices.Clone(container.Args), func(arg string) bool {
+				return arg == flagName || strings.HasPrefix(arg, flagName+"=")
+			})
+			removed = len(args) != len(container.Args)
+			deployment.Spec.Template.Spec.Containers[i].Args = args
+		}
+		if !removed {
+			return nil
+		}
+
+		updatedDeployment, err = kc.AppsV1().Deployments(namespace).Update(ctx, deployment, metav1.UpdateOptions{})
+		return err
+	})
+	require.NoErrorf(t, err, "cannot remove %s from deployment %s/%s - %s", flagName, namespace, name, err)
+	if updatedDeployment == nil {
 		return
 	}
-
-	updatedDeployment, err := kc.AppsV1().Deployments(namespace).Update(ctx, deployment, metav1.UpdateOptions{})
-	require.NoErrorf(t, err, "cannot update deployment %s/%s - %s", namespace, name, err)
 
 	targetReplicas := int32(1)
 	if updatedDeployment.Spec.Replicas != nil {

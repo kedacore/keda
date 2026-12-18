@@ -21,6 +21,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/kedacore/keda/v2/pkg/scalerfilter"
 )
@@ -87,4 +88,48 @@ func TestScaledJobWebhookScalerFilter(t *testing.T) {
 
 	_, err = newScaledJob(nil, "cron", "kafka").ValidateUpdate(newScaledJob(nil, "cron"), &dryRun)
 	require.ErrorContains(t, err, `scaler type "kafka" is disabled`)
+}
+
+// TestScaledObjectWebhookCountsFilteredRequest verifies that a request the
+// scaler filter rejects is counted as a validation as well as an error, so
+// that the error counter cannot exceed the validation counter.
+func TestScaledObjectWebhookCountsFilteredRequest(t *testing.T) {
+	t.Cleanup(scalerfilter.Reset)
+	_, err := scalerfilter.Configure(nil, []string{"kafka"})
+	require.NoError(t, err)
+
+	const namespace = "scaler-filter-metrics-test"
+	counterValue := func(name string) float64 {
+		families, err := metrics.Registry.Gather()
+		require.NoError(t, err)
+		var total float64
+		for _, family := range families {
+			if family.GetName() != name {
+				continue
+			}
+			for _, metric := range family.GetMetric() {
+				for _, label := range metric.GetLabel() {
+					if label.GetName() == "namespace" && label.GetValue() == namespace {
+						total += metric.GetCounter().GetValue()
+					}
+				}
+			}
+		}
+		return total
+	}
+
+	const validations = "keda_webhook_scaled_object_validations_total"
+	const validationErrors = "keda_webhook_scaled_object_validation_errors_total"
+	validationsBefore, errorsBefore := counterValue(validations), counterValue(validationErrors)
+
+	dryRun := false
+	so := &ScaledObject{
+		ObjectMeta: metav1.ObjectMeta{Name: "so", Namespace: namespace},
+		Spec:       ScaledObjectSpec{Triggers: []ScaleTriggers{{Type: "kafka"}}},
+	}
+	_, err = so.ValidateCreate(&dryRun)
+	require.ErrorContains(t, err, `scaler type "kafka" is disabled`)
+
+	require.InDelta(t, 1, counterValue(validations)-validationsBefore, 0)
+	require.InDelta(t, 1, counterValue(validationErrors)-errorsBefore, 0)
 }
