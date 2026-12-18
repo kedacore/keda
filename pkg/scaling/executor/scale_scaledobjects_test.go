@@ -29,6 +29,7 @@ import (
 	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	corev1 "k8s.io/api/core/v1"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -1284,6 +1285,365 @@ func TestRequestScale_HPAScalingDisabled_HPAActiveTrueWithDistinctReason(t *test
 	assert.True(t, hpaActiveCond.IsTrue(), "ScalingDisabled must still be reported as HPAActive=True, not unhealthy")
 	assert.Equal(t, v1alpha1.ScaledObjectConditionHPAScalingDisabledReason, hpaActiveCond.Reason, "the reason must distinguish this from a normally-scaling HPA")
 	assert.Equal(t, "scaling is disabled since the replica count of the target is zero", hpaActiveCond.Message)
+}
+
+func TestRequestScale_DoesNotUpdateLastActiveTimeWhenCooldownIsIrrelevant(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	mockClient := mock_client.NewMockClient(ctrl)
+	recorder := events.NewFakeRecorder(1)
+	mockScaleClient := mock_scale.NewMockScalesGetter(ctrl)
+	exec := NewScaleExecutor(mockClient, mockScaleClient, nil, kubernetesAPITimeout, recorder)
+
+	so := newSOWithHPA()
+	so.Status.Conditions = *v1alpha1.GetInitializedConditions()
+
+	mockDeploymentGet(mockClient)
+	mockHealthyHPA(mockClient)
+
+	result := exec.RequestScale(context.Background(), &so, true, false, ScaleExecutorOptions{})
+
+	assert.Nil(t, result.LastActiveTime)
+}
+
+func TestRequestScale_InitializesLastActiveTimeWithDefaultMinAndCooldown(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	mockClient := mock_client.NewMockClient(ctrl)
+	recorder := events.NewFakeRecorder(1)
+	mockScaleClient := mock_scale.NewMockScalesGetter(ctrl)
+	exec := NewScaleExecutor(mockClient, mockScaleClient, nil, kubernetesAPITimeout, recorder)
+
+	so := newSOWithHPA()
+	so.Spec.MinReplicaCount = nil
+	so.Spec.CooldownPeriod = nil
+	so.Status.Conditions = *v1alpha1.GetInitializedConditions()
+
+	mockDeploymentGet(mockClient)
+	mockHealthyHPA(mockClient)
+
+	result := exec.RequestScale(context.Background(), &so, true, false, ScaleExecutorOptions{})
+
+	if assert.NotNil(t, result.LastActiveTime) {
+		assert.WithinDuration(t, time.Now(), result.LastActiveTime.Time, time.Second)
+	}
+}
+
+func TestRequestScale_UsesDefaultCooldownForLastActiveTimeThrottle(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	mockClient := mock_client.NewMockClient(ctrl)
+	recorder := events.NewFakeRecorder(1)
+	mockScaleClient := mock_scale.NewMockScalesGetter(ctrl)
+	exec := NewScaleExecutor(mockClient, mockScaleClient, nil, kubernetesAPITimeout, recorder)
+
+	so := newSOWithHPA()
+	so.Spec.MinReplicaCount = nil
+	so.Status.Conditions = *v1alpha1.GetInitializedConditions()
+	previousTime := v1.NewTime(time.Now().Add(-140 * time.Second))
+	so.Status.LastActiveTime = &previousTime
+
+	mockDeploymentGet(mockClient)
+	mockHealthyHPA(mockClient)
+
+	result := exec.RequestScale(context.Background(), &so, true, false, ScaleExecutorOptions{})
+
+	assert.Nil(t, result.LastActiveTime)
+}
+
+func TestRequestScale_ThrottlesActiveIdleWorkload(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	mockClient := mock_client.NewMockClient(ctrl)
+	recorder := events.NewFakeRecorder(1)
+	mockScaleClient := mock_scale.NewMockScalesGetter(ctrl)
+	exec := NewScaleExecutor(mockClient, mockScaleClient, nil, kubernetesAPITimeout, recorder)
+
+	so := newSOWithHPA()
+	idleReplicas := int32(0)
+	so.Spec.IdleReplicaCount = &idleReplicas
+	so.Status.Conditions = *v1alpha1.GetInitializedConditions()
+	previousTime := v1.NewTime(time.Now().Add(-120 * time.Second))
+	so.Status.LastActiveTime = &previousTime
+
+	mockDeploymentGet(mockClient)
+	mockHealthyHPA(mockClient)
+
+	result := exec.RequestScale(context.Background(), &so, true, false, ScaleExecutorOptions{})
+
+	assert.Nil(t, result.LastActiveTime)
+}
+
+func TestRequestScale_ThrottlesLastActiveTimeByHalfCooldown(t *testing.T) {
+	tests := []struct {
+		name          string
+		cooldown      int32
+		lastActiveAge time.Duration
+		wantUpdate    bool
+	}{
+		{name: "younger than half cooldown", cooldown: 300, lastActiveAge: 140 * time.Second},
+		{name: "older than half cooldown", cooldown: 300, lastActiveAge: 160 * time.Second, wantUpdate: true},
+		{name: "zero cooldown", cooldown: 0, lastActiveAge: time.Hour},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			mockClient := mock_client.NewMockClient(ctrl)
+			recorder := events.NewFakeRecorder(1)
+			mockScaleClient := mock_scale.NewMockScalesGetter(ctrl)
+			exec := NewScaleExecutor(mockClient, mockScaleClient, nil, kubernetesAPITimeout, recorder)
+
+			so := newSOWithHPA()
+			minReplicas := int32(0)
+			so.Spec.MinReplicaCount = &minReplicas
+			so.Spec.CooldownPeriod = &test.cooldown
+			so.Status.Conditions = *v1alpha1.GetInitializedConditions()
+			previousTime := v1.NewTime(time.Now().Add(-test.lastActiveAge))
+			so.Status.LastActiveTime = &previousTime
+
+			mockDeploymentGet(mockClient)
+			mockHealthyHPA(mockClient)
+
+			result := exec.RequestScale(context.Background(), &so, true, false, ScaleExecutorOptions{})
+
+			if test.wantUpdate {
+				if assert.NotNil(t, result.LastActiveTime) {
+					assert.True(t, result.LastActiveTime.After(previousTime.Time))
+				}
+			} else {
+				assert.Nil(t, result.LastActiveTime)
+			}
+		})
+	}
+}
+
+func TestRequestScale_ActiveToInactiveUsesFreshTimeForCooldown(t *testing.T) {
+	idleReplicas := int32(0)
+	tests := []struct {
+		name         string
+		minReplicas  int32
+		idleReplicas *int32
+	}{
+		{name: "scale to zero"},
+		{name: "scale to idle replicas", minReplicas: 1, idleReplicas: &idleReplicas},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			mockClient := mock_client.NewMockClient(ctrl)
+			recorder := events.NewFakeRecorder(1)
+			mockScaleClient := mock_scale.NewMockScalesGetter(ctrl)
+			mockScaleInterface := mock_scale.NewMockScaleInterface(ctrl)
+			exec := NewScaleExecutor(mockClient, mockScaleClient, nil, kubernetesAPITimeout, recorder)
+
+			so := newSOWithHPA()
+			so.Spec.MinReplicaCount = &test.minReplicas
+			so.Spec.IdleReplicaCount = test.idleReplicas
+			cooldownPeriod := int32(300)
+			so.Spec.CooldownPeriod = &cooldownPeriod
+			so.Status.Conditions = *v1alpha1.GetInitializedConditions()
+			so.Status.Conditions.SetActiveCondition(v1.ConditionTrue, "ScalerActive", "Scaling is performed because triggers are active")
+			previousTime := v1.NewTime(time.Now().Add(-time.Hour))
+			so.Status.LastActiveTime = &previousTime
+
+			mockDeploymentGet(mockClient)
+			mockHealthyHPA(mockClient)
+			scale := &autoscalingv1.Scale{Spec: autoscalingv1.ScaleSpec{Replicas: 1}}
+			var scaleUpdates int
+			mockScaleClient.EXPECT().Scales(gomock.Any()).Return(mockScaleInterface).AnyTimes()
+			mockScaleInterface.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(scale, nil).AnyTimes()
+			mockScaleInterface.EXPECT().Update(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+				DoAndReturn(func(_ context.Context, _ schema.GroupVersionResource, value *autoscalingv1.Scale, _ v1.UpdateOptions) (*autoscalingv1.Scale, error) {
+					scaleUpdates++
+					return value, nil
+				}).AnyTimes()
+
+			result := exec.RequestScale(context.Background(), &so, false, false, ScaleExecutorOptions{})
+
+			if assert.NotNil(t, result.LastActiveTime) {
+				assert.WithinDuration(t, time.Now(), result.LastActiveTime.Time, time.Second)
+			}
+			assert.Zero(t, scaleUpdates)
+			assert.Equal(t, "ScalerCooldown", result.Conditions.GetActiveCondition().Reason)
+		})
+	}
+}
+
+func TestRequestScale_ActiveToInactiveRecordsTimeWhenCooldownIsIrrelevant(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	mockClient := mock_client.NewMockClient(ctrl)
+	recorder := events.NewFakeRecorder(1)
+	mockScaleClient := mock_scale.NewMockScalesGetter(ctrl)
+	exec := NewScaleExecutor(mockClient, mockScaleClient, nil, kubernetesAPITimeout, recorder)
+
+	so := newSOWithHPA()
+	so.Status.Conditions = *v1alpha1.GetInitializedConditions()
+	so.Status.Conditions.SetActiveCondition(v1.ConditionTrue, "ScalerActive", "Scaling is performed because triggers are active")
+
+	mockDeploymentGet(mockClient)
+	mockHealthyHPA(mockClient)
+
+	result := exec.RequestScale(context.Background(), &so, false, false, ScaleExecutorOptions{})
+
+	if assert.NotNil(t, result.LastActiveTime) {
+		assert.WithinDuration(t, time.Now(), result.LastActiveTime.Time, time.Second)
+	}
+}
+
+func TestRequestScale_ActiveToInactiveRecordsTimeWhenTriggersHaveError(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	mockClient := mock_client.NewMockClient(ctrl)
+	recorder := events.NewFakeRecorder(1)
+	mockScaleClient := mock_scale.NewMockScalesGetter(ctrl)
+	exec := NewScaleExecutor(mockClient, mockScaleClient, nil, kubernetesAPITimeout, recorder)
+
+	so := newSOWithHPA()
+	minReplicas := int32(0)
+	so.Spec.MinReplicaCount = &minReplicas
+	so.Status.Conditions = *v1alpha1.GetInitializedConditions()
+	so.Status.Conditions.SetActiveCondition(v1.ConditionTrue, "ScalerActive", "Scaling is performed because triggers are active")
+
+	mockDeploymentGet(mockClient)
+	mockHealthyHPA(mockClient)
+
+	result := exec.RequestScale(context.Background(), &so, false, true, ScaleExecutorOptions{})
+
+	if assert.NotNil(t, result.LastActiveTime) {
+		assert.WithinDuration(t, time.Now(), result.LastActiveTime.Time, time.Second)
+	}
+	assert.Equal(t, "TriggerError", result.Conditions.GetReadyCondition().Reason)
+}
+
+func TestRequestScale_RepeatedInactiveDoesNotRefreshLastActiveTime(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	mockClient := mock_client.NewMockClient(ctrl)
+	recorder := events.NewFakeRecorder(1)
+	mockScaleClient := mock_scale.NewMockScalesGetter(ctrl)
+	mockScaleInterface := mock_scale.NewMockScaleInterface(ctrl)
+	exec := NewScaleExecutor(mockClient, mockScaleClient, nil, kubernetesAPITimeout, recorder)
+
+	so := newSOWithHPA()
+	minReplicas := int32(0)
+	cooldownPeriod := int32(300)
+	so.Spec.MinReplicaCount = &minReplicas
+	so.Spec.CooldownPeriod = &cooldownPeriod
+	so.Status.Conditions = *v1alpha1.GetInitializedConditions()
+	so.Status.Conditions.SetActiveCondition(v1.ConditionTrue, "ScalerActive", "Scaling is performed because triggers are active")
+	previousTime := v1.NewTime(time.Now().Add(-time.Hour))
+	so.Status.LastActiveTime = &previousTime
+
+	mockDeploymentGet(mockClient)
+	mockDeploymentGet(mockClient)
+	mockHealthyHPA(mockClient)
+	mockHealthyHPA(mockClient)
+	mockScaleClient.EXPECT().Scales(gomock.Any()).Return(mockScaleInterface).Times(0)
+
+	firstResult := exec.RequestScale(context.Background(), &so, false, false, ScaleExecutorOptions{})
+	if !assert.NotNil(t, firstResult.LastActiveTime) {
+		return
+	}
+
+	so.Status.Conditions = firstResult.Conditions
+	so.Status.LastActiveTime = firstResult.LastActiveTime
+	secondResult := exec.RequestScale(context.Background(), &so, false, false, ScaleExecutorOptions{})
+
+	assert.Nil(t, secondResult.LastActiveTime)
+}
+
+func TestRequestScale_ZeroCooldownScalesDownOnInactiveTransition(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	mockClient := mock_client.NewMockClient(ctrl)
+	recorder := events.NewFakeRecorder(1)
+	mockScaleClient := mock_scale.NewMockScalesGetter(ctrl)
+	mockScaleInterface := mock_scale.NewMockScaleInterface(ctrl)
+	exec := NewScaleExecutor(mockClient, mockScaleClient, nil, kubernetesAPITimeout, recorder)
+
+	so := newSOWithHPA()
+	minReplicas := int32(0)
+	cooldownPeriod := int32(0)
+	so.Spec.MinReplicaCount = &minReplicas
+	so.Spec.CooldownPeriod = &cooldownPeriod
+	so.Status.Conditions = *v1alpha1.GetInitializedConditions()
+	so.Status.Conditions.SetActiveCondition(v1.ConditionTrue, "ScalerActive", "Scaling is performed because triggers are active")
+	previousTime := v1.NewTime(time.Now().Add(-time.Hour))
+	so.Status.LastActiveTime = &previousTime
+
+	mockDeploymentGet(mockClient)
+	mockHealthyHPA(mockClient)
+	scale := &autoscalingv1.Scale{Spec: autoscalingv1.ScaleSpec{Replicas: 1}}
+	mockScaleClient.EXPECT().Scales(gomock.Any()).Return(mockScaleInterface).Times(2)
+	mockScaleInterface.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(scale, nil)
+	mockScaleInterface.EXPECT().Update(gomock.Any(), gomock.Any(), gomock.Eq(scale), gomock.Any()).Return(scale, nil)
+
+	result := exec.RequestScale(context.Background(), &so, false, false, ScaleExecutorOptions{})
+
+	assert.NotNil(t, result.LastActiveTime)
+	assert.Zero(t, scale.Spec.Replicas)
+	assert.Equal(t, "ScalerNotActive", result.Conditions.GetActiveCondition().Reason)
+}
+
+func TestRequestScale_UnknownActiveConditionWithRecordedActivityUsesFullCooldown(t *testing.T) {
+	for _, age := range []time.Duration{149 * time.Second, time.Hour} {
+		t.Run(age.String(), func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			mockClient := mock_client.NewMockClient(ctrl)
+			recorder := events.NewFakeRecorder(1)
+			mockScaleClient := mock_scale.NewMockScalesGetter(ctrl)
+			mockScaleInterface := mock_scale.NewMockScaleInterface(ctrl)
+			exec := NewScaleExecutor(mockClient, mockScaleClient, nil, kubernetesAPITimeout, recorder)
+
+			so := newSOWithHPA()
+			minReplicas := int32(0)
+			cooldownPeriod := int32(300)
+			so.Spec.MinReplicaCount = &minReplicas
+			so.Spec.CooldownPeriod = &cooldownPeriod
+			so.Status.Conditions = *v1alpha1.GetInitializedConditions()
+			previousTime := v1.NewTime(time.Now().Add(-age))
+			so.Status.LastActiveTime = &previousTime
+
+			mockDeploymentGet(mockClient)
+			mockHealthyHPA(mockClient)
+			scale := &autoscalingv1.Scale{Spec: autoscalingv1.ScaleSpec{Replicas: 1}}
+			var scaleUpdates int
+			mockScaleClient.EXPECT().Scales(gomock.Any()).Return(mockScaleInterface).AnyTimes()
+			mockScaleInterface.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(scale, nil).AnyTimes()
+			mockScaleInterface.EXPECT().Update(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+				DoAndReturn(func(_ context.Context, _ schema.GroupVersionResource, value *autoscalingv1.Scale, _ v1.UpdateOptions) (*autoscalingv1.Scale, error) {
+					scaleUpdates++
+					return value, nil
+				}).AnyTimes()
+
+			result := exec.RequestScale(context.Background(), &so, false, false, ScaleExecutorOptions{})
+
+			if assert.NotNil(t, result.LastActiveTime) {
+				assert.WithinDuration(t, time.Now(), result.LastActiveTime.Time, time.Second)
+			}
+			assert.Zero(t, scaleUpdates)
+			assert.Equal(t, "ScalerCooldown", result.Conditions.GetActiveCondition().Reason)
+		})
+	}
+}
+
+func TestRequestScale_InitialCooldownAppliesWithoutLastActiveTime(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	mockClient := mock_client.NewMockClient(ctrl)
+	recorder := events.NewFakeRecorder(1)
+	mockScaleClient := mock_scale.NewMockScalesGetter(ctrl)
+	exec := NewScaleExecutor(mockClient, mockScaleClient, nil, kubernetesAPITimeout, recorder)
+
+	so := newSOWithHPA()
+	minReplicas := int32(0)
+	initialCooldownPeriod := int32(60)
+	so.Spec.MinReplicaCount = &minReplicas
+	so.Spec.InitialCooldownPeriod = &initialCooldownPeriod
+	so.CreationTimestamp = v1.NewTime(time.Now().Add(-30 * time.Second))
+	so.Status.Conditions = *v1alpha1.GetInitializedConditions()
+
+	mockDeploymentGet(mockClient)
+	mockHealthyHPA(mockClient)
+
+	result := exec.RequestScale(context.Background(), &so, false, false, ScaleExecutorOptions{})
+
+	assert.Nil(t, result.LastActiveTime)
+	assert.Equal(t, "ScalerCooldown", result.Conditions.GetActiveCondition().Reason)
 }
 
 // TestCheckHPAHealth_CannotObserve_HPAActiveUnchanged proves the tri-state contract of getHPAHealth:

@@ -1660,6 +1660,34 @@ func TestHandleResult_SkipsPatchWhenUnchanged(t *testing.T) {
 	sh.handleResult(context.TODO(), &existingSO, result)
 }
 
+func TestHandleResult_SkipsPatchWhenLastActiveTimeIsNil(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	mockClient := mock_client.NewMockClient(ctrl)
+	sh := scaleHandler{client: mockClient}
+
+	conditions := kedav1alpha1.Conditions{}
+	conditions.SetReadyCondition(metav1.ConditionTrue, kedav1alpha1.ScaledObjectConditionReadySuccessReason, kedav1alpha1.ScaledObjectConditionReadySuccessMessage)
+	conditions.SetActiveCondition(metav1.ConditionTrue, "ScalerActive", "Scaling is performed because triggers are active")
+	conditions.SetHPAActiveCondition(metav1.ConditionTrue, kedav1alpha1.ScaledObjectConditionHPAActiveReason, "HPA is actively scaling")
+	previousTime := metav1.NewTime(time.Now().Add(-time.Minute))
+	existingSO := kedav1alpha1.ScaledObject{
+		ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "ns"},
+		Status: kedav1alpha1.ScaledObjectStatus{
+			Conditions:     conditions,
+			LastActiveTime: &previousTime,
+		},
+	}
+
+	mockClient.EXPECT().Get(gomock.Any(), types.NamespacedName{Name: "test", Namespace: "ns"}, gomock.Any()).
+		DoAndReturn(func(_ context.Context, _ types.NamespacedName, obj *kedav1alpha1.ScaledObject, _ ...any) error {
+			*obj = *existingSO.DeepCopy()
+			return nil
+		})
+	// No Status().Patch expectation: the active steady-state result has no LastActiveTime update.
+
+	sh.handleResult(context.Background(), &existingSO, executor.ScaleResult{Conditions: conditions})
+}
+
 func TestHandleResult_SetsLastActiveTime(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	mockClient := mock_client.NewMockClient(ctrl)
