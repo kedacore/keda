@@ -669,12 +669,10 @@ func (h *scaleHandler) ClearScalersCache(ctx context.Context, scalableObject ked
 /// ----------             ScaledObject related methods               --------- ///
 /// --------------------------------------------------------------------------- ///
 
-// processMetricsWithFallback processes metrics with fallback support and handles metric recording
-func (h *scaleHandler) processMetricsWithFallback(soh fallback.ScaledObjectHandler, rawMetrics []external_metrics.ExternalMetricValue, rawErr error, metricName string, triggerName string, triggerIndex int, metricSpec v2.MetricSpec, sendRawMetricsCondition bool, isMetricActive bool, logger logr.Logger) ([]external_metrics.ExternalMetricValue, bool, error) {
-	// check if we need to set a fallback
-	metrics, fallbackActive, err := fallback.GetMetricsWithFallback(soh, rawMetrics, rawErr, metricName, metricSpec)
-	so := soh.ScaledObject
-
+// recordAndSendMetrics reports the metrics an observation produced to the metrics collector and,
+// when requested, streams them to the raw-metrics subscribers. It never touches the fallback
+// health status, so it is safe to call for an observation that was already processed by fallback.
+func (h *scaleHandler) recordAndSendMetrics(so *kedav1alpha1.ScaledObject, metrics []external_metrics.ExternalMetricValue, err error, triggerName string, triggerIndex int, sendRawMetricsCondition bool, isMetricActive bool, logger logr.Logger) {
 	if err != nil {
 		logger.Error(err, "error getting metric for trigger", "trigger", triggerName)
 	} else {
@@ -689,37 +687,34 @@ func (h *scaleHandler) processMetricsWithFallback(soh fallback.ScaledObjectHandl
 			go h.sendWhenSubscribed(so.Name, so.Namespace, triggerName, isMetricActive, metrics)
 		}
 	}
-
-	return metrics, fallbackActive, err
 }
 
 // observeMetric is the single place a trigger source is observed on behalf of a ScaledObject:
 // it queries the scaler for the given metric, records the query latency and applies fallback
-// processing. When cachedRaw is set (a useCachedMetrics record, refreshed by the scale loop
-// every pollingInterval), it is used as the raw query outcome instead of querying the trigger
-// source. rawMetricsMode selects which raw-metrics subscription source the observation is
+// processing. A cached record already includes the fallback decision. Reuse it without modifying
+// the failure count. rawMetricsMode selects which raw-metrics subscription source the observation is
 // streamed to. The returned error is non-nil only when the scalers cache was replaced mid-read
 // (cache.ErrCacheClosed); the caller should discard the observation, the next iteration uses
 // the fresh cache.
-func (h *scaleHandler) observeMetric(ctx context.Context, logger logr.Logger, scaledObject *kedav1alpha1.ScaledObject, scalersCache *cache.ScalersCache, triggerIndex int, triggerName string, spec v2.MetricSpec, cachedRaw *metricscache.MetricsRecord, rawMetricsMode RawMetricsMode) (metricscache.MetricsRecord, error) {
+func (h *scaleHandler) observeMetric(ctx context.Context, logger logr.Logger, scaledObject *kedav1alpha1.ScaledObject, scalersCache *cache.ScalersCache, triggerIndex int, triggerName string, spec v2.MetricSpec, cachedRecord *metricscache.MetricsRecord, rawMetricsMode RawMetricsMode) (metricscache.MetricsRecord, error) {
 	metricName := spec.External.Metric.Name
 
-	var rawMetrics []external_metrics.ExternalMetricValue
-	var isMetricActive bool
-	var rawErr error
-	if cachedRaw != nil {
-		rawMetrics = cachedRaw.Metric
-		isMetricActive = cachedRaw.IsMetricActive
-		rawErr = cachedRaw.ScalerError
-		logger.V(1).Info("Reading metrics from cache", "scaler", triggerName, "metricName", metricName, "metricsRecord", *cachedRaw)
-	} else {
-		var latency time.Duration
-		rawMetrics, isMetricActive, latency, rawErr = scalersCache.GetMetricsAndActivityForScaler(ctx, triggerIndex, metricName)
-		if latency != -1 {
-			metricscollector.RecordScalerLatency(scaledObject.Namespace, scaledObject.Name, triggerName, triggerIndex, metricName, true, latency)
-		}
-		logger.V(1).Info("Getting metrics and activity from scaler", "scaler", triggerName, "metricName", metricName, "metrics", rawMetrics, "activity", isMetricActive, "scalerError", rawErr)
+	if cachedRecord != nil {
+		// The cached record is the outcome of a real query that the scale loop has already run
+		// through fallback processing. Running fallback again would treat that outcome as a raw
+		// query result: it would count one failure per HPA read, reset the failure count when the
+		// stored record carries fallback values (no error), and mistake the scalingModifiers
+		// placeholder for a healthy metric. Only real queries may update the fallback health
+		// status, so the record is returned as it is.
+		logger.V(1).Info("Reading metrics from cache", "scaler", triggerName, "metricName", metricName, "metricsRecord", *cachedRecord)
+		h.recordAndSendMetrics(scaledObject, cachedRecord.Metric, cachedRecord.ScalerError, triggerName, triggerIndex, shouldSendRawMetrics(rawMetricsMode), cachedRecord.IsMetricActive, logger)
+		return *cachedRecord, nil
 	}
+	rawMetrics, isMetricActive, latency, rawErr := scalersCache.GetMetricsAndActivityForScaler(ctx, triggerIndex, metricName)
+	if latency != -1 {
+		metricscollector.RecordScalerLatency(scaledObject.Namespace, scaledObject.Name, triggerName, triggerIndex, metricName, true, latency)
+	}
+	logger.V(1).Info("Getting metrics and activity from scaler", "scaler", triggerName, "metricName", metricName, "metrics", rawMetrics, "activity", isMetricActive, "scalerError", rawErr)
 	if errors.Is(rawErr, cache.ErrCacheClosed) {
 		return metricscache.MetricsRecord{}, rawErr
 	}
@@ -731,12 +726,14 @@ func (h *scaleHandler) observeMetric(ctx context.Context, logger logr.Logger, sc
 		UpdateLock:   &scalersCache.ScaledObjectUpdateLock,
 		ScaledObject: scaledObject,
 	}
-	metrics, fallbackActive, err := h.processMetricsWithFallback(soh, rawMetrics, rawErr, metricName, triggerName, triggerIndex, spec, shouldSendRawMetrics(rawMetricsMode), isMetricActive, logger)
+	metrics, mode, err := fallback.GetMetricsWithFallbackMode(soh, rawMetrics, rawErr, metricName, spec)
+	h.recordAndSendMetrics(scaledObject, metrics, err, triggerName, triggerIndex, shouldSendRawMetrics(rawMetricsMode), isMetricActive, logger)
 	return metricscache.MetricsRecord{
-		Metric:         metrics,
-		IsMetricActive: isMetricActive,
-		FallbackActive: fallbackActive,
-		ScalerError:    err,
+		Metric:                  metrics,
+		IsMetricActive:          isMetricActive,
+		FallbackActive:          mode == fallback.MetricFallbackWholeObject,
+		FormulaInputUnavailable: mode == fallback.MetricFallbackFormulaInput,
+		ScalerError:             err,
 	}, nil
 }
 
@@ -781,6 +778,7 @@ func (h *scaleHandler) GetScaledObjectMetrics(ctx context.Context, scaledObjectN
 		logger.Error(err, "error getting true metrics array, probably because of invalid cache")
 	}
 	metricTriggerPairList := make(map[string]string)
+	unavailableInputs := make(map[string]struct{})
 	isFallbackActive := false
 
 	// let's check metrics for all scalers in a ScaledObject
@@ -849,14 +847,14 @@ func (h *scaleHandler) GetScaledObjectMetrics(ctx context.Context, scaledObjectN
 					}
 
 					// if cache is defined for this scaler/metric, let's try to hit it first
-					var cachedRaw *metricscache.MetricsRecord
+					var cachedRecord *metricscache.MetricsRecord
 					if scalerConfig.TriggerUseCachedMetrics {
 						if record, found := h.scaledObjectsMetricCache.ReadRecord(scaledObjectIdentifier, metricName); found {
-							cachedRaw = &record
+							cachedRecord = &record
 						}
 					}
 
-					record, err := h.observeMetric(ctx, logger, scaledObject, scalersCache, triggerIndex, triggerName, spec, cachedRaw, RawMetricsHPA)
+					record, err := h.observeMetric(ctx, logger, scaledObject, scalersCache, triggerIndex, triggerName, spec, cachedRecord, RawMetricsHPA)
 					if err != nil {
 						// scalers cache was replaced mid-read, discard the observation
 						results <- result
@@ -876,7 +874,7 @@ func (h *scaleHandler) GetScaledObjectMetrics(ctx context.Context, scaledObjectN
 	for result := range matchingMetricsChan {
 		maps.Copy(metricTriggerPairList, result.metricTriggerPair)
 
-		// The fallback is already handled by processMetricsWithFallback
+		// The fallback decision is part of the observation.
 		if result.record.FallbackActive {
 			isFallbackActive = true
 			fallbackMetrics = append(fallbackMetrics, result.record.Metric...)
@@ -892,6 +890,9 @@ func (h *scaleHandler) GetScaledObjectMetrics(ctx context.Context, scaledObjectN
 
 		metricscollector.RecordScalerError(scaledObjectNamespace, scaledObjectName, result.triggerName, result.triggerIndex, result.metricName, true, result.record.ScalerError)
 		matchingMetrics = append(matchingMetrics, result.record.Metric...)
+		if result.record.FormulaInputUnavailable {
+			unavailableInputs[result.metricName] = struct{}{}
+		}
 	}
 	// invalidate the cache for the ScaledObject, if we hit an error in any scaler
 	// in this case we try to build all scalers (and resolve all secrets/creds) again in the next call
@@ -913,7 +914,21 @@ func (h *scaleHandler) GetScaledObjectMetrics(ctx context.Context, scaledObjectN
 	}
 
 	// handle scalingModifiers here and simply return the matchingMetrics
-	matchingMetrics = modifiers.HandleScalingModifiers(scaledObject, matchingMetrics, metricTriggerPairList, isFallbackActive, fallbackMetrics, scalersCache, logger)
+	var normalizationErr error
+	normalizeValueFallback := func(value float64) (float64, error) {
+		normalized, err := fallback.NormalizeValueFallback(fallback.ScaledObjectHandler{
+			Ctx:          ctx,
+			KubeClient:   h.client,
+			ScaleClient:  h.scaleClient,
+			ScaledObject: scaledObject,
+		}, value)
+		normalizationErr = err
+		return normalized, err
+	}
+	matchingMetrics = modifiers.HandleScalingModifiers(scaledObject, matchingMetrics, metricTriggerPairList, unavailableInputs, isFallbackActive, fallbackMetrics, scalersCache, normalizeValueFallback, logger)
+	if normalizationErr != nil {
+		return nil, fmt.Errorf("cannot normalize Value fallback for %s: %w", metricsName, normalizationErr)
+	}
 	return &external_metrics.ExternalMetricValueList{
 		Items: matchingMetrics,
 	}, nil
@@ -925,14 +940,15 @@ func (h *scaleHandler) GetScaledObjectMetrics(ctx context.Context, scaledObjectN
 // info for calculating the ScaledObjectState
 type scalerState struct {
 	// IsActive will be overridden by formula calculation
-	IsActive        bool
-	TriggerName     string
-	Metrics         []external_metrics.ExternalMetricValue
-	Pairs           map[string]string
-	Records         map[string]metricscache.MetricsRecord
-	Err             error
-	FallbackActive  bool
-	FallbackMetrics []external_metrics.ExternalMetricValue
+	IsActive          bool
+	TriggerName       string
+	Metrics           []external_metrics.ExternalMetricValue
+	Pairs             map[string]string
+	Records           map[string]metricscache.MetricsRecord
+	Err               error
+	FallbackActive    bool
+	FallbackMetrics   []external_metrics.ExternalMetricValue
+	UnavailableInputs []string
 }
 
 // getScaledObjectState returns whether the input ScaledObject:
@@ -948,6 +964,7 @@ func (h *scaleHandler) getScaledObjectState(ctx context.Context, scaledObject *k
 	isScaledObjectError := false
 	metricsRecord := map[string]metricscache.MetricsRecord{}
 	metricTriggerPairList := make(map[string]string)
+	unavailableInputs := make(map[string]struct{})
 	var matchingMetrics []external_metrics.ExternalMetricValue
 	var fallbackMetrics []external_metrics.ExternalMetricValue
 	var activeTriggers []string
@@ -1007,6 +1024,9 @@ func (h *scaleHandler) getScaledObjectState(ctx context.Context, scaledObject *k
 		}
 
 		matchingMetrics = append(matchingMetrics, result.Metrics...)
+		for _, metricName := range result.UnavailableInputs {
+			unavailableInputs[metricName] = struct{}{}
+		}
 		maps.Copy(metricTriggerPairList, result.Pairs)
 		maps.Copy(metricsRecord, result.Records)
 
@@ -1024,7 +1044,7 @@ func (h *scaleHandler) getScaledObjectState(ctx context.Context, scaledObject *k
 	}
 
 	// apply scaling modifiers
-	matchingMetrics = modifiers.HandleScalingModifiers(scaledObject, matchingMetrics, metricTriggerPairList, isFallbackActive, fallbackMetrics, scalersCache, logger)
+	matchingMetrics = modifiers.HandleScalingModifiers(scaledObject, matchingMetrics, metricTriggerPairList, unavailableInputs, isFallbackActive, fallbackMetrics, scalersCache, nil, logger)
 
 	// when we are using formula, we need to reevaluate if it's active here
 	if scaledObject.IsUsingModifiers() {
@@ -1180,6 +1200,9 @@ func (h *scaleHandler) getScalerState(ctx context.Context, scaler scalers.Scaler
 		}
 
 		result.Metrics = append(result.Metrics, metrics...)
+		if record.FormulaInputUnavailable {
+			result.UnavailableInputs = append(result.UnavailableInputs, metricName)
+		}
 
 		// When fallback is active, the scaler should be considered active
 		isActiveOrFallback := fallbackActive || isMetricActive
