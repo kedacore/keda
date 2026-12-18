@@ -162,10 +162,12 @@ func validateSpec(spec *TriggerAuthenticationSpec) (admission.Warnings, error) {
 	// Validate authentication providers that are independent of pod identity up
 	// front, so they are not skipped by the pod-identity switch below (whose
 	// default arm returns early).
-	if spec.AzureServicePrincipal != nil {
-		if err := validateAzureServicePrincipal(spec.AzureServicePrincipal); err != nil {
-			return nil, err
-		}
+	if err := spec.ValidateServiceAccountSelection(); err != nil {
+		return nil, err
+	}
+
+	if err := validateAzureServicePrincipal(spec.AzureServicePrincipal); err != nil {
+		return nil, err
 	}
 
 	if spec.PodIdentity != nil {
@@ -191,33 +193,34 @@ func validateSpec(spec *TriggerAuthenticationSpec) (admission.Warnings, error) {
 					return nil, fmt.Errorf("externalID of PodIdentity requires roleArn to be set")
 				}
 			}
+		case PodIdentityProviderGCPWorkloadServiceAccount:
+			// Validated by ValidateServiceAccountSelection above.
 		default:
 			return nil, nil
 		}
 	}
 
-	if spec.OAuth2 != nil {
-		oauth2 := spec.OAuth2
+	return nil, validateOAuth2(spec.OAuth2)
+}
 
-		if oauth2.Type != OAuth2GrantTypeClientCredentials {
-			return nil, fmt.Errorf("oauth2.type must be 'clientCredentials', got '%s'", oauth2.Type)
-		}
-
-		if oauth2.ClientID == "" {
-			return nil, fmt.Errorf("oauth2.clientId is required when oauth2 is configured")
-		}
-
-		if oauth2.TokenURL == "" {
-			return nil, fmt.Errorf("oauth2.tokenUrl is required when oauth2 is configured")
-		}
-
-		parsedURL, err := url.Parse(oauth2.TokenURL)
-		if err != nil || parsedURL.Scheme == "" || parsedURL.Host == "" || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") {
-			return nil, fmt.Errorf("oauth2.tokenUrl must be a valid http or https URL")
-		}
+func validateOAuth2(oauth2 *OAuth2) error {
+	if oauth2 == nil {
+		return nil
 	}
-
-	return nil, nil
+	if oauth2.Type != OAuth2GrantTypeClientCredentials {
+		return fmt.Errorf("oauth2.type must be 'clientCredentials', got '%s'", oauth2.Type)
+	}
+	if oauth2.ClientID == "" {
+		return fmt.Errorf("oauth2.clientId is required when oauth2 is configured")
+	}
+	if oauth2.TokenURL == "" {
+		return fmt.Errorf("oauth2.tokenUrl is required when oauth2 is configured")
+	}
+	parsedURL, err := url.Parse(oauth2.TokenURL)
+	if err != nil || parsedURL.Scheme == "" || parsedURL.Host == "" || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") {
+		return fmt.Errorf("oauth2.tokenUrl must be a valid http or https URL")
+	}
+	return nil
 }
 
 // validateAzureServicePrincipal admission-validates the azureServicePrincipal
@@ -230,6 +233,9 @@ func validateSpec(spec *TriggerAuthenticationSpec) (admission.Warnings, error) {
 // via AZURE_ENVIRONMENT_FILEPATH, so an unknown name is only rejected at scaler
 // runtime by ParseActiveDirectoryEndpoint rather than at admission time.
 func validateAzureServicePrincipal(servicePrincipal *AzureServicePrincipal) error {
+	if servicePrincipal == nil {
+		return nil
+	}
 	if servicePrincipal.TenantID == "" {
 		return fmt.Errorf("azureServicePrincipal.tenantId is required when azureServicePrincipal is configured")
 	}
