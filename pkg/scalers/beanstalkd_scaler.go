@@ -94,19 +94,21 @@ func parseBeanstalkdMetadata(config *scalersconfig.ScalerConfig) (*BeanstalkdMet
 }
 
 func (s *BeanstalkdScaler) getTubeStats(ctx context.Context) (*tubeStats, error) {
-	errCh := make(chan error)
-	statsCh := make(chan *tubeStats)
+	errCh := make(chan error, 1)
+	statsCh := make(chan *tubeStats, 1)
 
 	go func() {
 		rawStats, err := s.tube.Stats()
 		if err != nil {
 			errCh <- fmt.Errorf("error retrieving stats from beanstalkd: %w", err)
+			return
 		}
 
 		var stats tubeStats
 		err = mapstructure.WeakDecode(rawStats, &stats)
 		if err != nil {
 			errCh <- fmt.Errorf("error decoding stats from beanstalkd: %w", err)
+			return
 		}
 
 		statsCh <- &stats
