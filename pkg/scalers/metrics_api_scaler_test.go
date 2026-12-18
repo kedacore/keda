@@ -14,6 +14,7 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	discoveryV1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -558,6 +559,7 @@ func TestGetEndpointsUrlsFromServiceURL_SelectorFiltersCorrectly(t *testing.T) {
 
 	s := metricsAPIScaler{
 		kubeClient: kubeClient,
+		metadata:   &metricsAPIScalerMetadata{},
 		logger:     logr.Discard(),
 	}
 
@@ -593,6 +595,7 @@ func TestGetEndpointsUrlsFromServiceURL_IPv6(t *testing.T) {
 
 	s := metricsAPIScaler{
 		kubeClient: kubeClient,
+		metadata:   &metricsAPIScalerMetadata{},
 		logger:     logr.Discard(),
 	}
 
@@ -679,6 +682,7 @@ func TestGetEndpointsUrlsFromServiceURL_KeepsQueryString(t *testing.T) {
 
 			s := metricsAPIScaler{
 				kubeClient: kubeClient,
+				metadata:   &metricsAPIScalerMetadata{},
 				logger:     logr.Discard(),
 			}
 
@@ -770,12 +774,146 @@ func TestGetEndpointsUrlsFromServiceURL_DualStack(t *testing.T) {
 
 			s := metricsAPIScaler{
 				kubeClient: kubeClient,
+				metadata:   &metricsAPIScalerMetadata{},
 				logger:     logr.Discard(),
 			}
 
 			urls, err := s.getEndpointsUrlsFromServiceURL(t.Context(), "http://my-service.my-namespace.svc:8080/metrics")
 			assert.NoError(t, err)
 			assert.Equal(t, tt.expected, urls)
+		})
+	}
+}
+
+func TestParseMetricsAPIMetadataIncludeUnreadyEndpointsRequiresAggregation(t *testing.T) {
+	for _, setting := range []string{"false", "true"} {
+		t.Run(setting, func(t *testing.T) {
+			_, err := parseMetricsAPIMetadata(&scalersconfig.ScalerConfig{
+				TriggerMetadata: map[string]string{
+					"url":                     "http://workers.default.svc:8080/metrics",
+					"valueLocation":           "active_connections",
+					"targetValue":             "5",
+					"includeUnreadyEndpoints": setting,
+				},
+			})
+			if setting == "true" {
+				require.ErrorContains(t, err, "includeUnreadyEndpoints requires aggregateFromKubeServiceEndpoints to be true")
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestGetMetricValueIncludeUnreadyEndpoints(t *testing.T) {
+	trueCondition, falseCondition := true, false
+	port := int32(8080)
+	busy := discoveryV1.Endpoint{Addresses: []string{"10.0.0.2"}, Conditions: discoveryV1.EndpointConditions{Ready: &falseCondition, Serving: &falseCondition, Terminating: &falseCondition}}
+	terminating := discoveryV1.Endpoint{Addresses: []string{"10.0.0.4"}, Conditions: discoveryV1.EndpointConditions{Ready: &trueCondition, Terminating: &trueCondition}}
+	mixed := []discoveryV1.Endpoint{
+		{Addresses: []string{"10.0.0.1"}, Conditions: discoveryV1.EndpointConditions{Ready: &trueCondition}},
+		busy,
+		{Addresses: []string{"10.0.0.3"}, Conditions: discoveryV1.EndpointConditions{Ready: &falseCondition}}, // Terminating may be nil.
+		terminating, // publishNotReadyAddresses can leave a terminating endpoint ready.
+		{Addresses: []string{"10.0.0.5"}, Conditions: discoveryV1.EndpointConditions{Ready: &falseCondition, Serving: &trueCondition, Terminating: &trueCondition}},
+		{Addresses: []string{"10.0.0.6"}}, // Nil readiness is accepted by the existing filter.
+		{Addresses: []string{"10.0.0.7"}, Conditions: discoveryV1.EndpointConditions{Terminating: &trueCondition}},
+	}
+	values := map[string]int{"10.0.0.1": 2, "10.0.0.2": 9, "10.0.0.3": 9, "10.0.0.4": 100, "10.0.0.5": 1000, "10.0.0.6": 0, "10.0.0.7": 1000}
+	tests := []struct {
+		name          string
+		setting       string
+		endpoints     []discoveryV1.Endpoint
+		zeroOnNoReady bool
+		scrapeFails   bool
+		wantValue     float64
+		wantErr       string
+		wantScraped   []string
+	}{
+		{
+			name: "default preserves readiness filtering", endpoints: mixed, wantValue: 1102,
+			wantScraped: []string{"10.0.0.1", "10.0.0.4", "10.0.0.6", "10.0.0.7"},
+		},
+		{
+			name: "explicit false preserves readiness filtering", setting: "false", endpoints: mixed, wantValue: 1102,
+			wantScraped: []string{"10.0.0.1", "10.0.0.4", "10.0.0.6", "10.0.0.7"},
+		},
+		{
+			name: "include busy pods but exclude terminating pods", setting: "true", endpoints: mixed, wantValue: 20,
+			wantScraped: []string{"10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.6"},
+		},
+		{
+			name: "unready load is not zeroed", setting: "true", endpoints: []discoveryV1.Endpoint{busy}, zeroOnNoReady: true,
+			wantValue: 9, wantScraped: []string{"10.0.0.2"},
+		},
+		{
+			name: "terminating-only service returns error", setting: "true", endpoints: []discoveryV1.Endpoint{terminating},
+			wantErr: "no endpoints URLs were given for the service name",
+		},
+		{
+			name: "terminating-only service can return zero", setting: "true", endpoints: []discoveryV1.Endpoint{terminating}, zeroOnNoReady: true,
+		},
+		{
+			name: "zero option does not hide scrape errors", setting: "true", endpoints: []discoveryV1.Endpoint{busy}, zeroOnNoReady: true, scrapeFails: true,
+			wantErr: "could not get any metric successfully", wantScraped: []string{"10.0.0.2"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			slice := &discoveryV1.EndpointSlice{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "workers-abc", Namespace: "default",
+					Labels: map[string]string{discoveryV1.LabelServiceName: "workers"},
+				},
+				AddressType: discoveryV1.AddressTypeIPv4,
+				Ports:       []discoveryV1.EndpointPort{{Port: &port}},
+				Endpoints:   tt.endpoints,
+			}
+			metadata := map[string]string{
+				"url":                               "http://workers.default.svc:8080/metrics",
+				"valueLocation":                     "active_connections",
+				"targetValue":                       "5",
+				"aggregateFromKubeServiceEndpoints": "true",
+				"aggregationType":                   "sum",
+			}
+			if tt.setting != "" {
+				metadata["includeUnreadyEndpoints"] = tt.setting
+			}
+			if tt.zeroOnNoReady {
+				metadata["zeroOnNoReadyEndpoints"] = "true"
+			}
+			scaler, err := NewMetricsAPIScaler(&scalersconfig.ScalerConfig{TriggerMetadata: metadata},
+				fake.NewClientBuilder().WithObjects(slice).Build())
+			require.NoError(t, err)
+			s := scaler.(*metricsAPIScaler)
+			transport := &MockHTTPRoundTripper{}
+			for address, value := range values {
+				status := http.StatusOK
+				if tt.scrapeFails {
+					status = http.StatusServiceUnavailable
+				}
+				transport.On("RoundTrip", mock.MatchedBy(func(r *http.Request) bool {
+					return r.URL.Hostname() == address
+				})).Return(&http.Response{
+					StatusCode: status,
+					Body:       io.NopCloser(strings.NewReader(fmt.Sprintf(`{"active_connections": %d}`, value))),
+				}, nil)
+			}
+			s.httpClient.Transport = transport
+
+			value, err := s.getMetricValue(t.Context())
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, tt.wantValue, value)
+			transport.AssertNumberOfCalls(t, "RoundTrip", len(tt.wantScraped))
+			for _, address := range tt.wantScraped {
+				transport.AssertCalled(t, "RoundTrip", mock.MatchedBy(func(r *http.Request) bool {
+					return r.URL.Hostname() == address
+				}))
+			}
 		})
 	}
 }
