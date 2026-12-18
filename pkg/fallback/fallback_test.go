@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -30,10 +31,13 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	autoscalingv1 "k8s.io/api/autoscaling/v1"
 	v2 "k8s.io/api/autoscaling/v2"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/metrics/pkg/apis/external_metrics"
+	runtimeclient "sigs.k8s.io/controller-runtime/pkg/client"
 
 	kedav1alpha1 "github.com/kedacore/keda/v2/apis/keda/v1alpha1"
 	"github.com/kedacore/keda/v2/pkg/mock/mock_client"
@@ -445,6 +449,91 @@ var _ = Describe("fallback", func() {
 		value := metrics[0].Value.AsApproximateFloat64()
 		expectedValue := float64(60) // 6 replicas * 10 target value
 		Expect(value).Should(Equal(expectedValue))
+	})
+
+	It("should list Pods only for the Value metric on a ScaledObject with both metric types", func() {
+		so := buildScaledObject(&kedav1alpha1.Fallback{
+			Behavior: kedav1alpha1.FallbackBehaviorStatic,
+			Replicas: 5,
+		}, nil)
+		so.Namespace = "workloads"
+		uncachedPodReader := mock_client.NewMockReader(ctrl)
+		soh := newHandler(client, scaleClient, so)
+		soh.UncachedPodReader = uncachedPodReader
+		scalerErr := errors.New("scaler error")
+
+		By("patching status without reading the scale or Pods for AverageValue")
+		expectStatusPatch(ctrl, client)
+		metrics, active, err := GetMetricsWithFallback(soh, nil, scalerErr, "requests-per-pod", createMetricSpec(10))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(active).To(BeTrue())
+		Expect(metrics).To(HaveLen(1))
+		Expect(metrics[0].Value.AsApproximateFloat64()).To(Equal(50.0)) // 10 target * 5 replicas
+
+		By("patching status and counting running, ready Pods through the uncached reader for Value")
+		expectStatusPatch(ctrl, client)
+		scale := mock_scale.NewMockScaleInterface(ctrl)
+		scaleClient.EXPECT().Scales(so.Namespace).Return(scale)
+		scale.EXPECT().Get(gomock.Any(), so.Status.ScaleTargetGVKR.GroupVersionResource(), so.Spec.ScaleTargetRef.Name, metav1.GetOptions{}).
+			Return(&autoscalingv1.Scale{Status: autoscalingv1.ScaleStatus{Selector: "app=myapp"}}, nil)
+
+		selector, err := labels.Parse("app=myapp")
+		Expect(err).NotTo(HaveOccurred())
+		ready := []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+		uncachedPodReader.EXPECT().List(gomock.Any(), gomock.Any(), runtimeclient.InNamespace(so.Namespace), runtimeclient.MatchingLabelsSelector{Selector: selector}).
+			SetArg(1, corev1.PodList{Items: []corev1.Pod{
+				{Status: corev1.PodStatus{Phase: corev1.PodRunning, Conditions: ready}},
+				{Status: corev1.PodStatus{Phase: corev1.PodRunning, Conditions: ready}},
+				{Status: corev1.PodStatus{Phase: corev1.PodRunning}},
+				{Status: corev1.PodStatus{Phase: corev1.PodPending, Conditions: ready}},
+			}})
+
+		metrics, active, err = GetMetricsWithFallback(soh, nil, scalerErr, "queue-depth", v2.MetricSpec{
+			External: &v2.ExternalMetricSource{
+				Target: v2.MetricTarget{
+					Type:  v2.ValueMetricType,
+					Value: resource.NewQuantity(10, resource.DecimalSI),
+				},
+			},
+		})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(active).To(BeTrue())
+		Expect(metrics).To(HaveLen(1))
+		Expect(metrics[0].Value.AsApproximateFloat64()).To(Equal(25.0)) // 10 target * 5 replicas / 2 ready Pods
+	})
+
+	It("should bound the scale lookup and a stalled Pod list with one deadline", func() {
+		so := buildScaledObject(nil, nil)
+		so.Spec.PollingInterval = new(int32(0))
+		uncachedPodReader := mock_client.NewMockReader(ctrl)
+		soh := newHandler(client, scaleClient, so)
+		soh.UncachedPodReader = uncachedPodReader
+		soh.KubernetesAPITimeout = 20 * time.Millisecond
+
+		var scaleDeadline time.Time
+		scale := mock_scale.NewMockScaleInterface(ctrl)
+		scaleClient.EXPECT().Scales(so.Namespace).Return(scale)
+		scale.EXPECT().Get(gomock.Any(), gomock.Any(), so.Spec.ScaleTargetRef.Name, gomock.Any()).
+			DoAndReturn(func(ctx context.Context, _ schema.GroupVersionResource, _ string, _ metav1.GetOptions) (*autoscalingv1.Scale, error) {
+				var ok bool
+				scaleDeadline, ok = ctx.Deadline()
+				Expect(ok).To(BeTrue())
+				Expect(scaleDeadline).To(BeTemporally("<=", time.Now().Add(soh.KubernetesAPITimeout)))
+				return &autoscalingv1.Scale{Status: autoscalingv1.ScaleStatus{Selector: "app=myapp"}}, nil
+			})
+		uncachedPodReader.EXPECT().List(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+			DoAndReturn(func(ctx context.Context, _ runtimeclient.ObjectList, _ ...runtimeclient.ListOption) error {
+				deadline, ok := ctx.Deadline()
+				Expect(ok).To(BeTrue())
+				Expect(deadline).To(Equal(scaleDeadline))
+				<-ctx.Done()
+				return ctx.Err()
+			})
+
+		startedAt := time.Now()
+		_, err := getReadyReplicasCount(soh)
+		Expect(err).To(MatchError(context.DeadlineExceeded))
+		Expect(scaleDeadline).To(BeTemporally(">=", startedAt.Add(soh.KubernetesAPITimeout)))
 	})
 
 	It("should ignore current replicas when behavior is 'static'", func() {

@@ -86,6 +86,7 @@ type ScaleHandler interface {
 
 type scaleHandler struct {
 	client                   client.Client
+	uncachedPodReader        client.Reader
 	scaleClient              k8s.ScalesGetter
 	scaleLoopContexts        *sync.Map
 	scaleExecutor            executor.ScaleExecutor
@@ -106,9 +107,10 @@ type scaleHandler struct {
 }
 
 // NewScaleHandler creates a ScaleHandler object
-func NewScaleHandler(client client.Client, scaleClient k8s.ScalesGetter, reconcilerScheme *runtime.Scheme, globalHTTPTimeout, kubernetesAPITimeout time.Duration, recorder events.EventRecorder, authClientSet *authentication.AuthClientSet) ScaleHandler {
+func NewScaleHandler(client client.Client, uncachedPodReader client.Reader, scaleClient k8s.ScalesGetter, reconcilerScheme *runtime.Scheme, globalHTTPTimeout, kubernetesAPITimeout time.Duration, recorder events.EventRecorder, authClientSet *authentication.AuthClientSet) ScaleHandler {
 	return &scaleHandler{
 		client:                   client,
+		uncachedPodReader:        uncachedPodReader,
 		scaleClient:              scaleClient,
 		scaleLoopContexts:        &sync.Map{},
 		scaleExecutor:            executor.NewScaleExecutor(client, scaleClient, reconcilerScheme, kubernetesAPITimeout, recorder),
@@ -725,11 +727,13 @@ func (h *scaleHandler) observeMetric(ctx context.Context, logger logr.Logger, sc
 	}
 
 	soh := fallback.ScaledObjectHandler{
-		Ctx:          ctx,
-		KubeClient:   h.client,
-		ScaleClient:  h.scaleClient,
-		UpdateLock:   &scalersCache.ScaledObjectUpdateLock,
-		ScaledObject: scaledObject,
+		Ctx:                  ctx,
+		KubeClient:           h.client,
+		UncachedPodReader:    h.uncachedPodReader,
+		ScaleClient:          h.scaleClient,
+		KubernetesAPITimeout: h.kubernetesAPITimeout,
+		UpdateLock:           &scalersCache.ScaledObjectUpdateLock,
+		ScaledObject:         scaledObject,
 	}
 	metrics, fallbackActive, err := h.processMetricsWithFallback(soh, rawMetrics, rawErr, metricName, triggerName, triggerIndex, spec, shouldSendRawMetrics(rawMetricsMode), isMetricActive, logger)
 	return metricscache.MetricsRecord{

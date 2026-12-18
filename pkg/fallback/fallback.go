@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"strconv"
 	"sync"
+	"time"
 
 	v2 "k8s.io/api/autoscaling/v2"
 	v1 "k8s.io/api/core/v1"
@@ -40,13 +41,21 @@ import (
 
 var log = logf.Log.WithName("fallback")
 
-// ScaledObjectHandler encapsulates ScaledObject with necessary clients and locks for performing fallback operations safely in concurrent code
+// ScaledObjectHandler holds the clients and lock used for concurrent fallback operations on a ScaledObject.
+//
+// KubeClient sends status patches directly to the API server. GetCurrentReplicas
+// shares workload informers with the normal scaling loop, so bypassing the cache
+// here would add API calls without eliminating those informers. Normal scaling
+// doesn't require a Pod informer, so fallback uses UncachedPodReader to avoid
+// starting one just to count ready Pods.
 type ScaledObjectHandler struct {
-	Ctx          context.Context
-	KubeClient   runtimeclient.Client
-	ScaleClient  k8s.ScalesGetter
-	UpdateLock   *sync.RWMutex
-	ScaledObject *kedav1alpha1.ScaledObject
+	Ctx                  context.Context
+	KubeClient           runtimeclient.Client
+	UncachedPodReader    runtimeclient.Reader
+	ScaleClient          k8s.ScalesGetter
+	KubernetesAPITimeout time.Duration
+	UpdateLock           *sync.RWMutex
+	ScaledObject         *kedav1alpha1.ScaledObject
 }
 
 // UpdateHealthStatus safely serializes updates to ScaledObject's health status and ships them to kube-api
@@ -202,7 +211,14 @@ func getReadyReplicasCount(soh ScaledObjectHandler) (int32, error) {
 		return -1, fmt.Errorf("")
 	}
 
-	scale, err := soh.ScaleClient.Scales(scaledObject.Namespace).Get(soh.Ctx, scaledObject.Status.ScaleTargetGVKR.GroupVersionResource(), scaledObject.Spec.ScaleTargetRef.Name, metav1.GetOptions{})
+	withTriggers, err := kedav1alpha1.AsDuckWithTriggers(scaledObject)
+	if err != nil {
+		return -1, err
+	}
+	operationCtx, cancel := context.WithTimeout(soh.Ctx, withTriggers.GetPollingInterval()+soh.KubernetesAPITimeout)
+	defer cancel()
+
+	scale, err := soh.ScaleClient.Scales(scaledObject.Namespace).Get(operationCtx, scaledObject.Status.ScaleTargetGVKR.GroupVersionResource(), scaledObject.Spec.ScaleTargetRef.Name, metav1.GetOptions{})
 	if err != nil {
 		return -1, err
 	}
@@ -212,8 +228,11 @@ func getReadyReplicasCount(soh ScaledObjectHandler) (int32, error) {
 		return -1, err
 	}
 
+	// List directly so the API server filters by namespace and selector.
+	// With the cached client, those filters narrow the result, not the
+	// informer's watch, so the operator can cache every Pod in the cluster.
 	podList := v1.PodList{}
-	err = soh.KubeClient.List(soh.Ctx, &podList, runtimeclient.InNamespace(scaledObject.Namespace), runtimeclient.MatchingLabelsSelector{Selector: parsedSelector})
+	err = soh.UncachedPodReader.List(operationCtx, &podList, runtimeclient.InNamespace(scaledObject.Namespace), runtimeclient.MatchingLabelsSelector{Selector: parsedSelector})
 	if err != nil {
 		return -1, err
 	}
