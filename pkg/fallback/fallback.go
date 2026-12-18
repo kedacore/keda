@@ -42,12 +42,12 @@ var log = logf.Log.WithName("fallback")
 
 // ScaledObjectHandler encapsulates ScaledObject with necessary clients and locks for performing fallback operations safely in concurrent code
 type ScaledObjectHandler struct {
-	Ctx          context.Context
-	KubeClient   runtimeclient.Client
-	APIReader    runtimeclient.Reader
-	ScaleClient  k8s.ScalesGetter
-	UpdateLock   *sync.RWMutex
-	ScaledObject *kedav1alpha1.ScaledObject
+	Ctx               context.Context
+	KubeClient        runtimeclient.Client
+	UncachedPodReader runtimeclient.Reader
+	ScaleClient       k8s.ScalesGetter
+	UpdateLock        *sync.RWMutex
+	ScaledObject      *kedav1alpha1.ScaledObject
 }
 
 // UpdateHealthStatus safely serializes updates to ScaledObject's health status and ships them to kube-api
@@ -213,9 +213,11 @@ func getReadyReplicasCount(soh ScaledObjectHandler) (int32, error) {
 		return -1, err
 	}
 
-	// The cached client can start a cluster-wide Pod informer before applying the namespace and selector.
+	// List directly so the API server filters by namespace and selector.
+	// With the cached client, those filters narrow the result, not the
+	// informer's watch, so the operator can cache every Pod in the cluster.
 	podList := v1.PodList{}
-	err = soh.APIReader.List(soh.Ctx, &podList, runtimeclient.InNamespace(scaledObject.Namespace), runtimeclient.MatchingLabelsSelector{Selector: parsedSelector})
+	err = soh.UncachedPodReader.List(soh.Ctx, &podList, runtimeclient.InNamespace(scaledObject.Namespace), runtimeclient.MatchingLabelsSelector{Selector: parsedSelector})
 	if err != nil {
 		return -1, err
 	}

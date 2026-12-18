@@ -450,7 +450,7 @@ var _ = Describe("fallback", func() {
 		Expect(value).Should(Equal(expectedValue))
 	})
 
-	It("should count only running, ready Pods via the API reader for Value fallback", func() {
+	It("should count only running, ready Pods via the uncached Pod reader for Value fallback", func() {
 		so := buildScaledObject(&kedav1alpha1.Fallback{
 			Behavior: kedav1alpha1.FallbackBehaviorStatic,
 			Replicas: 5,
@@ -466,8 +466,8 @@ var _ = Describe("fallback", func() {
 		selector, err := labels.Parse("app=myapp")
 		Expect(err).NotTo(HaveOccurred())
 		ready := []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
-		apiReader := mock_client.NewMockReader(ctrl)
-		apiReader.EXPECT().List(gomock.Any(), gomock.Any(), runtimeclient.InNamespace(so.Namespace), runtimeclient.MatchingLabelsSelector{Selector: selector}).
+		uncachedPodReader := mock_client.NewMockReader(ctrl)
+		uncachedPodReader.EXPECT().List(gomock.Any(), gomock.Any(), runtimeclient.InNamespace(so.Namespace), runtimeclient.MatchingLabelsSelector{Selector: selector}).
 			SetArg(1, corev1.PodList{Items: []corev1.Pod{
 				{Status: corev1.PodStatus{Phase: corev1.PodRunning, Conditions: ready}},
 				{Status: corev1.PodStatus{Phase: corev1.PodRunning, Conditions: ready}},
@@ -476,7 +476,7 @@ var _ = Describe("fallback", func() {
 			}})
 
 		soh := newHandler(client, scaleClient, so)
-		soh.APIReader = apiReader
+		soh.UncachedPodReader = uncachedPodReader
 		metricSpec := v2.MetricSpec{External: &v2.ExternalMetricSource{Target: v2.MetricTarget{
 			Type:  v2.ValueMetricType,
 			Value: resource.NewQuantity(10, resource.DecimalSI),
@@ -513,7 +513,7 @@ var _ = Describe("fallback", func() {
 		expectStatusPatch(ctrl, client)
 
 		soh := newHandler(client, scaleClient, so)
-		soh.APIReader = mock_client.NewMockReader(ctrl)
+		soh.UncachedPodReader = mock_client.NewMockReader(ctrl)
 		metrics, _, err := scaler.GetMetricsAndActivity(context.Background(), metricName)
 		metrics, _, err = GetMetricsWithFallback(soh, metrics, err, metricName, metricSpec)
 
