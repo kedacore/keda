@@ -23,6 +23,8 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/health"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -137,23 +139,20 @@ func NewGrpcServer(scaleHandler *scaling.ScaleHandler, address, certDir string, 
 	}
 }
 
-func (s *GrpcServer) startServer() error {
-	lis, err := net.Listen("tcp", s.address)
-	if err != nil {
-		return fmt.Errorf("failed to listen: %w", err)
-	}
-
-	if err := s.server.Serve(lis); err != nil {
-		return fmt.Errorf("failed to serve: %w", err)
-	}
-
-	return nil
-}
-
 // Start starts a new gRPC Metrics Service, this implements Runnable interface
 // of controller-runtime Manager, so we can use mgr.Add() to start this component.
 func (s *GrpcServer) Start(ctx context.Context) error {
-	<-s.certsReady
+	var lc net.ListenConfig
+	return s.start(ctx, lc.Listen)
+}
+
+func (s *GrpcServer) start(ctx context.Context, listen func(context.Context, string, string) (net.Listener, error)) error {
+	select {
+	case <-s.certsReady:
+	case <-ctx.Done():
+		return nil
+	}
+
 	if s.server == nil {
 		creds, err := utils.LoadGrpcTLSCredentials(ctx, s.certDir, true)
 		if err != nil {
@@ -175,25 +174,24 @@ func (s *GrpcServer) Start(ctx context.Context) error {
 		s.server = grpc.NewServer(grpcServerOpts...)
 		api.RegisterMetricsServiceServer(s.server, s)
 		api.RegisterRawMetricsServiceServer(s.server, s)
+		// This runnable only starts on the leader. The health server reports SERVING for the empty service by default.
+		healthpb.RegisterHealthServer(s.server, health.NewServer())
 	}
 
-	errChan := make(chan error)
-
-	go func() {
-		log.Info("Starting Metrics Service gRPC Server", "address", s.address)
-		if err := s.startServer(); err != nil {
-			err := fmt.Errorf("unable to start Metrics Service gRPC server on address %s, error: %w", s.address, err)
-			log.Error(err, "error starting Metrics Service gRPC server")
-			errChan <- err
+	log.Info("Starting Metrics Service gRPC Server", "address", s.address)
+	listener, err := listen(ctx, "tcp", s.address)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil
 		}
-	}()
-
-	select {
-	case err := <-errChan:
-		return err
-	case <-ctx.Done():
-		return nil
+		return fmt.Errorf("failed to listen for Metrics Service gRPC on %s: %w", s.address, err)
 	}
+	stop := context.AfterFunc(ctx, s.server.Stop)
+	defer stop()
+	if err := s.server.Serve(listener); err != nil && ctx.Err() == nil {
+		return fmt.Errorf("failed to serve Metrics Service gRPC on %s: %w", s.address, err)
+	}
+	return nil
 }
 
 // NeedLeaderElection is needed to implement LeaderElectionRunnable interface
