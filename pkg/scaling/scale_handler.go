@@ -727,12 +727,13 @@ func (h *scaleHandler) observeMetric(ctx context.Context, logger logr.Logger, sc
 	}
 
 	soh := fallback.ScaledObjectHandler{
-		Ctx:               ctx,
-		KubeClient:        h.client,
-		UncachedPodReader: h.uncachedPodReader,
-		ScaleClient:       h.scaleClient,
-		UpdateLock:        &scalersCache.ScaledObjectUpdateLock,
-		ScaledObject:      scaledObject,
+		Ctx:                  ctx,
+		KubeClient:           h.client,
+		UncachedPodReader:    h.uncachedPodReader,
+		ScaleClient:          h.scaleClient,
+		KubernetesAPITimeout: h.kubernetesAPITimeout,
+		UpdateLock:           &scalersCache.ScaledObjectUpdateLock,
+		ScaledObject:         scaledObject,
 	}
 	metrics, fallbackActive, err := h.processMetricsWithFallback(soh, rawMetrics, rawErr, metricName, triggerName, triggerIndex, spec, shouldSendRawMetrics(rawMetricsMode), isMetricActive, logger)
 	return metricscache.MetricsRecord{
