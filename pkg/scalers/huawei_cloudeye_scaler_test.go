@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/Huawei/gophercloud/openstack/ces/v1/metricdata"
 	"github.com/go-logr/logr"
 
 	"github.com/kedacore/keda/v2/pkg/scalers/scalersconfig"
@@ -186,5 +187,63 @@ func TestHuaweiCloudeyeGetMetricSpecForScaling(t *testing.T) {
 		if metricName != testData.name {
 			t.Error("Wrong External metric source name:", metricName, "wanted:", testData.name)
 		}
+	}
+}
+
+func TestCloudEyeMetricValue(t *testing.T) {
+	tests := []struct {
+		name    string
+		datas   []metricdata.MetricData
+		want    float64
+		wantErr string
+	}{
+		{
+			name:    "nil metric list",
+			wantErr: "metric Data list is empty",
+		},
+		{
+			name:    "empty metric list",
+			datas:   []metricdata.MetricData{},
+			wantErr: "metric Data list is empty",
+		},
+		{
+			name: "no datapoints",
+			datas: []metricdata.MetricData{{
+				Datapoints: nil,
+			}},
+			wantErr: "metric Data not received",
+		},
+		{
+			name: "non-float datapoint",
+			datas: []metricdata.MetricData{{
+				Datapoints: []map[string]interface{}{{"average": "3"}},
+			}},
+			wantErr: "metric Data not float64",
+		},
+		{
+			name: "one value",
+			datas: []metricdata.MetricData{{
+				Datapoints: []map[string]interface{}{{"average": 3.5}},
+			}},
+			want: 3.5,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := cloudEyeMetricValue(tt.datas, "average")
+			if tt.wantErr != "" {
+				if err == nil || err.Error() != tt.wantErr {
+					t.Fatalf("got error %v, want %q", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != tt.want {
+				t.Fatalf("got %v, want %v", got, tt.want)
+			}
+		})
 	}
 }
