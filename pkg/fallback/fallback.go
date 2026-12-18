@@ -40,7 +40,13 @@ import (
 
 var log = logf.Log.WithName("fallback")
 
-// ScaledObjectHandler encapsulates ScaledObject with necessary clients and locks for performing fallback operations safely in concurrent code
+// ScaledObjectHandler holds the clients and lock used for concurrent fallback operations on a ScaledObject.
+//
+// KubeClient sends status patches directly to the API server. GetCurrentReplicas
+// shares workload informers with the normal scaling loop, so bypassing the cache
+// here would add API calls without eliminating those informers. Normal scaling
+// doesn't require a Pod informer, so fallback uses UncachedPodReader to avoid
+// starting one just to count ready Pods.
 type ScaledObjectHandler struct {
 	Ctx               context.Context
 	KubeClient        runtimeclient.Client
