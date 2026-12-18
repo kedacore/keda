@@ -398,6 +398,10 @@ func createMetadatas(metadata Parameters, fieldNames []string) []Parameters {
 // getBuildScalerCalls is a function that gets the map of scaler names and the creator function names from the scalers_builder file
 func getBuildScalerCalls(fileName string) (map[string]string, error) {
 	scalerCallers := map[string]string{}
+	scalerTypes := map[string]string{
+		"ExternalScalerType":     scalersconfig.ExternalScalerType,
+		"ExternalPushScalerType": scalersconfig.ExternalPushScalerType,
+	}
 	data, err := os.ReadFile(fileName)
 	if err != nil {
 		return nil, err
@@ -425,8 +429,16 @@ func getBuildScalerCalls(fileName string) (map[string]string, error) {
 					continue
 				}
 
-				basic, ok := c.List[0].(*ast.BasicLit)
-				if !ok {
+				var scalerType string
+				switch label := c.List[0].(type) {
+				case *ast.BasicLit:
+					scalerType = strings.Trim(label.Value, "\"")
+				case *ast.SelectorExpr:
+					if pkg, ok := label.X.(*ast.Ident); ok && pkg.Name == "scalersconfig" {
+						scalerType = scalerTypes[label.Sel.Name]
+					}
+				}
+				if scalerType == "" {
 					continue
 				}
 
@@ -448,7 +460,7 @@ func getBuildScalerCalls(fileName string) (map[string]string, error) {
 					continue
 				}
 
-				scalerCallers[strings.Trim(basic.Value, "\"")] = expr.Sel.Name
+				scalerCallers[scalerType] = expr.Sel.Name
 			}
 		}
 		return true

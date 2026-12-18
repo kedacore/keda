@@ -3,12 +3,15 @@ package metricscache
 import (
 	"sync"
 
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/metrics/pkg/apis/external_metrics"
 )
 
 // MetricsRecord is the raw outcome of one metric query, after fallback processing: the values,
 // the raw activity the scaler reported, and whether the values came from the fallback.
 type MetricsRecord struct {
+	ObjectUID        types.UID
+	ObjectGeneration int64
 	// IsMetricActive is the activity the scaler itself reported, without fallback applied.
 	IsMetricActive bool
 	Metric         []external_metrics.ExternalMetricValue
@@ -16,6 +19,11 @@ type MetricsRecord struct {
 	// FallbackActive indicates that the metric values were produced by the fallback configuration
 	// because the scaler itself was failing.
 	FallbackActive bool
+}
+
+// Matches reports whether the observation was produced for this object version.
+func (r MetricsRecord) Matches(uid types.UID, generation int64) bool {
+	return r.ObjectUID == uid && r.ObjectGeneration == generation
 }
 
 // MetricsCache carries metric observations from the path that queries the trigger sources to the
