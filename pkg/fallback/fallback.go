@@ -44,6 +44,7 @@ var log = logf.Log.WithName("fallback")
 type ScaledObjectHandler struct {
 	Ctx          context.Context
 	KubeClient   runtimeclient.Client
+	APIReader    runtimeclient.Reader
 	ScaleClient  k8s.ScalesGetter
 	UpdateLock   *sync.RWMutex
 	ScaledObject *kedav1alpha1.ScaledObject
@@ -212,8 +213,9 @@ func getReadyReplicasCount(soh ScaledObjectHandler) (int32, error) {
 		return -1, err
 	}
 
+	// The cached client can start a cluster-wide Pod informer before applying the namespace and selector.
 	podList := v1.PodList{}
-	err = soh.KubeClient.List(soh.Ctx, &podList, runtimeclient.InNamespace(scaledObject.Namespace), runtimeclient.MatchingLabelsSelector{Selector: parsedSelector})
+	err = soh.APIReader.List(soh.Ctx, &podList, runtimeclient.InNamespace(scaledObject.Namespace), runtimeclient.MatchingLabelsSelector{Selector: parsedSelector})
 	if err != nil {
 		return -1, err
 	}
