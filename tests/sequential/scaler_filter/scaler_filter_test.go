@@ -286,7 +286,12 @@ func enableAllScalers(t *testing.T, kc *kubernetes.Clientset) {
 func removeDeploymentContainerArg(t *testing.T, kc *kubernetes.Clientset, name, namespace, containerName, flagName string) {
 	t.Helper()
 
-	deployment, err := kc.AppsV1().Deployments(namespace).Get(context.TODO(), name, metav1.GetOptions{})
+	// Not t.Context(): this also runs from t.Cleanup, where that context is
+	// already cancelled.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+
+	deployment, err := kc.AppsV1().Deployments(namespace).Get(ctx, name, metav1.GetOptions{})
 	require.NoErrorf(t, err, "cannot get deployment %s/%s - %s", namespace, name, err)
 
 	removed := false
@@ -304,7 +309,7 @@ func removeDeploymentContainerArg(t *testing.T, kc *kubernetes.Clientset, name, 
 		return
 	}
 
-	updatedDeployment, err := kc.AppsV1().Deployments(namespace).Update(context.TODO(), deployment, metav1.UpdateOptions{})
+	updatedDeployment, err := kc.AppsV1().Deployments(namespace).Update(ctx, deployment, metav1.UpdateOptions{})
 	require.NoErrorf(t, err, "cannot update deployment %s/%s - %s", namespace, name, err)
 
 	targetReplicas := int32(1)
