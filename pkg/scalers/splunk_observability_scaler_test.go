@@ -2,6 +2,7 @@ package scalers
 
 import (
 	"context"
+	"errors"
 	"log"
 	"runtime"
 	"strings"
@@ -312,6 +313,56 @@ func TestSplunkObservabilityStuckExecuteDoesNotHang(t *testing.T) {
 	}
 	if !splunkO11yClientClosed(client) {
 		t.Fatal("expected the client to be closed once the stuck query was released")
+	}
+}
+
+// The scale loop calls getQueryResult with a ctx that has no deadline. A stuck Execute
+// must still give up after executeTimeout, and the query must stay in flight until
+// Execute returns so Close does not tear the client down under it.
+func TestSplunkObservabilityStuckExecuteTimesOutWithoutDeadline(t *testing.T) {
+	scaler, stop := newFakeSplunkO11yScaler(t, 3600)
+	defer stop()
+	const executeTimeout = 200 * time.Millisecond
+	scaler.executeTimeout = executeTimeout
+
+	client := scaler.apiClient
+	client.Lock()
+	var once sync.Once
+	unlock := func() { once.Do(client.Unlock) }
+	defer unlock()
+
+	start := time.Now()
+	done := make(chan error, 1)
+	go func() {
+		_, err := scaler.getQueryResult(context.Background())
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected an execute timeout error, got %v", err)
+		}
+		if elapsed := time.Since(start); elapsed < executeTimeout || elapsed > executeTimeout+time.Second {
+			t.Fatalf("getQueryResult returned after %v, want about %v", elapsed, executeTimeout)
+		}
+	case <-time.After(executeTimeout + splunkO11yDrainTimeout):
+		t.Fatal("getQueryResult did not return with a deadline-less ctx while Execute was stuck")
+	}
+
+	scaler.mu.Lock()
+	active := len(scaler.activeQueries)
+	scaler.mu.Unlock()
+	if active != 1 {
+		t.Fatalf("expected the timed-out query to stay in flight until Execute returns, got %d active", active)
+	}
+
+	unlock()
+	if err := scaler.Close(context.Background()); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if !isSplunkO11yChanClosed(splunkO11yCloseDone(scaler)) {
+		t.Fatal("Close did not finish after the stuck Execute was released")
 	}
 }
 

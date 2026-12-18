@@ -23,6 +23,10 @@ const splunkO11yStreamMargin = 10 * time.Second
 // splunkO11yDrainTimeout is a short best-effort budget for draining after Stop.
 const splunkO11yDrainTimeout = 2 * time.Second
 
+// splunkO11yExecuteTimeout bounds how long a query waits for Execute to start the computation.
+// The scale loop's ctx usually has no deadline, so without it a stuck Execute would block forever.
+const splunkO11yExecuteTimeout = 10 * time.Second
+
 // splunkO11yCloseTimeout bounds how long Close waits for in-flight queries to finish cleanup.
 const splunkO11yCloseTimeout = 2 * splunkO11yDrainTimeout
 
@@ -48,6 +52,9 @@ type splunkObservabilityScaler struct {
 	activeQueries map[uint64]context.CancelFunc
 	inFlight      sync.WaitGroup
 	closeDone     chan struct{}
+
+	// executeTimeout overrides splunkO11yExecuteTimeout when set; tests use it to stay fast.
+	executeTimeout time.Duration
 }
 
 func parseSplunkObservabilityMetadata(config *scalersconfig.ScalerConfig) (*splunkObservabilityMetadata, error) {
@@ -197,14 +204,22 @@ func (s *splunkObservabilityScaler) getQueryResult(ctx context.Context) (float64
 	}()
 
 	// Execute can block on the SignalFlow client's internal lock without observing
-	// queryCtx, so run it separately and stop waiting once the query is cancelled.
+	// its ctx, so run it separately and stop waiting once the query is cancelled or
+	// Execute takes too long. The ctx only covers sending the request, so the
+	// computation itself is unaffected when executeCtx is cancelled after it starts.
+	executeTimeout := s.executeTimeout
+	if executeTimeout <= 0 {
+		executeTimeout = splunkO11yExecuteTimeout
+	}
+	executeCtx, cancelExecute := context.WithTimeout(queryCtx, executeTimeout)
+	defer cancelExecute()
 	type executeResult struct {
 		comp *signalflow.Computation
 		err  error
 	}
 	executeCh := make(chan executeResult, 1)
 	go func() {
-		comp, err := apiClient.Execute(queryCtx, &signalflow.ExecuteRequest{
+		comp, err := apiClient.Execute(executeCtx, &signalflow.ExecuteRequest{
 			Program: s.metadata.Query,
 		})
 		executeCh <- executeResult{comp, err}
@@ -217,7 +232,7 @@ func (s *splunkObservabilityScaler) getQueryResult(ctx context.Context) (float64
 			return -1, fmt.Errorf("could not execute signalflow query: %w", res.err)
 		}
 		comp = res.comp
-	case <-queryCtx.Done():
+	case <-executeCtx.Done():
 		// Keep the query in flight until Execute returns so Close does not tear the client down under it.
 		cleanupStarted = true
 		go func() {
@@ -226,7 +241,10 @@ func (s *splunkObservabilityScaler) getQueryResult(ctx context.Context) (float64
 			}
 			finishQuery()
 		}()
-		return -1, fmt.Errorf("splunk observability query ended before execute returned: %w", queryCtx.Err())
+		if err := queryCtx.Err(); err != nil {
+			return -1, fmt.Errorf("splunk observability query ended before execute returned: %w", err)
+		}
+		return -1, fmt.Errorf("splunk observability execute did not return within %v: %w", executeTimeout, executeCtx.Err())
 	}
 
 	s.logger.V(1).Info("Started MTS stream.")
