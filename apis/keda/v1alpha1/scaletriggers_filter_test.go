@@ -50,7 +50,7 @@ func TestVerifyScalerFilter(t *testing.T) {
 			_, err := scalerfilter.Configure(tt.enabled, tt.disabled)
 			require.NoError(t, err)
 
-			err = verifyScalerFilter("default", "name", "update", triggers, tt.oldTriggers)
+			err = verifyScalerFilter(triggers, tt.oldTriggers)
 			if tt.errContains == "" {
 				require.NoError(t, err)
 			} else {
@@ -132,4 +132,18 @@ func TestScaledObjectWebhookCountsFilteredRequest(t *testing.T) {
 
 	require.InDelta(t, 1, counterValue(validations)-validationsBefore, 0)
 	require.InDelta(t, 1, counterValue(validationErrors)-errorsBefore, 0)
+
+	// A rejected ScaledJob must not be counted on the ScaledObject counters.
+	validationsBefore, errorsBefore = counterValue(validations), counterValue(validationErrors)
+	sj := &ScaledJob{
+		ObjectMeta: metav1.ObjectMeta{Name: "sj", Namespace: namespace},
+		Spec:       ScaledJobSpec{Triggers: []ScaleTriggers{{Type: "kafka"}}},
+	}
+	_, err = sj.ValidateCreate(&dryRun)
+	require.ErrorContains(t, err, `scaler type "kafka" is disabled`)
+	_, err = sj.ValidateUpdate(&ScaledJob{}, &dryRun)
+	require.ErrorContains(t, err, `scaler type "kafka" is disabled`)
+
+	require.InDelta(t, 0, counterValue(validations)-validationsBefore, 0)
+	require.InDelta(t, 0, counterValue(validationErrors)-errorsBefore, 0)
 }

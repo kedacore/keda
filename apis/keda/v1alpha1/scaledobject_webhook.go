@@ -202,7 +202,9 @@ func isRemovingFinalizer(so *ScaledObject, old runtime.Object) bool {
 func validateWorkload(so *ScaledObject, oldTriggers []ScaleTriggers, action string, dryRun bool) (admission.Warnings, error) {
 	metricscollector.RecordScaledObjectValidatingTotal(so.Namespace, action)
 
-	if err := verifyScalerFilter(so.Namespace, so.Name, action, so.Spec.Triggers, oldTriggers); err != nil {
+	if err := verifyScalerFilter(so.Spec.Triggers, oldTriggers); err != nil {
+		scaledobjectlog.WithValues("name", so.Name).Error(err, "validation error")
+		metricscollector.RecordScaledObjectValidatingErrors(so.Namespace, action, "disabled-scaler")
 		return nil, err
 	}
 
@@ -312,15 +314,14 @@ func verifyTriggers(incomingObject any, action string, _ bool) error {
 // KEDA instance. Types that the object already used before the update are
 // exempt, so an existing object can still be paused, relabelled or deleted
 // after its scaler type was filtered. The operator refuses to build a filtered
-// scaler in any case.
-func verifyScalerFilter(namespace, name, action string, triggers, oldTriggers []ScaleTriggers) error {
+// scaler in any case. Logging and metrics are left to the caller, because the
+// check is shared by the ScaledObject and the ScaledJob webhook.
+func verifyScalerFilter(triggers, oldTriggers []ScaleTriggers) error {
 	for _, trigger := range triggers {
 		if slices.ContainsFunc(oldTriggers, func(old ScaleTriggers) bool { return old.Type == trigger.Type }) {
 			continue
 		}
 		if err := scalerfilter.Check(trigger.Type); err != nil {
-			scaledobjectlog.WithValues("name", name).Error(err, "validation error")
-			metricscollector.RecordScaledObjectValidatingErrors(namespace, action, "disabled-scaler")
 			return err
 		}
 	}

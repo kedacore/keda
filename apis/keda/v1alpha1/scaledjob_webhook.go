@@ -69,7 +69,8 @@ var _ admission.Validator[*ScaledJob] = &ScaledJobCustomValidator{}
 // ValidateCreate implements webhook.Validator so a webhook will be registered for the type
 func (s *ScaledJob) ValidateCreate(dryRun *bool) (admission.Warnings, error) {
 	scaledjoblog.Info("validating scaledjob creation", "namespace", s.Namespace, "name", s.Name, "scaledjob", s)
-	if err := verifyScalerFilter(s.Namespace, s.Name, "create", s.Spec.Triggers, nil); err != nil {
+	if err := verifyScalerFilter(s.Spec.Triggers, nil); err != nil {
+		scaledjoblog.WithValues("name", s.Name).Error(err, "validation error")
 		return nil, err
 	}
 	return nil, verifyTriggers(s, "create", *dryRun)
@@ -83,7 +84,8 @@ func (s *ScaledJob) ValidateUpdate(old runtime.Object, dryRun *bool) (admission.
 		scaledjoblog.V(1).Info("finalizer removal, skipping validation", "namespace", s.Namespace, "name", s.Name)
 		return nil, nil
 	}
-	if err := verifyScalerFilter(s.Namespace, s.Name, "update", s.Spec.Triggers, oldSj.Spec.Triggers); err != nil {
+	if err := verifyScalerFilter(s.Spec.Triggers, oldSj.Spec.Triggers); err != nil {
+		scaledjoblog.WithValues("name", s.Name).Error(err, "validation error")
 		return nil, err
 	}
 	return nil, verifyTriggers(s, "update", *dryRun)

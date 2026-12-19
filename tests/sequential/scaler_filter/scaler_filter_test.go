@@ -289,8 +289,8 @@ func enableAllScalers(t *testing.T, kc *kubernetes.Clientset) {
 // removeDisabledScalersArg removes the --disabled-scalers flag from a container
 // of a KEDA deployment and waits for the rollout. The flag has to be removed
 // instead of emptied, because KEDA refuses to start with an empty scaler list.
-// It does nothing when the flag is not set, so it is safe to call more than
-// once.
+// It is safe to call more than once: when the flag is already gone it only
+// waits for the rollout.
 func removeDisabledScalersArg(t *testing.T, kc *kubernetes.Clientset, name, containerName string) {
 	const namespace, flagName = KEDANamespace, disabledScalersFlag
 	t.Helper()
@@ -321,6 +321,9 @@ func removeDisabledScalersArg(t *testing.T, kc *kubernetes.Clientset, name, cont
 			deployment.Spec.Template.Spec.Containers[i].Args = args
 		}
 		if !removed {
+			// Still wait for the rollout below: an earlier attempt may have
+			// removed the flag without seeing its rollout finish.
+			updatedDeployment = deployment
 			return nil
 		}
 
@@ -328,9 +331,6 @@ func removeDisabledScalersArg(t *testing.T, kc *kubernetes.Clientset, name, cont
 		return err
 	})
 	require.NoErrorf(t, err, "cannot remove %s from deployment %s/%s - %s", flagName, namespace, name, err)
-	if updatedDeployment == nil {
-		return
-	}
 
 	targetReplicas := int32(1)
 	if updatedDeployment.Spec.Replicas != nil {
