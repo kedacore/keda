@@ -523,7 +523,11 @@ func (s *datadogScaler) GetMetricsAndActivity(ctx context.Context, metricName st
 		}
 
 		metric = GenerateMetricInMili(metricName, num)
-		return []external_metrics.ExternalMetricValue{metric}, num > s.metadata.ActivationTargetValue, nil
+		activationValue := s.metadata.ActivationQueryValue
+		if s.metadata.ActivationTargetValue > 0 {
+			activationValue = s.metadata.ActivationTargetValue
+		}
+		return []external_metrics.ExternalMetricValue{metric}, num > activationValue, nil
 	}
 	num, err = s.getQueryResult(ctx)
 	if err != nil {
