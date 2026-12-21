@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -127,8 +126,9 @@ func TestDynatraceGetMetricBySelector(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				_, err := io.WriteString(w, `{"result":[{"data":[{"values":`+tt.values+`}]}]}`)
-				assert.NoError(t, err)
+				w.Header().Set("Content-Type", "application/json")
+				response := json.RawMessage(`{"result":[{"data":[{"values":` + tt.values + `}]}]}`)
+				assert.NoError(t, json.NewEncoder(w).Encode(response))
 			}))
 			t.Cleanup(server.Close)
 
