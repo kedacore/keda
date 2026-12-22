@@ -34,11 +34,39 @@ import (
 )
 
 // ClusterTriggerAuthenticationInformer provides access to a shared informer and lister for
-// ClusterTriggerAuthentications.
+// ClusterTriggerAuthentications. Prefer using the type-safe variant (see [TypedClusterTriggerAuthenticationInformer]).
 type ClusterTriggerAuthenticationInformer interface {
 	Informer() cache.SharedIndexInformer
 	Lister() kedav1alpha1.ClusterTriggerAuthenticationLister
 }
+
+// TypedClusterTriggerAuthenticationInformer provides access to a shared informer and lister for
+// ClusterTriggerAuthentications, including the type-safe TypedInformer variant.
+// It is a superset of ClusterTriggerAuthenticationInformer.
+type TypedClusterTriggerAuthenticationInformer interface {
+	Informer() cache.SharedIndexInformer
+	TypedInformer() ClusterTriggerAuthenticationIndexInformer
+	Lister() kedav1alpha1.ClusterTriggerAuthenticationLister
+}
+
+// ClusterTriggerAuthenticationIndexInformer is a wrapper around the underlying [cache.SharedIndexInformer]
+// with type-safe variants of several methods.
+type ClusterTriggerAuthenticationIndexInformer cache.TypedSharedIndexInformer[*apiskedav1alpha1.ClusterTriggerAuthentication]
+
+// ClusterTriggerAuthenticationHandlerFuncs is a specialization of [cache.TypedResourceEventHandlerFuncs] for ClusterTriggerAuthentication.
+type ClusterTriggerAuthenticationHandlerFuncs = cache.TypedResourceEventHandlerFuncs[*apiskedav1alpha1.ClusterTriggerAuthentication]
+
+// ClusterTriggerAuthenticationDetailedHandlerFuncs is a specialization of [cache.TypedResourceEventHandlerDetailedFuncs] for ClusterTriggerAuthentication.
+type ClusterTriggerAuthenticationDetailedHandlerFuncs = cache.TypedResourceEventHandlerDetailedFuncs[*apiskedav1alpha1.ClusterTriggerAuthentication]
+
+// ClusterTriggerAuthenticationFilteringHandler is a specialization of [cache.TypedFilteringResourceEventHandler] for ClusterTriggerAuthentication.
+type ClusterTriggerAuthenticationFilteringHandler = cache.TypedFilteringResourceEventHandler[*apiskedav1alpha1.ClusterTriggerAuthentication]
+
+// ClusterTriggerAuthenticationIndexers is a specialization of [cache.TypedIndexers] for ClusterTriggerAuthentication.
+type ClusterTriggerAuthenticationIndexers = cache.TypedIndexers[*apiskedav1alpha1.ClusterTriggerAuthentication]
+
+// DeletedClusterTriggerAuthentication is a specialization of [cache.DeletedObject] for ClusterTriggerAuthentication.
+type DeletedClusterTriggerAuthentication = cache.DeletedObject[*apiskedav1alpha1.ClusterTriggerAuthentication]
 
 type clusterTriggerAuthenticationInformer struct {
 	factory          internalinterfaces.SharedInformerFactory
@@ -48,25 +76,49 @@ type clusterTriggerAuthenticationInformer struct {
 // NewClusterTriggerAuthenticationInformer constructs a new informer for ClusterTriggerAuthentication type.
 // Always prefer using an informer factory to get a shared informer instead of getting an independent
 // one. This reduces memory footprint and number of connections to the server.
+// If you really need an independent one, prefer using the type-safe variant (see [NewTypedClusterTriggerAuthenticationInformer]).
 func NewClusterTriggerAuthenticationInformer(client versioned.Interface, resyncPeriod time.Duration, indexers cache.Indexers) cache.SharedIndexInformer {
 	return NewClusterTriggerAuthenticationInformerWithOptions(client, internalinterfaces.InformerOptions{ResyncPeriod: resyncPeriod, Indexers: indexers})
+}
+
+// NewTypedClusterTriggerAuthenticationInformer constructs a new informer for ClusterTriggerAuthentication type.
+// Always prefer using an informer factory to get a shared informer instead of getting an independent
+// one. This reduces memory footprint and number of connections to the server.
+func NewTypedClusterTriggerAuthenticationInformer(client versioned.Interface, resyncPeriod time.Duration, indexers ClusterTriggerAuthenticationIndexers) ClusterTriggerAuthenticationIndexInformer {
+	return NewTypedClusterTriggerAuthenticationInformerWithOptions(client, internalinterfaces.InformerOptions{ResyncPeriod: resyncPeriod, Indexers: cache.TypedIndexersToIndexers(indexers)})
 }
 
 // NewFilteredClusterTriggerAuthenticationInformer constructs a new informer for ClusterTriggerAuthentication type.
 // Always prefer using an informer factory to get a shared informer instead of getting an independent
 // one. This reduces memory footprint and number of connections to the server.
+// If you really need an independent one, prefer using the type-safe variant (see [NewTypedFilteredClusterTriggerAuthenticationInformer]).
 func NewFilteredClusterTriggerAuthenticationInformer(client versioned.Interface, resyncPeriod time.Duration, indexers cache.Indexers, tweakListOptions internalinterfaces.TweakListOptionsFunc) cache.SharedIndexInformer {
-	return NewClusterTriggerAuthenticationInformerWithOptions(client, internalinterfaces.InformerOptions{ResyncPeriod: resyncPeriod, Indexers: indexers, TweakListOptions: tweakListOptions})
+	return NewTypedClusterTriggerAuthenticationInformerWithOptions(client, internalinterfaces.InformerOptions{ResyncPeriod: resyncPeriod, Indexers: indexers, TweakListOptions: tweakListOptions})
+}
+
+// NewTypedFilteredClusterTriggerAuthenticationInformer constructs a new informer for ClusterTriggerAuthentication type.
+// Always prefer using an informer factory to get a shared informer instead of getting an independent
+// one. This reduces memory footprint and number of connections to the server.
+func NewTypedFilteredClusterTriggerAuthenticationInformer(client versioned.Interface, resyncPeriod time.Duration, indexers ClusterTriggerAuthenticationIndexers, tweakListOptions internalinterfaces.TweakListOptionsFunc) ClusterTriggerAuthenticationIndexInformer {
+	return NewTypedClusterTriggerAuthenticationInformerWithOptions(client, internalinterfaces.InformerOptions{ResyncPeriod: resyncPeriod, Indexers: cache.TypedIndexersToIndexers(indexers), TweakListOptions: tweakListOptions})
 }
 
 // NewClusterTriggerAuthenticationInformerWithOptions constructs a new informer for ClusterTriggerAuthentication type with additional options.
 // Always prefer using an informer factory to get a shared informer instead of getting an independent
 // one. This reduces memory footprint and number of connections to the server.
+// If you really need an independent one, prefer using the type-safe variant (see [NewTypedClusterTriggerAuthenticationInformerWithOptions]).
 func NewClusterTriggerAuthenticationInformerWithOptions(client versioned.Interface, options internalinterfaces.InformerOptions) cache.SharedIndexInformer {
+	return NewTypedClusterTriggerAuthenticationInformerWithOptions(client, options)
+}
+
+// NewTypedClusterTriggerAuthenticationInformerWithOptions constructs a new informer for ClusterTriggerAuthentication type with additional options.
+// Always prefer using an informer factory to get a shared informer instead of getting an independent
+// one. This reduces memory footprint and number of connections to the server.
+func NewTypedClusterTriggerAuthenticationInformerWithOptions(client versioned.Interface, options internalinterfaces.InformerOptions) ClusterTriggerAuthenticationIndexInformer {
 	gvr := schema.GroupVersionResource{Group: "keda", Version: "v1alpha1", Resource: "clustertriggerauthentications"}
 	identifier := options.InformerName.WithResource(gvr)
 	tweakListOptions := options.TweakListOptions
-	return cache.NewSharedIndexInformerWithOptions(
+	return cache.NewTypedSharedIndexInformer[*apiskedav1alpha1.ClusterTriggerAuthentication](cache.NewSharedIndexInformerWithOptions(
 		cache.ToListWatcherWithWatchListSemantics(&cache.ListWatch{
 			ListFunc: func(opts v1.ListOptions) (runtime.Object, error) {
 				if tweakListOptions != nil {
@@ -99,17 +151,57 @@ func NewClusterTriggerAuthenticationInformerWithOptions(client versioned.Interfa
 			Indexers:     options.Indexers,
 			Identifier:   identifier,
 		},
-	)
+	))
 }
 
 func (f *clusterTriggerAuthenticationInformer) defaultInformer(client versioned.Interface, resyncPeriod time.Duration) cache.SharedIndexInformer {
-	return NewClusterTriggerAuthenticationInformerWithOptions(client, internalinterfaces.InformerOptions{ResyncPeriod: resyncPeriod, Indexers: cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc}, InformerName: f.factory.InformerName(), TweakListOptions: f.tweakListOptions})
+	return NewTypedClusterTriggerAuthenticationInformerWithOptions(client, internalinterfaces.InformerOptions{ResyncPeriod: resyncPeriod, Indexers: cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc}, InformerName: f.factory.InformerName(), TweakListOptions: f.tweakListOptions})
 }
 
 func (f *clusterTriggerAuthenticationInformer) Informer() cache.SharedIndexInformer {
-	return f.factory.InformerFor(&apiskedav1alpha1.ClusterTriggerAuthentication{}, f.defaultInformer)
+	return f.TypedInformer()
+}
+
+func (f *clusterTriggerAuthenticationInformer) TypedInformer() ClusterTriggerAuthenticationIndexInformer {
+	return cache.NewTypedSharedIndexInformer[*apiskedav1alpha1.ClusterTriggerAuthentication](f.factory.InformerFor(&apiskedav1alpha1.ClusterTriggerAuthentication{}, f.defaultInformer))
 }
 
 func (f *clusterTriggerAuthenticationInformer) Lister() kedav1alpha1.ClusterTriggerAuthenticationLister {
 	return kedav1alpha1.NewClusterTriggerAuthenticationLister(f.Informer().GetIndexer())
+}
+
+// ToTypedClusterTriggerAuthenticationInformer converts an untyped informer into a TypedClusterTriggerAuthenticationInformer.
+//
+// WARNING: this conversion is only safe if the informer handles objects of type
+// *ClusterTriggerAuthentication. If that is not the case, calling type-safe methods of the returned
+// TypedClusterTriggerAuthenticationInformer leads to runtime panics. A safer alternative is to pass
+// around a TypedClusterTriggerAuthenticationInformer instances that was obtained from a
+// SharedInformerFactory.
+func ToTypedClusterTriggerAuthenticationInformer(informer ClusterTriggerAuthenticationInformer) TypedClusterTriggerAuthenticationInformer {
+	if informer, ok := informer.(TypedClusterTriggerAuthenticationInformer); ok {
+		return informer
+	}
+	return &clusterTriggerAuthenticationTypedInformerAdapter{informer}
+}
+
+type clusterTriggerAuthenticationTypedInformerAdapter struct {
+	ClusterTriggerAuthenticationInformer
+}
+
+func (a *clusterTriggerAuthenticationTypedInformerAdapter) TypedInformer() ClusterTriggerAuthenticationIndexInformer {
+	return cache.NewTypedSharedIndexInformer[*apiskedav1alpha1.ClusterTriggerAuthentication](a.Informer())
+}
+
+// ToClusterTriggerAuthenticationIndexInformer converts an untyped informer into a ClusterTriggerAuthenticationIndexInformer.
+//
+// WARNING: this conversion is only safe if the informer handles objects of type
+// *ClusterTriggerAuthentication. If that is not the case, calling type-safe methods of the returned
+// ClusterTriggerAuthenticationIndexInformer leads to runtime panics. A safer alternative is to pass
+// around a ClusterTriggerAuthenticationIndexInformer instances that was obtained from a
+// SharedInformerFactory.
+func ToClusterTriggerAuthenticationIndexInformer(informer cache.SharedIndexInformer) ClusterTriggerAuthenticationIndexInformer {
+	if informer, ok := informer.(ClusterTriggerAuthenticationIndexInformer); ok {
+		return informer
+	}
+	return cache.NewTypedSharedIndexInformer[*apiskedav1alpha1.ClusterTriggerAuthentication](informer)
 }
