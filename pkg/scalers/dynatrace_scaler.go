@@ -75,7 +75,7 @@ func (meta *dynatraceMetadata) Validate() error {
 type dynatraceMetricsResponse struct {
 	Result []struct {
 		Data []struct {
-			Values []float64 `json:"values"`
+			Values []*float64 `json:"values"`
 		} `json:"data"`
 	} `json:"result"`
 }
@@ -234,7 +234,12 @@ func (s *dynatraceScaler) GetMetricValue(ctx context.Context) (float64, error) {
 		return 0, err
 	}
 
-	return dynatraceResponse.Result[0].Data[0].Values[0], nil
+	for _, value := range dynatraceResponse.Result[0].Data[0].Values {
+		if value != nil {
+			return *value, nil
+		}
+	}
+	return 0, errors.New("dynatrace response does not contain any non-null values for the metric series")
 }
 
 func (s *dynatraceScaler) GetQueryValue(ctx context.Context) (float64, error) {
