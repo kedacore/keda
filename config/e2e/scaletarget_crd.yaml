@@ -1,0 +1,64 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: scaletargets.testing.keda.sh
+  labels:
+    app.kubernetes.io/name: scaletarget
+    app.kubernetes.io/part-of: keda-e2e
+spec:
+  group: testing.keda.sh
+  scope: Namespaced
+  names:
+    plural: scaletargets
+    singular: scaletarget
+    kind: ScaleTarget
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+        scale:
+          specReplicasPath: .spec.replicas
+          statusReplicasPath: .status.replicas
+          labelSelectorPath: .spec.selector
+      additionalPrinterColumns:
+        - name: Desired
+          type: integer
+          jsonPath: .spec.replicas
+        - name: Current
+          type: integer
+          jsonPath: .status.replicas
+        - name: Selector
+          type: string
+          jsonPath: .status.selector
+        - name: Age
+          type: date
+          jsonPath: .metadata.creationTimestamp
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              properties:
+                replicas:
+                  type: integer
+                  format: int32
+                  minimum: 0
+                  default: 0
+                selector:
+                  type: string
+                  default: app=scaletarget
+                template:
+                  type: object
+                  x-kubernetes-preserve-unknown-fields: true
+            status:
+              type: object
+              properties:
+                replicas:
+                  type: integer
+                  format: int32
+                  minimum: 0
+                selector:
+                  type: string
