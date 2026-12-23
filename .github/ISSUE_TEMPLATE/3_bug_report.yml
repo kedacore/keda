@@ -81,6 +81,7 @@ body:
     label: Kubernetes Version
     description: What version of Kubernetes that are you running?
     options:
+    - "1.37"
     - "1.36"
     - "1.35"
     - "1.34"
