@@ -254,6 +254,8 @@ func buildScaler(ctx context.Context, client client.Client, triggerType string, 
 		return scalers.NewPulsarScaler(config)
 	case "rabbitmq":
 		return scalers.NewRabbitMQScaler(config)
+	case "rocketmq":
+		return scalers.NewRocketmqScaler(ctx, config)
 	case "redis":
 		return scalers.NewRedisScaler(ctx, false, false, config)
 	case "redis-cluster":
