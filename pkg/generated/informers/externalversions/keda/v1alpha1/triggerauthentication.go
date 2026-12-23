@@ -34,11 +34,39 @@ import (
 )
 
 // TriggerAuthenticationInformer provides access to a shared informer and lister for
-// TriggerAuthentications.
+// TriggerAuthentications. Prefer using the type-safe variant (see [TypedTriggerAuthenticationInformer]).
 type TriggerAuthenticationInformer interface {
 	Informer() cache.SharedIndexInformer
 	Lister() kedav1alpha1.TriggerAuthenticationLister
 }
+
+// TypedTriggerAuthenticationInformer provides access to a shared informer and lister for
+// TriggerAuthentications, including the type-safe TypedInformer variant.
+// It is a superset of TriggerAuthenticationInformer.
+type TypedTriggerAuthenticationInformer interface {
+	Informer() cache.SharedIndexInformer
+	TypedInformer() TriggerAuthenticationIndexInformer
+	Lister() kedav1alpha1.TriggerAuthenticationLister
+}
+
+// TriggerAuthenticationIndexInformer is a wrapper around the underlying [cache.SharedIndexInformer]
+// with type-safe variants of several methods.
+type TriggerAuthenticationIndexInformer cache.TypedSharedIndexInformer[*apiskedav1alpha1.TriggerAuthentication]
+
+// TriggerAuthenticationHandlerFuncs is a specialization of [cache.TypedResourceEventHandlerFuncs] for TriggerAuthentication.
+type TriggerAuthenticationHandlerFuncs = cache.TypedResourceEventHandlerFuncs[*apiskedav1alpha1.TriggerAuthentication]
+
+// TriggerAuthenticationDetailedHandlerFuncs is a specialization of [cache.TypedResourceEventHandlerDetailedFuncs] for TriggerAuthentication.
+type TriggerAuthenticationDetailedHandlerFuncs = cache.TypedResourceEventHandlerDetailedFuncs[*apiskedav1alpha1.TriggerAuthentication]
+
+// TriggerAuthenticationFilteringHandler is a specialization of [cache.TypedFilteringResourceEventHandler] for TriggerAuthentication.
+type TriggerAuthenticationFilteringHandler = cache.TypedFilteringResourceEventHandler[*apiskedav1alpha1.TriggerAuthentication]
+
+// TriggerAuthenticationIndexers is a specialization of [cache.TypedIndexers] for TriggerAuthentication.
+type TriggerAuthenticationIndexers = cache.TypedIndexers[*apiskedav1alpha1.TriggerAuthentication]
+
+// DeletedTriggerAuthentication is a specialization of [cache.DeletedObject] for TriggerAuthentication.
+type DeletedTriggerAuthentication = cache.DeletedObject[*apiskedav1alpha1.TriggerAuthentication]
 
 type triggerAuthenticationInformer struct {
 	factory          internalinterfaces.SharedInformerFactory
@@ -49,25 +77,49 @@ type triggerAuthenticationInformer struct {
 // NewTriggerAuthenticationInformer constructs a new informer for TriggerAuthentication type.
 // Always prefer using an informer factory to get a shared informer instead of getting an independent
 // one. This reduces memory footprint and number of connections to the server.
+// If you really need an independent one, prefer using the type-safe variant (see [NewTypedTriggerAuthenticationInformer]).
 func NewTriggerAuthenticationInformer(client versioned.Interface, namespace string, resyncPeriod time.Duration, indexers cache.Indexers) cache.SharedIndexInformer {
 	return NewTriggerAuthenticationInformerWithOptions(client, namespace, internalinterfaces.InformerOptions{ResyncPeriod: resyncPeriod, Indexers: indexers})
+}
+
+// NewTypedTriggerAuthenticationInformer constructs a new informer for TriggerAuthentication type.
+// Always prefer using an informer factory to get a shared informer instead of getting an independent
+// one. This reduces memory footprint and number of connections to the server.
+func NewTypedTriggerAuthenticationInformer(client versioned.Interface, namespace string, resyncPeriod time.Duration, indexers TriggerAuthenticationIndexers) TriggerAuthenticationIndexInformer {
+	return NewTypedTriggerAuthenticationInformerWithOptions(client, namespace, internalinterfaces.InformerOptions{ResyncPeriod: resyncPeriod, Indexers: cache.TypedIndexersToIndexers(indexers)})
 }
 
 // NewFilteredTriggerAuthenticationInformer constructs a new informer for TriggerAuthentication type.
 // Always prefer using an informer factory to get a shared informer instead of getting an independent
 // one. This reduces memory footprint and number of connections to the server.
+// If you really need an independent one, prefer using the type-safe variant (see [NewTypedFilteredTriggerAuthenticationInformer]).
 func NewFilteredTriggerAuthenticationInformer(client versioned.Interface, namespace string, resyncPeriod time.Duration, indexers cache.Indexers, tweakListOptions internalinterfaces.TweakListOptionsFunc) cache.SharedIndexInformer {
-	return NewTriggerAuthenticationInformerWithOptions(client, namespace, internalinterfaces.InformerOptions{ResyncPeriod: resyncPeriod, Indexers: indexers, TweakListOptions: tweakListOptions})
+	return NewTypedTriggerAuthenticationInformerWithOptions(client, namespace, internalinterfaces.InformerOptions{ResyncPeriod: resyncPeriod, Indexers: indexers, TweakListOptions: tweakListOptions})
+}
+
+// NewTypedFilteredTriggerAuthenticationInformer constructs a new informer for TriggerAuthentication type.
+// Always prefer using an informer factory to get a shared informer instead of getting an independent
+// one. This reduces memory footprint and number of connections to the server.
+func NewTypedFilteredTriggerAuthenticationInformer(client versioned.Interface, namespace string, resyncPeriod time.Duration, indexers TriggerAuthenticationIndexers, tweakListOptions internalinterfaces.TweakListOptionsFunc) TriggerAuthenticationIndexInformer {
+	return NewTypedTriggerAuthenticationInformerWithOptions(client, namespace, internalinterfaces.InformerOptions{ResyncPeriod: resyncPeriod, Indexers: cache.TypedIndexersToIndexers(indexers), TweakListOptions: tweakListOptions})
 }
 
 // NewTriggerAuthenticationInformerWithOptions constructs a new informer for TriggerAuthentication type with additional options.
 // Always prefer using an informer factory to get a shared informer instead of getting an independent
 // one. This reduces memory footprint and number of connections to the server.
+// If you really need an independent one, prefer using the type-safe variant (see [NewTypedTriggerAuthenticationInformerWithOptions]).
 func NewTriggerAuthenticationInformerWithOptions(client versioned.Interface, namespace string, options internalinterfaces.InformerOptions) cache.SharedIndexInformer {
+	return NewTypedTriggerAuthenticationInformerWithOptions(client, namespace, options)
+}
+
+// NewTypedTriggerAuthenticationInformerWithOptions constructs a new informer for TriggerAuthentication type with additional options.
+// Always prefer using an informer factory to get a shared informer instead of getting an independent
+// one. This reduces memory footprint and number of connections to the server.
+func NewTypedTriggerAuthenticationInformerWithOptions(client versioned.Interface, namespace string, options internalinterfaces.InformerOptions) TriggerAuthenticationIndexInformer {
 	gvr := schema.GroupVersionResource{Group: "keda", Version: "v1alpha1", Resource: "triggerauthentications"}
 	identifier := options.InformerName.WithResource(gvr)
 	tweakListOptions := options.TweakListOptions
-	return cache.NewSharedIndexInformerWithOptions(
+	return cache.NewTypedSharedIndexInformer[*apiskedav1alpha1.TriggerAuthentication](cache.NewSharedIndexInformerWithOptions(
 		cache.ToListWatcherWithWatchListSemantics(&cache.ListWatch{
 			ListFunc: func(opts v1.ListOptions) (runtime.Object, error) {
 				if tweakListOptions != nil {
@@ -100,17 +152,57 @@ func NewTriggerAuthenticationInformerWithOptions(client versioned.Interface, nam
 			Indexers:     options.Indexers,
 			Identifier:   identifier,
 		},
-	)
+	))
 }
 
 func (f *triggerAuthenticationInformer) defaultInformer(client versioned.Interface, resyncPeriod time.Duration) cache.SharedIndexInformer {
-	return NewTriggerAuthenticationInformerWithOptions(client, f.namespace, internalinterfaces.InformerOptions{ResyncPeriod: resyncPeriod, Indexers: cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc}, InformerName: f.factory.InformerName(), TweakListOptions: f.tweakListOptions})
+	return NewTypedTriggerAuthenticationInformerWithOptions(client, f.namespace, internalinterfaces.InformerOptions{ResyncPeriod: resyncPeriod, Indexers: cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc}, InformerName: f.factory.InformerName(), TweakListOptions: f.tweakListOptions})
 }
 
 func (f *triggerAuthenticationInformer) Informer() cache.SharedIndexInformer {
-	return f.factory.InformerFor(&apiskedav1alpha1.TriggerAuthentication{}, f.defaultInformer)
+	return f.TypedInformer()
+}
+
+func (f *triggerAuthenticationInformer) TypedInformer() TriggerAuthenticationIndexInformer {
+	return cache.NewTypedSharedIndexInformer[*apiskedav1alpha1.TriggerAuthentication](f.factory.InformerFor(&apiskedav1alpha1.TriggerAuthentication{}, f.defaultInformer))
 }
 
 func (f *triggerAuthenticationInformer) Lister() kedav1alpha1.TriggerAuthenticationLister {
 	return kedav1alpha1.NewTriggerAuthenticationLister(f.Informer().GetIndexer())
+}
+
+// ToTypedTriggerAuthenticationInformer converts an untyped informer into a TypedTriggerAuthenticationInformer.
+//
+// WARNING: this conversion is only safe if the informer handles objects of type
+// *TriggerAuthentication. If that is not the case, calling type-safe methods of the returned
+// TypedTriggerAuthenticationInformer leads to runtime panics. A safer alternative is to pass
+// around a TypedTriggerAuthenticationInformer instances that was obtained from a
+// SharedInformerFactory.
+func ToTypedTriggerAuthenticationInformer(informer TriggerAuthenticationInformer) TypedTriggerAuthenticationInformer {
+	if informer, ok := informer.(TypedTriggerAuthenticationInformer); ok {
+		return informer
+	}
+	return &triggerAuthenticationTypedInformerAdapter{informer}
+}
+
+type triggerAuthenticationTypedInformerAdapter struct {
+	TriggerAuthenticationInformer
+}
+
+func (a *triggerAuthenticationTypedInformerAdapter) TypedInformer() TriggerAuthenticationIndexInformer {
+	return cache.NewTypedSharedIndexInformer[*apiskedav1alpha1.TriggerAuthentication](a.Informer())
+}
+
+// ToTriggerAuthenticationIndexInformer converts an untyped informer into a TriggerAuthenticationIndexInformer.
+//
+// WARNING: this conversion is only safe if the informer handles objects of type
+// *TriggerAuthentication. If that is not the case, calling type-safe methods of the returned
+// TriggerAuthenticationIndexInformer leads to runtime panics. A safer alternative is to pass
+// around a TriggerAuthenticationIndexInformer instances that was obtained from a
+// SharedInformerFactory.
+func ToTriggerAuthenticationIndexInformer(informer cache.SharedIndexInformer) TriggerAuthenticationIndexInformer {
+	if informer, ok := informer.(TriggerAuthenticationIndexInformer); ok {
+		return informer
+	}
+	return cache.NewTypedSharedIndexInformer[*apiskedav1alpha1.TriggerAuthentication](informer)
 }
