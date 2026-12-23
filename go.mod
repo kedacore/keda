@@ -35,8 +35,8 @@ require (
 	github.com/DataDog/datadog-api-client-go/v2 v2.67.0
 	github.com/Huawei/gophercloud v1.0.21
 	github.com/IBM/sarama v1.61.1
-	github.com/InfluxCommunity/influxdb3-go/v2 v2.17.0
-	github.com/apache/arrow-go/v18 v18.8.0
+	github.com/InfluxCommunity/influxdb3-go/v2 v2.17.1-0.20261209094218-32378a851cec
+	github.com/apache/arrow-go/v18 v18.9.0
 	github.com/apache/cassandra-gocql-driver/v2 v2.1.2
 	github.com/arangodb/go-driver/v2 v2.4.1
 	github.com/aws/aws-msk-iam-sasl-signer-go v1.0.4
@@ -117,6 +117,7 @@ require (
 	go.opentelemetry.io/otel/metric v1.47.0
 	go.opentelemetry.io/otel/sdk v1.47.0
 	go.opentelemetry.io/otel/sdk/metric v1.47.0
+	go.opentelemetry.io/proto/otlp v1.11.1
 	go.temporal.io/api v1.64.3
 	go.temporal.io/sdk v1.51.0
 	go.uber.org/atomic v1.12.0
@@ -344,7 +345,6 @@ require (
 	go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc v1.47.0 // indirect
 	go.opentelemetry.io/otel/log v1.47.0 // indirect
 	go.opentelemetry.io/otel/trace v1.47.0 // indirect
-	go.opentelemetry.io/proto/otlp v1.11.1 // indirect
 	go.uber.org/multierr v1.11.0 // indirect
 	go.yaml.in/yaml/v2 v2.4.5 // indirect
 	go.yaml.in/yaml/v3 v3.0.6 // indirect
