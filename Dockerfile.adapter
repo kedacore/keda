@@ -1,5 +1,5 @@
 # Build the adapter binary
-FROM --platform=$BUILDPLATFORM ghcr.io/kedacore/keda-tools:1.27.4@sha256:524734d8dd919dd74802d230206027095a3b31e35626a7702ffe4ddebd2061e4 AS builder
+FROM --platform=$BUILDPLATFORM ghcr.io/kedacore/keda-tools:1.27.5@sha256:feb1d58be961a71cf9f0491e5d9d9594b87660953ec71a53bf261f6f764688a2 AS builder
 
 ARG BUILD_VERSION=main
 ARG GIT_COMMIT=HEAD

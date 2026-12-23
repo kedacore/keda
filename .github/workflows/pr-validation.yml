@@ -11,7 +11,7 @@ jobs:
     name: validate - ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
     container:
-      image: ghcr.io/kedacore/keda-tools:1.27.4@sha256:524734d8dd919dd74802d230206027095a3b31e35626a7702ffe4ddebd2061e4
+      image: ghcr.io/kedacore/keda-tools:1.27.5@sha256:feb1d58be961a71cf9f0491e5d9d9594b87660953ec71a53bf261f6f764688a2
       volumes:
         - /usr:/host/usr
         - /opt:/host/opt
@@ -131,7 +131,7 @@ jobs:
       pull-requests: read # for dorny/paths-filter to read pull requests
     name: validate-dockerfiles - ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
-    container: ghcr.io/kedacore/keda-tools:1.27.4@sha256:524734d8dd919dd74802d230206027095a3b31e35626a7702ffe4ddebd2061e4
+    container: ghcr.io/kedacore/keda-tools:1.27.5@sha256:feb1d58be961a71cf9f0491e5d9d9594b87660953ec71a53bf261f6f764688a2
     strategy:
       matrix:
         include:
@@ -167,7 +167,7 @@ jobs:
       pull-requests: read # for dorny/paths-filter to read pull requests
     name: Validate dev-container - ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
-    container: ghcr.io/kedacore/keda-tools:1.27.4@sha256:524734d8dd919dd74802d230206027095a3b31e35626a7702ffe4ddebd2061e4
+    container: ghcr.io/kedacore/keda-tools:1.27.5@sha256:feb1d58be961a71cf9f0491e5d9d9594b87660953ec71a53bf261f6f764688a2
     strategy:
       matrix:
         include:

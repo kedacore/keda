@@ -1,6 +1,6 @@
 module github.com/kedacore/keda/v2
 
-go 1.27.4
+go 1.27.5
 
 // Needed replaces
 // temporal.io/api and temporal.io/sdk use this package but it doesn't have license yet in 0.1.0 -> https://github.com/nexus-rpc/nexus-proto-annotations/issues/5
