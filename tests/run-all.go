@@ -243,11 +243,12 @@ func resolveOptionalDependencies(testFiles []string) {
 }
 
 func getRegularTestFiles(e2eRegex string) []string {
-	// We exclude utils and sequential folders and helper files
+	// We exclude utils, sequential, and benchmark folders and helper files
 	filter := func(path string, file string) bool {
 		return !strings.HasPrefix(path, "tests") || // we need this condition to skip non e2e test from execution
 			strings.Contains(path, "utils") ||
 			strings.Contains(path, "sequential") ||
+			strings.Contains(path, "benchmark") ||
 			!strings.HasSuffix(file, "_test.go")
 	}
 	return getTestFiles(e2eRegex, filter)

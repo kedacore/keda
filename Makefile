@@ -139,6 +139,10 @@ e2e-test-clean: get-cluster-context ## Delete all namespaces labeled with type=e
 smoke-test: ## Run e2e tests against Kubernetes cluster configured in ~/.kube/config.
 	./tests/run-smoke-tests.sh
 
+.PHONY: benchmark-test
+benchmark-test: ## Run opt-in ScaleTarget control-plane benchmark against ~/.kube/config.
+	go test -v -tags=e2e,benchmark -timeout 30m ./tests/benchmark/...
+
 ##################################################
 # Development                                    #
 ##################################################

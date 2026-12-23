@@ -29,6 +29,18 @@ go test -v -tags e2e ./utils/cleanup_test.go      # Skip if you want to keep tes
 go test -v -tags e2e ./scalers/azure/azure_queue/azure_queue_test.go # Assumes that setup has been run before
 ```
 
+### Opt-in control-plane benchmark (`ScaleTarget`)
+
+`tests/benchmark/` contains an opt-in, compute-free control-plane benchmark gated behind `//go:build e2e && benchmark` (excluded from regular `run-all.go` runs). It uses the e2e-only `scaletargets.testing.keda.sh/v1alpha1` CRD in `config/e2e/` to benchmark KEDA scaling latency, API-server QPS, and control-plane memory without scheduling target workload pods:
+
+```bash
+# Run from repository root against a cluster with KEDA deployed (e.g. via make deploy)
+make benchmark-test
+
+# Customize fleet size and steady-state observation window
+BENCHMARK_SCALED_OBJECTS=200 BENCHMARK_HOLD_DURATION=30s make benchmark-test
+```
+
 > **Note**
 > On macOS you might need to set following environment variable in order to run the tests: `GOOS="darwin"`
 >
