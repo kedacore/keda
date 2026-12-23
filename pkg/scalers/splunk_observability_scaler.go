@@ -31,9 +31,21 @@ type splunkObservabilityMetadata struct {
 	Realm                 string  `keda:"name=realm,                 order=authParams"`
 	Query                 string  `keda:"name=query,                 order=triggerMetadata"`
 	Duration              int     `keda:"name=duration,              order=triggerMetadata"`
+	LookbackDuration      int     `keda:"name=lookbackDuration,      order=triggerMetadata, default=0"`
 	TargetValue           float64 `keda:"name=targetValue,   	     order=triggerMetadata"`
 	QueryAggregator       string  `keda:"name=queryAggregator,       order=triggerMetadata, enum=min;max;avg;sum;count;latest, default=avg"`
 	ActivationTargetValue float64 `keda:"name=activationTargetValue, order=triggerMetadata"`
+}
+
+func (m *splunkObservabilityMetadata) Validate() error {
+	if m.LookbackDuration < 0 {
+		return fmt.Errorf("lookbackDuration must be greater than or equal to 0")
+	}
+	const maxLookbackSeconds = math.MaxInt64 / int64(time.Second)
+	if int64(m.LookbackDuration) > maxLookbackSeconds {
+		return fmt.Errorf("lookbackDuration must be at most %d seconds", maxLookbackSeconds)
+	}
+	return nil
 }
 
 type splunkObservabilityScaler struct {
@@ -81,6 +93,16 @@ func newSplunkO11yConnection(meta *splunkObservabilityMetadata, logger logr.Logg
 	}
 
 	return apiClient, nil
+}
+
+func newSplunkO11yExecuteRequest(meta *splunkObservabilityMetadata, end time.Time) *signalflow.ExecuteRequest {
+	request := &signalflow.ExecuteRequest{Program: meta.Query}
+	if meta.LookbackDuration > 0 {
+		request.Start = end.Add(-time.Duration(meta.LookbackDuration) * time.Second)
+		request.Stop = end
+		request.Immediate = true
+	}
+	return request
 }
 
 func NewSplunkObservabilityScaler(config *scalersconfig.ScalerConfig) (Scaler, error) {
@@ -204,22 +226,26 @@ func (s *splunkObservabilityScaler) getQueryResult(ctx context.Context) (float64
 		}
 	}()
 
-	comp, err := apiClient.Execute(queryCtx, &signalflow.ExecuteRequest{
-		Program: s.metadata.Query,
-	})
+	comp, err := apiClient.Execute(queryCtx, newSplunkO11yExecuteRequest(s.metadata, time.Now()))
 	if err != nil {
 		return -1, fmt.Errorf("could not execute signalflow query: %w", err)
 	}
 
 	s.logger.V(1).Info("Started MTS stream.")
 
+	historical := s.metadata.LookbackDuration > 0
 	streamDuration := time.Duration(s.metadata.Duration) * time.Second
-	// Hard deadline beyond the Duration window so a non-responsive backend cannot block forever.
-	streamCtx, cancel := context.WithTimeout(queryCtx, streamDuration+splunkO11yStreamMargin)
+	streamTimeout := streamDuration
+	var stop <-chan time.Time
+	if !historical {
+		// Live streams use Duration as the collection window, with a separate hard deadline.
+		streamTimeout += splunkO11yStreamMargin
+		stopTimer := time.NewTimer(streamDuration)
+		defer stopTimer.Stop()
+		stop = stopTimer.C
+	}
+	streamCtx, cancel := context.WithTimeout(queryCtx, streamTimeout)
 	defer cancel()
-
-	stopTimer := time.NewTimer(streamDuration)
-	defer stopTimer.Stop()
 
 	maxValue := math.Inf(-1)
 	minValue := math.Inf(1)
@@ -278,7 +304,7 @@ loop:
 		select {
 		case <-streamCtx.Done():
 			return timedOut()
-		case <-stopTimer.C:
+		case <-stop:
 			s.logger.V(1).Info("Stopping MTS stream after duration.")
 			// Stop, but keep processing any remaining buffered messages for this window.
 			if err := s.stopAndDrain(comp, process); err != nil {
@@ -306,6 +332,12 @@ loop:
 			if !ok {
 				expirationsCh = nil
 			}
+		}
+	}
+
+	if historical {
+		if err := comp.Err(); err != nil {
+			return -1, fmt.Errorf("signalflow computation failed: %w", err)
 		}
 	}
 
