@@ -63,8 +63,8 @@ type ComponentDelta struct {
 	MaxWorkqueueDepth  float64 `json:"maxWorkqueueDepth"`
 }
 
-// BenchmarkReport is the structured summary emitted at the end of TestScaleTargetBenchmark.
-type BenchmarkReport struct {
+// Report is the structured summary emitted at the end of TestScaleTargetBenchmark.
+type Report struct {
 	ScaledObjects        int                       `json:"scaledObjects"`
 	TargetReplicas       int64                     `json:"targetReplicas"`
 	TotalDesiredReplicas int64                     `json:"totalDesiredReplicas"`
@@ -184,7 +184,7 @@ func ComputeComponentDelta(before, after ComponentMetrics, elapsed time.Duration
 }
 
 // FormatTable renders a human-readable summary of the benchmark run.
-func (r BenchmarkReport) FormatTable() string {
+func (r Report) FormatTable() string {
 	var buf bytes.Buffer
 	fmt.Fprintf(&buf, "=== ScaleTarget Control-Plane Benchmark (%d ScaledObjects, target=%d replicas) ===\n",
 		r.ScaledObjects, r.TargetReplicas)

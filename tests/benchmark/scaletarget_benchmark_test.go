@@ -194,7 +194,7 @@ func TestScaleTargetBenchmark(t *testing.T) {
 	fleetCleaned = true
 	deleteDrainDur := time.Since(deleteStart)
 
-	report := BenchmarkReport{
+	report := Report{
 		ScaledObjects:        cfg.scaledObjects,
 		TargetReplicas:       cfg.targetReplicas,
 		TotalDesiredReplicas: int64(cfg.scaledObjects) * cfg.targetReplicas,

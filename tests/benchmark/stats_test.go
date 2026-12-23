@@ -99,7 +99,7 @@ workqueue_depth{name="scaledobject"} 7
 	assert.InDelta(t, 150.0, delta.WorkqueueAddsDelta, 0.01)
 	assert.InDelta(t, 7.0, delta.MaxWorkqueueDepth, 0.01)
 
-	report := BenchmarkReport{
+	report := Report{
 		ScaledObjects:        1000,
 		TargetReplicas:       5,
 		TotalDesiredReplicas: 5000,

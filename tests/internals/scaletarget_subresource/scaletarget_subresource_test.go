@@ -37,7 +37,10 @@ import (
 	"github.com/kedacore/keda/v2/tests/helper"
 )
 
-const testName = "scaletarget-subresource-test"
+const (
+	testName     = "scaletarget-subresource-test"
+	scaleTimeout = 2 * time.Minute
+)
 
 var (
 	testNamespace           = fmt.Sprintf("%s-ns", testName)
@@ -133,7 +136,7 @@ func TestScaler(t *testing.T) {
 	})
 
 	helper.CreateKubernetesResources(t, kc, testNamespace, data, templates)
-	assert.True(t, waitForScaleTargetReplicaCount(t, dyn, 0, 2*time.Minute),
+	assert.True(t, waitForScaleTargetReplicaCount(t, dyn, 0),
 		"ScaleTarget spec.replicas should be 0 after 2 minutes")
 
 	testScaleOut(t, kc, dyn)
@@ -144,12 +147,12 @@ func testScaleOut(t *testing.T, kc *kubernetes.Clientset, dyn dynamic.Interface)
 	t.Log("--- testing scale out ---")
 
 	helper.KubernetesScaleDeployment(t, kc, monitoredDeploymentName, 5, testNamespace)
-	assert.True(t, waitForScaleTargetReplicaCount(t, dyn, 5, 2*time.Minute),
+	assert.True(t, waitForScaleTargetReplicaCount(t, dyn, 5),
 		"ScaleTarget spec.replicas should be 5 after 2 minutes")
 	assertZeroTargetPods(t, kc)
 
 	helper.KubernetesScaleDeployment(t, kc, monitoredDeploymentName, 10, testNamespace)
-	assert.True(t, waitForScaleTargetReplicaCount(t, dyn, 10, 2*time.Minute),
+	assert.True(t, waitForScaleTargetReplicaCount(t, dyn, 10),
 		"ScaleTarget spec.replicas should be 10 after 2 minutes")
 	assertZeroTargetPods(t, kc)
 }
@@ -158,17 +161,17 @@ func testScaleIn(t *testing.T, kc *kubernetes.Clientset, dyn dynamic.Interface) 
 	t.Log("--- testing scale in ---")
 
 	helper.KubernetesScaleDeployment(t, kc, monitoredDeploymentName, 5, testNamespace)
-	assert.True(t, waitForScaleTargetReplicaCount(t, dyn, 5, 2*time.Minute),
+	assert.True(t, waitForScaleTargetReplicaCount(t, dyn, 5),
 		"ScaleTarget spec.replicas should be 5 after 2 minutes")
 
 	helper.KubernetesScaleDeployment(t, kc, monitoredDeploymentName, 0, testNamespace)
-	assert.True(t, waitForScaleTargetReplicaCount(t, dyn, 0, 2*time.Minute),
+	assert.True(t, waitForScaleTargetReplicaCount(t, dyn, 0),
 		"ScaleTarget spec.replicas should be 0 after 2 minutes")
 }
 
-func waitForScaleTargetReplicaCount(t *testing.T, dyn dynamic.Interface, target int64, timeout time.Duration) bool {
+func waitForScaleTargetReplicaCount(t *testing.T, dyn dynamic.Interface, target int64) bool {
 	t.Helper()
-	waitCtx, cancel := context.WithTimeout(t.Context(), timeout)
+	waitCtx, cancel := context.WithTimeout(t.Context(), scaleTimeout)
 	defer cancel()
 
 	err := helper.KedaEventually(waitCtx, func(ctx context.Context) (bool, error) {
