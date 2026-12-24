@@ -45,6 +45,7 @@ var ErrCacheClosed = errors.New("scalers cache is closed")
 type ScalersCache struct {
 	ScaledObjectUpdateLock   sync.RWMutex // serializes updates to the ScaledObject
 	ScaledObject             *kedav1alpha1.ScaledObject
+	MetricsRecorder          metricscollector.ScaledObjectMetrics // immutable identity of the scalers in this cache
 	Scalers                  []ScalerBuilder
 	ScalableObjectGeneration int64
 	Recorder                 events.EventRecorder
