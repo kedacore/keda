@@ -83,7 +83,7 @@ var _ = Describe("ScaledJobFinalizer", func() {
 			})
 
 		err := reconciler.finalizeScaledJob(context.Background(), logger, scaledJob,
-			types.NamespacedName{Namespace: "my-ns", Name: "my-sj"}.String())
+			types.NamespacedName{Namespace: "my-ns", Name: "my-sj"})
 
 		Expect(err).ToNot(HaveOccurred())
 		Expect(emittedNamespace).To(Equal("my-ns"))
