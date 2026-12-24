@@ -60,16 +60,17 @@ type Adapter struct {
 var setupLog = ctrl.Log.WithName("keda_metrics_adapter")
 
 var (
-	adapterClientRequestQPS     float32
-	adapterClientRequestBurst   int
-	metricsAPIServerPort        int
-	disableCompression          bool
-	metricsServiceAddr          string
-	profilingAddr               string
-	metricsServiceGRPCAuthority string
-	logToSTDerr                 bool
-	verbosityLevel              int
-	stdErrThreshold             string
+	adapterClientRequestQPS         float32
+	adapterClientRequestBurst       int
+	metricsAPIServerPort            int
+	disableCompression              bool
+	metricsServiceAddr              string
+	metricsServiceInsecurePlaintext bool
+	profilingAddr                   string
+	metricsServiceGRPCAuthority     string
+	logToSTDerr                     bool
+	verbosityLevel                  int
+	stdErrThreshold                 string
 )
 
 func (a *Adapter) makeProvider(ctx context.Context) (provider.ExternalMetricsProvider, *metricsservice.GrpcClient, error) {
@@ -112,9 +113,9 @@ func (a *Adapter) makeProvider(ctx context.Context) (provider.ExternalMetricsPro
 		return nil, nil, err
 	}
 
-	setupLog.Info("Connecting Metrics Service gRPC client to the server", "address", metricsServiceAddr)
+	setupLog.Info("Connecting Metrics Service gRPC client to the server", "address", metricsServiceAddr, "insecurePlaintext", metricsServiceInsecurePlaintext)
 	defaultConnectionCfg := ""
-	grpcClient, err := metricsservice.NewGrpcClient(ctx, metricsServiceAddr, a.SecureServing.ServerCert.CertDirectory, metricsServiceGRPCAuthority, defaultConnectionCfg, clientMetrics, false)
+	grpcClient, err := metricsservice.NewGrpcClientWithTransport(ctx, metricsServiceAddr, a.SecureServing.ServerCert.CertDirectory, metricsServiceGRPCAuthority, defaultConnectionCfg, clientMetrics, false, metricsServiceInsecurePlaintext)
 	if err != nil {
 		setupLog.Error(err, "error connecting Metrics Service gRPC client to the server", "address", metricsServiceAddr)
 		return nil, nil, err
@@ -240,7 +241,8 @@ func main() {
 	cmd.Flags().StringVar(&cmd.Message, "msg", "starting adapter...", "startup message")
 	cmd.Flags().IntVar(&metricsAPIServerPort, "port", 8080, "Set the port for the metrics API server")
 	cmd.Flags().StringVar(&metricsServiceAddr, "metrics-service-address", generateDefaultMetricsServiceAddr(), "The address of the GRPC Metrics Service Server.")
-	cmd.Flags().StringVar(&metricsServiceGRPCAuthority, "metrics-service-grpc-authority", "", "Host Authority override for the Metrics Service if the Host Authority is not the same as the address used for the GRPC Metrics Service Server.")
+	cmd.Flags().StringVar(&metricsServiceGRPCAuthority, "metrics-service-grpc-authority", "", "Override the HTTP/2 authority sent to the gRPC Metrics Service.")
+	cmd.Flags().BoolVar(&metricsServiceInsecurePlaintext, "metrics-service-insecure-plaintext", false, "Connect to the Metrics Service over plaintext gRPC without TLS. Set the same option on the operator.")
 	cmd.Flags().StringVar(&profilingAddr, "profiling-bind-address", "", "The address the profiling would be exposed on.")
 	cmd.Flags().Float32Var(&adapterClientRequestQPS, "kube-api-qps", 20.0, "Set the QPS rate for throttling requests sent to the apiserver")
 	cmd.Flags().IntVar(&adapterClientRequestBurst, "kube-api-burst", 30, "Set the burst for throttling requests sent to the apiserver")
