@@ -63,7 +63,7 @@ func (h *ScaledObjectHandler) UpdateHealthStatus(metricName string, healthStatus
 }
 
 // IncrementFailure increments the failure count for a specific metric in the ScaledObject's status and persists the change to kube-api
-func (h *ScaledObjectHandler) IncrementFailure(metricName string) kedav1alpha1.HealthStatus {
+func (h *ScaledObjectHandler) IncrementFailure(metricName string) int32 {
 	h.UpdateLock.Lock()
 	defer h.UpdateLock.Unlock()
 
@@ -79,7 +79,7 @@ func (h *ScaledObjectHandler) IncrementFailure(metricName string) kedav1alpha1.H
 	healthStatus.Status = kedav1alpha1.HealthStatusFailing
 	h.ScaledObject.Status.Health[metricName] = healthStatus
 	h.updateStatus(original)
-	return healthStatus
+	return *healthStatus.NumberOfFailures
 }
 
 // updateStatus recomputes the fallback condition and patches the status to kube-api if it changed.
@@ -112,7 +112,22 @@ func isFallbackEnabled(scaledObject *kedav1alpha1.ScaledObject) bool {
 	return scaledObject.Spec.Fallback != nil
 }
 
+// MetricFallbackMode describes how fallback handled a metric observation.
+type MetricFallbackMode uint8
+
+const (
+	MetricFallbackNone MetricFallbackMode = iota
+	MetricFallbackWholeObject
+	MetricFallbackFormulaInput
+)
+
 func GetMetricsWithFallback(soh ScaledObjectHandler, metrics []external_metrics.ExternalMetricValue, suppressedError error, metricName string, metricSpec v2.MetricSpec) ([]external_metrics.ExternalMetricValue, bool, error) {
+	values, mode, err := GetMetricsWithFallbackMode(soh, metrics, suppressedError, metricName, metricSpec)
+	return values, mode == MetricFallbackWholeObject, err
+}
+
+// GetMetricsWithFallbackMode reports whether fallback substituted a metric or made a formula input unavailable.
+func GetMetricsWithFallbackMode(soh ScaledObjectHandler, metrics []external_metrics.ExternalMetricValue, suppressedError error, metricName string, metricSpec v2.MetricSpec) ([]external_metrics.ExternalMetricValue, MetricFallbackMode, error) {
 	soh.UpdateLock.RLock()
 	scaledObject := soh.ScaledObject.DeepCopy()
 	soh.UpdateLock.RUnlock()
@@ -128,21 +143,21 @@ func GetMetricsWithFallback(soh ScaledObjectHandler, metrics []external_metrics.
 				Status:           kedav1alpha1.HealthStatusHappy,
 			})
 		}
-		return metrics, false, nil
+		return metrics, MetricFallbackNone, nil
 	}
 
 	switch {
 	case !isFallbackEnabled(scaledObject):
-		return nil, false, suppressedError
+		return nil, MetricFallbackNone, suppressedError
 	case !HasValidFallback(scaledObject):
 		log.Info("Failed to validate ScaledObject Spec. Please check that parameters are positive integers", "scaledObject.Namespace", scaledObject.Namespace, "scaledObject.Name", scaledObject.Name)
-		return nil, false, suppressedError
+		return nil, MetricFallbackNone, suppressedError
 	}
 
-	healthStatus := soh.IncrementFailure(metricName)
+	failures := soh.IncrementFailure(metricName)
 
 	switch {
-	case *healthStatus.NumberOfFailures > scaledObject.Spec.Fallback.FailureThreshold:
+	case failures > scaledObject.Spec.Fallback.FailureThreshold:
 		if scaledObject.Spec.Fallback.Behavior == kedav1alpha1.FallbackBehaviorScalingModifiers {
 			// scaling modifier expression engine will treat this as "nil" for the "??" operator
 			placeholderMetric := external_metrics.ExternalMetricValue{
@@ -150,7 +165,7 @@ func GetMetricsWithFallback(soh ScaledObjectHandler, metrics []external_metrics.
 				Value:      *resource.NewQuantity(-1, resource.DecimalSI),
 				Timestamp:  metav1.Now(),
 			}
-			return []external_metrics.ExternalMetricValue{placeholderMetric}, false, nil
+			return []external_metrics.ExternalMetricValue{placeholderMetric}, MetricFallbackFormulaInput, nil
 		}
 
 		var currentReplicas int32
@@ -159,18 +174,18 @@ func GetMetricsWithFallback(soh ScaledObjectHandler, metrics []external_metrics.
 		if scaledObject.Spec.Fallback.Behavior != kedav1alpha1.FallbackBehaviorStatic {
 			currentReplicas, err = resolver.GetCurrentReplicas(soh.Ctx, soh.KubeClient, soh.ScaleClient, soh.ScaledObject)
 			if err != nil {
-				return nil, false, suppressedError
+				return nil, MetricFallbackNone, suppressedError
 			}
 		}
 
 		l := doFallback(soh, metricSpec, metricName, currentReplicas, suppressedError)
 		if l == nil {
-			return l, false, fmt.Errorf("error performing fallback")
+			return l, MetricFallbackNone, fmt.Errorf("error performing fallback")
 		}
-		return l, true, nil
+		return l, MetricFallbackWholeObject, nil
 
 	default:
-		return nil, false, suppressedError
+		return nil, MetricFallbackNone, suppressedError
 	}
 }
 
@@ -228,6 +243,18 @@ func getReadyReplicasCount(soh ScaledObjectHandler) (int32, error) {
 	return readyPodCount, nil
 }
 
+// NormalizeValueFallback divides the fallback value by the ready replicas used by HPA.
+func NormalizeValueFallback(soh ScaledObjectHandler, value float64) (float64, error) {
+	readyReplicas, err := getReadyReplicasCount(soh)
+	if err != nil {
+		return 0, err
+	}
+	if readyReplicas == 0 {
+		return 0, fmt.Errorf("readyReplicas is zero, cannot do fallback")
+	}
+	return value / float64(readyReplicas), nil
+}
+
 func doFallback(soh ScaledObjectHandler, metricSpec v2.MetricSpec, metricName string, currentReplicas int32, suppressedError error) []external_metrics.ExternalMetricValue {
 	scaledObject := soh.ScaledObject
 	fallbackBehavior := scaledObject.Spec.Fallback.Behavior
@@ -262,16 +289,12 @@ func doFallback(soh ScaledObjectHandler, metricSpec v2.MetricSpec, metricName st
 	// If the metricType is Value, we get the number of readyReplicas, and divide replicas by it.
 	if (!scaledObject.IsUsingModifiers() && metricSpec.External.Target.Type == v2.ValueMetricType) ||
 		(scaledObject.IsUsingModifiers() && scaledObject.Spec.Advanced.ScalingModifiers.MetricType == v2.ValueMetricType) {
-		readyReplicas, err := getReadyReplicasCount(soh)
+		var err error
+		replicas, err = NormalizeValueFallback(soh, replicas)
 		if err != nil {
 			log.Error(err, "failed to do fallback for metric of type Value", "scaledObject.Namespace", scaledObject.Namespace, "scaledObject.Name", scaledObject.Name, "metricName", metricName)
 			return nil
 		}
-		if readyReplicas == 0 {
-			log.Error(fmt.Errorf("readyReplicas is zero, cannot do fallback"), "failed to do fallback for metric of type Value", "scaledObject.Namespace", scaledObject.Namespace, "scaledObject.Name", scaledObject.Name, "metricName", metricName)
-			return nil
-		}
-		replicas /= float64(readyReplicas)
 	}
 
 	var normalisationValue float64

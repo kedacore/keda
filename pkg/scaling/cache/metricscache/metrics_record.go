@@ -16,6 +16,9 @@ type MetricsRecord struct {
 	// FallbackActive indicates that the metric values were produced by the fallback configuration
 	// because the scaler itself was failing.
 	FallbackActive bool
+	// FormulaInputUnavailable marks a trigger that exceeded its failure threshold under
+	// scalingModifiers fallback. The formula must receive nil for this observation.
+	FormulaInputUnavailable bool
 }
 
 // MetricsCache carries metric observations from the path that queries the trigger sources to the
