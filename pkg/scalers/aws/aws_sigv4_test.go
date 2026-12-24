@@ -32,6 +32,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/kedacore/keda/v2/pkg/scalers/scalersconfig"
 	"github.com/kedacore/keda/v2/pkg/util"
 )
 
@@ -48,4 +49,34 @@ func TestSigV4RoundTripper(t *testing.T) {
 	defer r.Body.Close()
 
 	require.NotNil(t, req)
+}
+
+func TestNewSigV4RoundTripperPreservesNextTransport(t *testing.T) {
+	cfg := &scalersconfig.ScalerConfig{
+		TriggerUniqueKey: "test-sigv4-next",
+		TriggerMetadata: map[string]string{
+			"awsRegion": "us-east-1",
+		},
+		AuthParams: map[string]string{
+			"awsAccessKeyID":     "test-access-key",
+			"awsSecretAccessKey": "test-secret-key",
+		},
+	}
+
+	custom := util.CreateRT(true)
+	rt, err := NewSigV4RoundTripper(cfg, "us-east-1", custom)
+	require.NoError(t, err)
+	require.NotNil(t, rt)
+
+	sigRT, ok := rt.(*roundTripper)
+	require.True(t, ok)
+	require.Same(t, custom, sigRT.next)
+
+	defaultRT, err := NewSigV4RoundTripper(cfg, "us-east-1", nil)
+	require.NoError(t, err)
+	require.NotNil(t, defaultRT)
+
+	defaultSigRT, ok := defaultRT.(*roundTripper)
+	require.True(t, ok)
+	require.Same(t, util.CreateRT(false), defaultSigRT.next)
 }
