@@ -35,7 +35,7 @@ type artemisMetadata struct {
 	Password              string `keda:"name=password,              order=authParams;triggerMetadata;resolvedEnv"`
 	RestAPITemplate       string `keda:"name=restApiTemplate,       order=triggerMetadata, optional"`
 	QueueLength           int64  `keda:"name=queueLength,           order=triggerMetadata, default=10"`
-	ActivationQueueLength int64  `keda:"name=activationQueueLength, order=triggerMetadata, default=10"`
+	ActivationQueueLength int64  `keda:"name=activationQueueLength, order=triggerMetadata, default=0"`
 	CorsHeader            string `keda:"name=corsHeader,            order=triggerMetadata, optional"`
 	UnsafeSsl             bool   `keda:"name=unsafeSsl,             order=triggerMetadata, default=false"`
 	Ca                    string `keda:"name=ca,                    order=authParams, optional"`

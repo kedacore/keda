@@ -278,3 +278,27 @@ func TestArtemisTLSCaOnly(t *testing.T) {
 		t.Error("Expected empty Key")
 	}
 }
+
+func TestArtemisActivationQueueLengthDefaultValue(t *testing.T) {
+	meta, err := parseArtemisMetadata(&scalersconfig.ScalerConfig{
+		TriggerMetadata: map[string]string{
+			"managementEndpoint": "https://artemis.example.com:8161",
+			"queueName":          "my-queue",
+			"brokerName":         "my-broker",
+			"brokerAddress":      "my-address",
+		},
+		AuthParams: map[string]string{
+			"username": "admin",
+			"password": "secret",
+		},
+	})
+	if err != nil {
+		t.Fatalf("parseArtemisMetadata() unexpected error: %v", err)
+	}
+	if meta.ActivationQueueLength != 0 {
+		t.Fatalf("ActivationQueueLength = %d, want 0", meta.ActivationQueueLength)
+	}
+	if meta.QueueLength != 10 {
+		t.Fatalf("QueueLength = %d, want 10", meta.QueueLength)
+	}
+}
