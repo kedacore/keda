@@ -27,6 +27,7 @@ package modifiers
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
@@ -126,7 +127,7 @@ func calculateScalingModifiersFormula(so *kedav1alpha1.ScaledObject, list []exte
 		}
 		out = floatVal
 	}
-	ret.Value.SetMilli(int64(out * 1000))
+	ret.Value.SetMilli(int64(math.Ceil(out * 1000)))
 	return []external_metrics.ExternalMetricValue{ret}, nil
 }
 

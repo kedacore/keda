@@ -19,6 +19,7 @@ package fallback
 import (
 	"context"
 	"fmt"
+	"math"
 	"strconv"
 	"sync"
 
@@ -290,7 +291,7 @@ func doFallback(soh ScaledObjectHandler, metricSpec v2.MetricSpec, metricName st
 
 	metric := external_metrics.ExternalMetricValue{
 		MetricName: metricName,
-		Value:      *resource.NewMilliQuantity(int64(normalisationValue*1000*replicas), resource.DecimalSI),
+		Value:      *resource.NewMilliQuantity(int64(math.Ceil(normalisationValue*1000*replicas)), resource.DecimalSI),
 		Timestamp:  metav1.Now(),
 	}
 	fallbackMetrics := []external_metrics.ExternalMetricValue{metric}
