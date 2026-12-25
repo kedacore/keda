@@ -327,7 +327,7 @@ scalers:
           metadataVariableReadable: true
         - name: activationQueueLength
           type: string
-          default: "10"
+          default: "0"
           metadataVariableReadable: true
         - name: corsHeader
           type: string
