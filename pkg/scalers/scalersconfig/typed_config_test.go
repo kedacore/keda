@@ -758,3 +758,17 @@ func (m *MockEventRecorder) Eventf(regarding, related runtime.Object, eventtype,
 func (m *MockEventRecorder) WithLogger(logger klog.Logger) events.EventRecorderLogger {
 	return m
 }
+
+func TestTypedConfigMapValueContainsSeparator(t *testing.T) {
+	sc := &ScalerConfig{TriggerMetadata: map[string]string{"values": "a=b=c,d=e"}}
+	var ts struct {
+		TriggerIndex int
+		Values       map[string]string `keda:"name=values, order=triggerMetadata"`
+	}
+	if err := sc.TypedConfig(&ts); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if ts.Values["a"] != "b=c" || ts.Values["d"] != "e" {
+		t.Fatalf("unexpected map: %#v", ts.Values)
+	}
+}

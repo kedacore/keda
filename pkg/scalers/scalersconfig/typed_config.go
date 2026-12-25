@@ -347,7 +347,7 @@ func setConfigValueMap(params Params, valFromConfig string, field reflect.Value)
 	split := splitWithSeparator(valFromConfig, params.Separator)
 	for _, s := range split {
 		s := strings.TrimSpace(s)
-		kv := strings.Split(s, ElemKeyValSeparator)
+		kv := strings.SplitN(s, ElemKeyValSeparator, 2)
 		if len(kv) != 2 {
 			return fmt.Errorf("expected format key%vvalue, got %q", ElemKeyValSeparator, s)
 		}
