@@ -31,7 +31,7 @@ spec:
           jsonPath: .status.replicas
         - name: Selector
           type: string
-          jsonPath: .status.selector
+          jsonPath: .spec.selector
         - name: Age
           type: date
           jsonPath: .metadata.creationTimestamp

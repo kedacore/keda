@@ -55,6 +55,8 @@ func TestSummarizeLatencies(t *testing.T) {
 
 func TestParseAndComputeComponentDelta(t *testing.T) {
 	beforeRaw := []byte(`
+# TYPE process_start_time_seconds gauge
+process_start_time_seconds 1700000000.25
 # TYPE process_resident_memory_bytes gauge
 process_resident_memory_bytes 52428800
 # TYPE go_memstats_alloc_bytes gauge
@@ -70,6 +72,8 @@ workqueue_adds_total{name="scaledobject"} 40
 workqueue_depth{name="scaledobject"} 2
 `)
 	afterRaw := []byte(`
+# TYPE process_start_time_seconds gauge
+process_start_time_seconds 1700000000.25
 # TYPE process_resident_memory_bytes gauge
 process_resident_memory_bytes 104857600
 # TYPE go_memstats_alloc_bytes gauge
@@ -85,12 +89,16 @@ workqueue_adds_total{name="scaledobject"} 190
 workqueue_depth{name="scaledobject"} 7
 `)
 
+	base := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
 	before, err := ParseComponentMetrics(beforeRaw)
 	require.NoError(t, err)
+	before.SampledAt = base
 	after, err := ParseComponentMetrics(afterRaw)
 	require.NoError(t, err)
+	after.SampledAt = base.Add(10 * time.Second)
 
-	delta := ComputeComponentDelta(before, after, 10*time.Second)
+	delta, ok := ComputeComponentDelta(before, after)
+	require.True(t, ok)
 	assert.InDelta(t, 100.0, delta.PeakRSSMiB, 0.01)
 	assert.InDelta(t, 30.0, delta.PeakGoAllocMiB, 0.01)
 	assert.InDelta(t, 2.5, delta.CPUDeltaSeconds, 0.01)
@@ -110,6 +118,24 @@ workqueue_depth{name="scaledobject"} 7
 	table := report.FormatTable()
 	assert.Contains(t, table, "5000 desired replicas across 1000 ScaleTargets (0 target pods scheduled)")
 	assert.Contains(t, table, "keda-operator")
+}
+
+func TestComputeComponentDeltaCounterReset(t *testing.T) {
+	base := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+
+	// Process restart detected via process_start_time_seconds even when new counters exceed old values.
+	_, ok := ComputeComponentDelta(
+		ComponentMetrics{SampledAt: base, ProcessStartTimeSeconds: 1000, RestRequestsTotal: 100},
+		ComponentMetrics{SampledAt: base.Add(10 * time.Second), ProcessStartTimeSeconds: 1005, RestRequestsTotal: 150},
+	)
+	assert.False(t, ok)
+
+	// Counter reset detected when any cumulative counter decreases.
+	_, ok = ComputeComponentDelta(
+		ComponentMetrics{SampledAt: base, RestRequestsTotal: 100},
+		ComponentMetrics{SampledAt: base.Add(10 * time.Second), RestRequestsTotal: 10},
+	)
+	assert.False(t, ok)
 }
 
 func TestScaleTargetOverlayManifests(t *testing.T) {
@@ -133,6 +159,14 @@ func TestScaleTargetOverlayManifests(t *testing.T) {
 	require.NotNil(t, v.Subresources.Scale.LabelSelectorPath)
 	assert.Equal(t, ".spec.selector", *v.Subresources.Scale.LabelSelectorPath,
 		"labelSelectorPath must point to .spec.selector so raw CRD works without a status reflector")
+
+	var selectorColPath string
+	for _, col := range v.AdditionalPrinterColumns {
+		if col.Name == "Selector" {
+			selectorColPath = col.JSONPath
+		}
+	}
+	assert.Equal(t, ".spec.selector", selectorColPath)
 
 	specProps := v.Schema.OpenAPIV3Schema.Properties["spec"].Properties
 	require.NotNil(t, specProps["replicas"].Minimum)

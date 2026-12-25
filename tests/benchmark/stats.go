@@ -44,12 +44,14 @@ type LatencySummary struct {
 
 // ComponentMetrics captures a point-in-time Prometheus snapshot from a KEDA control-plane pod.
 type ComponentMetrics struct {
-	RSSBytes          float64
-	GoAllocBytes      float64
-	CPUTimeSeconds    float64
-	RestRequestsTotal float64
-	WorkqueueAdds     float64
-	WorkqueueDepth    float64
+	SampledAt               time.Time
+	ProcessStartTimeSeconds float64
+	RSSBytes                float64
+	GoAllocBytes            float64
+	CPUTimeSeconds          float64
+	RestRequestsTotal       float64
+	WorkqueueAdds           float64
+	WorkqueueDepth          float64
 }
 
 // ComponentDelta summarizes resource usage and request rates between two snapshots.
@@ -137,12 +139,13 @@ func ParseComponentMetrics(raw []byte) (ComponentMetrics, error) {
 	}
 
 	return ComponentMetrics{
-		RSSBytes:          sumFamilyValues(families["process_resident_memory_bytes"]),
-		GoAllocBytes:      sumFamilyValues(families["go_memstats_alloc_bytes"]),
-		CPUTimeSeconds:    sumFamilyValues(families["process_cpu_seconds_total"]),
-		RestRequestsTotal: sumFamilyValues(families["rest_client_requests_total"]),
-		WorkqueueAdds:     sumFamilyValues(families["workqueue_adds_total"]),
-		WorkqueueDepth:    sumFamilyValues(families["workqueue_depth"]),
+		ProcessStartTimeSeconds: sumFamilyValues(families["process_start_time_seconds"]),
+		RSSBytes:                sumFamilyValues(families["process_resident_memory_bytes"]),
+		GoAllocBytes:            sumFamilyValues(families["go_memstats_alloc_bytes"]),
+		CPUTimeSeconds:          sumFamilyValues(families["process_cpu_seconds_total"]),
+		RestRequestsTotal:       sumFamilyValues(families["rest_client_requests_total"]),
+		WorkqueueAdds:           sumFamilyValues(families["workqueue_adds_total"]),
+		WorkqueueDepth:          sumFamilyValues(families["workqueue_depth"]),
 	}, nil
 }
 
@@ -164,9 +167,18 @@ func sumFamilyValues(fam *prommodel.MetricFamily) float64 {
 	return sum
 }
 
-// ComputeComponentDelta calculates resource peaks and counter rates across an observation window.
-func ComputeComponentDelta(before, after ComponentMetrics, elapsed time.Duration) ComponentDelta {
-	apiDelta := max(0, after.RestRequestsTotal-before.RestRequestsTotal)
+// ComputeComponentDelta calculates resource peaks and counter rates across a component's sampling window.
+// It returns false when process identity changed or any cumulative counter decreased across the window.
+func ComputeComponentDelta(before, after ComponentMetrics) (ComponentDelta, bool) {
+	if before.ProcessStartTimeSeconds != after.ProcessStartTimeSeconds ||
+		after.CPUTimeSeconds < before.CPUTimeSeconds ||
+		after.RestRequestsTotal < before.RestRequestsTotal ||
+		after.WorkqueueAdds < before.WorkqueueAdds {
+		return ComponentDelta{}, false
+	}
+
+	elapsed := after.SampledAt.Sub(before.SampledAt)
+	apiDelta := after.RestRequestsTotal - before.RestRequestsTotal
 	var apiPerSec float64
 	if elapsed > 0 {
 		apiPerSec = round2(apiDelta / elapsed.Seconds())
@@ -175,12 +187,12 @@ func ComputeComponentDelta(before, after ComponentMetrics, elapsed time.Duration
 	return ComponentDelta{
 		PeakRSSMiB:         round2(max(before.RSSBytes, after.RSSBytes) / bytesPerMiB),
 		PeakGoAllocMiB:     round2(max(before.GoAllocBytes, after.GoAllocBytes) / bytesPerMiB),
-		CPUDeltaSeconds:    round2(max(0, after.CPUTimeSeconds-before.CPUTimeSeconds)),
+		CPUDeltaSeconds:    round2(after.CPUTimeSeconds - before.CPUTimeSeconds),
 		APICallsDelta:      round2(apiDelta),
 		APICallsPerSec:     apiPerSec,
-		WorkqueueAddsDelta: round2(max(0, after.WorkqueueAdds-before.WorkqueueAdds)),
+		WorkqueueAddsDelta: round2(after.WorkqueueAdds - before.WorkqueueAdds),
 		MaxWorkqueueDepth:  round2(max(before.WorkqueueDepth, after.WorkqueueDepth)),
-	}
+	}, true
 }
 
 // FormatTable renders a human-readable summary of the benchmark run.

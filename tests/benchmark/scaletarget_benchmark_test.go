@@ -208,7 +208,7 @@ func TestScaleTargetBenchmark(t *testing.T) {
 		ScaleOutLatency:      SummarizeLatencies(scaleOutLatencies),
 		ScaleInLatency:       SummarizeLatencies(scaleInLatencies),
 		DeleteDrainMs:        durationMs(deleteDrainDur),
-		Components:           diffSnapshots(beforeMetrics, afterMetrics, holdElapsed),
+		Components:           diffSnapshots(t, beforeMetrics, afterMetrics),
 	}
 
 	t.Logf("\n%s", report.FormatTable())
@@ -224,7 +224,7 @@ func TestScaleTargetBenchmark(t *testing.T) {
 
 func loadBenchmarkConfig(t *testing.T) benchmarkConfig {
 	t.Helper()
-	return benchmarkConfig{
+	cfg := benchmarkConfig{
 		scaledObjects:   envInt(t, "BENCHMARK_SCALED_OBJECTS", defaultObjectCount),
 		concurrency:     envInt(t, "BENCHMARK_CONCURRENCY", defaultConcurrency),
 		targetReplicas:  int64(envInt(t, "BENCHMARK_TARGET_REPLICAS", defaultReplicas)),
@@ -234,6 +234,11 @@ func loadBenchmarkConfig(t *testing.T) benchmarkConfig {
 		scaleTimeout:    envDuration(t, "BENCHMARK_SCALE_TIMEOUT", 5*time.Minute),
 		outputFile:      os.Getenv("BENCHMARK_OUTPUT_FILE"),
 	}
+	if deadline, ok := t.Deadline(); ok && time.Until(deadline) <= cfg.holdDuration+time.Minute {
+		t.Fatalf("test timeout (%s) must exceed BENCHMARK_HOLD_DURATION (%s) with headroom for setup/convergence/cleanup (set BENCHMARK_TIMEOUT)",
+			time.Until(deadline).Round(time.Second), cfg.holdDuration)
+	}
+	return cfg
 }
 
 func envInt(t *testing.T, key string, fallback int) int {
@@ -397,11 +402,10 @@ func countTargetWorkloadPods(ctx context.Context, t *testing.T, kc *kubernetes.C
 
 func setMetricsAPIValue(ctx context.Context, t *testing.T, kc *kubernetes.Clientset, val int) time.Time {
 	t.Helper()
-	var succeededAt time.Time
+	writeStart := time.Now()
 	waitCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	err := helper.KedaEventually(waitCtx, func(c context.Context) (bool, error) {
-		attemptStart := time.Now()
 		res := kc.CoreV1().RESTClient().Post().
 			Namespace(benchmarkNamespace).
 			Resource("services").
@@ -411,11 +415,10 @@ func setMetricsAPIValue(ctx context.Context, t *testing.T, kc *kubernetes.Client
 		if reqErr := res.Error(); reqErr != nil {
 			return false, reqErr
 		}
-		succeededAt = attemptStart
 		return true, nil
 	}, 250*time.Millisecond)
 	require.NoErrorf(t, err, "failed to set metrics-api value=%d via service proxy", val)
-	return succeededAt
+	return writeStart
 }
 
 func driveAndMeasureConvergence(
@@ -463,7 +466,10 @@ func driveAndMeasureConvergence(
 	}
 
 	factory := dynamicinformer.NewFilteredDynamicSharedInformerFactory(dyn, 0, benchmarkNamespace, nil)
-	defer factory.Shutdown()
+	defer func() {
+		cancel()
+		factory.Shutdown()
+	}()
 
 	inf := factory.ForResource(scaleTargetGVR).Informer()
 	_, err := inf.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -509,6 +515,7 @@ func scrapeControlPlaneSnapshot(ctx context.Context, t *testing.T, kc *kubernete
 	out := make(map[string]ComponentMetrics, len(services))
 	for _, svc := range services {
 		raw, err := kc.CoreV1().Services(helper.KEDANamespace).ProxyGet("http", svc, "8080", "metrics", nil).DoRaw(ctx)
+		sampledAt := time.Now()
 		if err != nil {
 			t.Logf("WARN: skipping metrics scrape for %s/%s: %v", helper.KEDANamespace, svc, err)
 			continue
@@ -518,19 +525,26 @@ func scrapeControlPlaneSnapshot(ctx context.Context, t *testing.T, kc *kubernete
 			t.Logf("WARN: failed parsing metrics for %s/%s: %v", helper.KEDANamespace, svc, parseErr)
 			continue
 		}
+		parsed.SampledAt = sampledAt
 		out[svc] = parsed
 	}
 	return out
 }
 
-func diffSnapshots(before, after map[string]ComponentMetrics, elapsed time.Duration) map[string]ComponentDelta {
+func diffSnapshots(t *testing.T, before, after map[string]ComponentMetrics) map[string]ComponentDelta {
+	t.Helper()
 	deltas := make(map[string]ComponentDelta, len(after))
 	for name, afterSnap := range after {
 		beforeSnap, ok := before[name]
 		if !ok {
 			continue
 		}
-		deltas[name] = ComputeComponentDelta(beforeSnap, afterSnap, elapsed)
+		delta, valid := ComputeComponentDelta(beforeSnap, afterSnap)
+		if !valid {
+			t.Logf("WARN: skipping metrics delta for %s/%s: process restart or counter reset detected", helper.KEDANamespace, name)
+			continue
+		}
+		deltas[name] = delta
 	}
 	return deltas
 }
