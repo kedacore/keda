@@ -3,6 +3,9 @@ package scalers
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
+	"errors"
+	"sync/atomic"
 	"testing"
 
 	"github.com/go-logr/logr"
@@ -280,4 +283,46 @@ func TestMSSQLRegisteredDrivers(t *testing.T) {
 	drivers := sql.Drivers()
 	assert.Contains(t, drivers, mssqlDriverSQLServer)
 	assert.Contains(t, drivers, mssqlDriverAzureSQL)
+}
+
+type failingPingDriver struct {
+	closed atomic.Bool
+}
+
+func (d *failingPingDriver) Open(string) (driver.Conn, error) {
+	return &failingPingConn{driver: d}, nil
+}
+
+type failingPingConn struct {
+	driver *failingPingDriver
+}
+
+func (c *failingPingConn) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("not implemented")
+}
+
+func (c *failingPingConn) Close() error {
+	c.driver.closed.Store(true)
+	return nil
+}
+
+func (c *failingPingConn) Begin() (driver.Tx, error) {
+	return nil, errors.New("not implemented")
+}
+
+func (c *failingPingConn) Ping(context.Context) error {
+	return errors.New("ping failed")
+}
+
+func TestMSSQLConnectionClosesPoolWhenPingFails(t *testing.T) {
+	d := &failingPingDriver{}
+	sql.Register("mssql-failing-ping-test", d)
+	s := &mssqlScaler{
+		metadata: &mssqlMetadata{DriverName: "mssql-failing-ping-test", Host: "localhost"},
+		logger:   logr.Discard(),
+	}
+
+	_, err := newMSSQLConnection(context.Background(), s)
+	require.Error(t, err)
+	assert.True(t, d.closed.Load())
 }

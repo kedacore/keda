@@ -152,6 +152,7 @@ func newMSSQLConnection(ctx context.Context, s *mssqlScaler) (*sql.DB, error) {
 
 	err = db.PingContext(ctx)
 	if err != nil {
+		_ = db.Close()
 		s.logger.Error(err, "Found error pinging mssql")
 		return nil, err
 	}
@@ -179,6 +180,7 @@ func newMSSQLWorkloadIdentityConnection(ctx context.Context, s *mssqlScaler) (*s
 	db := sql.OpenDB(connector)
 	err = db.PingContext(ctx)
 	if err != nil {
+		_ = db.Close()
 		s.logger.Error(err, "Found error pinging mssql with workload identity")
 		return nil, err
 	}
