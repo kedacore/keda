@@ -5,8 +5,10 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"fmt"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
@@ -316,9 +318,10 @@ func (c *failingPingConn) Ping(context.Context) error {
 
 func TestMSSQLConnectionClosesPoolWhenPingFails(t *testing.T) {
 	d := &failingPingDriver{}
-	sql.Register("mssql-failing-ping-test", d)
+	driverName := fmt.Sprintf("mssql-failing-ping-test-%d", time.Now().UnixNano())
+	sql.Register(driverName, d)
 	s := &mssqlScaler{
-		metadata: &mssqlMetadata{DriverName: "mssql-failing-ping-test", Host: "localhost"},
+		metadata: &mssqlMetadata{DriverName: driverName, Host: "localhost"},
 		logger:   logr.Discard(),
 	}
 
