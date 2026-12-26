@@ -288,9 +288,14 @@ func doFallback(soh ScaledObjectHandler, metricSpec v2.MetricSpec, metricName st
 		metricName = kedav1alpha1.CompositeMetricName
 	}
 
+	value := normalisationValue * replicas
+	milliValue := int64(value * 1000)
+	if value > 0 && milliValue == 0 {
+		milliValue = 1
+	}
 	metric := external_metrics.ExternalMetricValue{
 		MetricName: metricName,
-		Value:      *resource.NewMilliQuantity(int64(normalisationValue*1000*replicas), resource.DecimalSI),
+		Value:      *resource.NewMilliQuantity(milliValue, resource.DecimalSI),
 		Timestamp:  metav1.Now(),
 	}
 	fallbackMetrics := []external_metrics.ExternalMetricValue{metric}

@@ -126,7 +126,11 @@ func calculateScalingModifiersFormula(so *kedav1alpha1.ScaledObject, list []exte
 		}
 		out = floatVal
 	}
-	ret.Value.SetMilli(int64(out * 1000))
+	milliValue := int64(out * 1000)
+	if out > 0 && milliValue == 0 {
+		milliValue = 1
+	}
+	ret.Value.SetMilli(milliValue)
 	return []external_metrics.ExternalMetricValue{ret}, nil
 }
 
