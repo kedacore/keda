@@ -1,8 +1,14 @@
 package scalers
 
 import (
+	"bytes"
 	"context"
+	"fmt"
+	"runtime/pprof"
+	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
@@ -833,4 +839,58 @@ func TestParseRedisSentinelMetadata(t *testing.T) {
 			assert.Equal(t, c.wantMeta, meta)
 		})
 	}
+}
+
+func TestRedisClientIsClosedWhenPingFails(t *testing.T) {
+	// Nothing listens on this port, so the connection is refused.
+	info := redisConnectionInfo{Addresses: []string{"127.0.0.1:1"}}
+
+	// Sentinel is not covered: go-redis leaves no goroutine behind for an
+	// unclosed failover client, so a case for it would pass without the Close.
+	cases := []struct {
+		name    string
+		connect func(ctx context.Context) error
+	}{
+		{
+			name: "standalone",
+			connect: func(ctx context.Context) error {
+				_, err := getRedisClient(ctx, info, 0)
+				return err
+			},
+		},
+		{
+			name: "cluster",
+			connect: func(ctx context.Context) error {
+				_, err := getRedisClusterClient(ctx, info)
+				return err
+			},
+		},
+	}
+
+	for _, testCase := range cases {
+		c := testCase
+		t.Run(c.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+
+			// Goroutines inherit the labels of the goroutine that starts them, so
+			// this label finds the client's goroutines and no other test's.
+			label := fmt.Sprintf("%q:%q", "test", t.Name())
+			pprof.Do(ctx, pprof.Labels("test", t.Name()), func(ctx context.Context) {
+				assert.ErrorIs(t, c.connect(ctx), syscall.ECONNREFUSED)
+				assert.Contains(t, goroutineProfile(t), label, "the profile should show the label while it is set")
+			})
+
+			assert.Eventually(t, func() bool {
+				return !strings.Contains(goroutineProfile(t), label)
+			}, 5*time.Second, 10*time.Millisecond, "the client's goroutines should end when the ping fails")
+		})
+	}
+}
+
+func goroutineProfile(t *testing.T) string {
+	t.Helper()
+	var profile bytes.Buffer
+	assert.NoError(t, pprof.Lookup("goroutine").WriteTo(&profile, 1))
+	return profile.String()
 }
