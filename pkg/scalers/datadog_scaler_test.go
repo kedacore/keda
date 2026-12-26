@@ -3,10 +3,13 @@ package scalers
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/DataDog/datadog-api-client-go/v2/api/datadog"
 	"github.com/go-logr/logr"
 	v2 "k8s.io/api/autoscaling/v2"
 
@@ -462,6 +465,80 @@ func TestGetDatadogClusterAgentHTTPRequest(t *testing.T) {
 				if auth := req.Header.Get("Authorization"); auth == "" {
 					t.Error("Expected Authorization header")
 				}
+			}
+		})
+	}
+}
+
+// TestDatadogGetMetricsAndActivity checks the activation threshold in both modes. The metric value is 1.
+// In Cluster Agent mode activationQueryValue is accepted as documented, and activationTargetValue wins if both are set.
+func TestDatadogGetMetricsAndActivity(t *testing.T) {
+	testCases := []struct {
+		name           string
+		clusterAgent   bool
+		metadata       map[string]string
+		expectedActive bool
+	}{
+		{"cluster agent, no activation value", true, map[string]string{}, true},
+		{"cluster agent, activationQueryValue above the metric", true, map[string]string{"activationQueryValue": "1.1"}, false},
+		{"cluster agent, activationQueryValue below the metric", true, map[string]string{"activationQueryValue": "0.5"}, true},
+		{"cluster agent, activationTargetValue above the metric", true, map[string]string{"activationTargetValue": "1.1"}, false},
+		{"cluster agent, activationTargetValue wins over activationQueryValue", true, map[string]string{"activationTargetValue": "0.5", "activationQueryValue": "1.1"}, true},
+		{"api, no activation value", false, map[string]string{}, true},
+		{"api, activationQueryValue above the metric", false, map[string]string{"activationQueryValue": "1.1"}, false},
+		{"api, activationQueryValue below the metric", false, map[string]string{"activationQueryValue": "0.5"}, true},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if tc.clusterAgent {
+					_, _ = w.Write([]byte(`{"items":[{"value":"1"}]}`))
+					return
+				}
+				_, _ = w.Write([]byte(`{"status":"ok","series":[{"pointlist":[[1700000000000,1]]}]}`))
+			}))
+			defer server.Close()
+
+			metadata := map[string]string{"targetValue": "2"}
+			authParams := map[string]string{}
+			if tc.clusterAgent {
+				metadata["useClusterAgentProxy"] = "true"
+				metadata["datadogMetricName"] = "nginx-hits"
+				metadata["datadogMetricNamespace"] = "default"
+				authParams["datadogNamespace"] = "datadog"
+				authParams["datadogMetricsService"] = "datadog-cluster-agent-metrics-api"
+			} else {
+				metadata["query"] = "sum:trace.redis.command.hits{env:none,service:redis}.as_count()"
+				authParams["apiKey"] = "apiKey"
+				authParams["appKey"] = "appKey"
+			}
+			for k, v := range tc.metadata {
+				metadata[k] = v
+			}
+
+			s, err := NewDatadogScaler(&scalersconfig.ScalerConfig{TriggerMetadata: metadata, AuthParams: authParams})
+			if err != nil {
+				t.Fatalf("unexpected error creating the scaler: %v", err)
+			}
+			scaler := s.(*datadogScaler)
+			if tc.clusterAgent {
+				scaler.metadata.DatadogMetricServiceURL = server.URL
+				scaler.httpClient = server.Client()
+			} else {
+				cfg := scaler.apiClient.GetConfig()
+				cfg.Servers = datadog.ServerConfigurations{{URL: server.URL}}
+				cfg.OperationServers = map[string]datadog.ServerConfigurations{}
+				cfg.HTTPClient = server.Client()
+			}
+
+			_, active, err := scaler.GetMetricsAndActivity(context.Background(), "metric")
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if active != tc.expectedActive {
+				t.Errorf("active = %v, want %v", active, tc.expectedActive)
 			}
 		})
 	}

@@ -2202,6 +2202,12 @@
                     "metadataVariableReadable": true
                 },
                 {
+                    "name": "activationQueryValue",
+                    "type": "string",
+                    "default": "0",
+                    "metadataVariableReadable": true
+                },
+                {
                     "name": "apiKey",
                     "type": "string",
                     "optional": true,
