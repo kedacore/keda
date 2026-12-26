@@ -1,5 +1,5 @@
 {
-    "kedaVersion": "main",
+    "kedaVersion": "2.11.0",
     "schemaVersion": 1,
     "scalers": [
         {
@@ -7194,6 +7194,59 @@
                     "type": "string",
                     "optional": true,
                     "triggerAuthenticationVariableReadable": true
+                }
+            ]
+        },
+        {
+            "type": "rocketmq",
+            "parameters": [
+                {
+                    "name": "endpoints",
+                    "type": "string",
+                    "metadataVariableReadable": true,
+                    "envVariableReadable": true
+                },
+                {
+                    "name": "topic",
+                    "type": "string",
+                    "metadataVariableReadable": true,
+                    "envVariableReadable": true
+                },
+                {
+                    "name": "consumerGroup",
+                    "type": "string",
+                    "metadataVariableReadable": true,
+                    "envVariableReadable": true
+                },
+                {
+                    "name": "msgLagThreshold",
+                    "type": "string",
+                    "default": "10",
+                    "metadataVariableReadable": true
+                },
+                {
+                    "name": "activationLagThreshold",
+                    "type": "string",
+                    "default": "0",
+                    "metadataVariableReadable": true
+                },
+                {
+                    "name": "accessKey",
+                    "type": "string",
+                    "optional": true,
+                    "triggerAuthenticationVariableReadable": true
+                },
+                {
+                    "name": "secretKey",
+                    "type": "string",
+                    "optional": true,
+                    "triggerAuthenticationVariableReadable": true
+                },
+                {
+                    "name": "instanceName",
+                    "type": "string",
+                    "optional": true,
+                    "metadataVariableReadable": true
                 }
             ]
         },
