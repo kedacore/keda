@@ -33,14 +33,14 @@ go test -v -tags e2e ./scalers/azure/azure_queue/azure_queue_test.go # Assumes t
 
 `tests/benchmark/` contains an opt-in, compute-free control-plane benchmark gated behind `//go:build e2e && benchmark` (excluded from regular `run-all.go` runs). It uses the e2e-only `scaletargets.testing.keda.sh/v1alpha1` CRD in `config/e2e/` to benchmark KEDA scaling latency, API-server QPS, and control-plane memory without scheduling target workload pods.
 
-KEDA must be deployed in the `keda` namespace (the default used by `make deploy`), matching the `ScaleTarget` RBAC subject and control-plane metrics scrape target:
+KEDA must be deployed in the `keda` namespace with the `config/e2e` overlay (installed by `make deploy` and removed by `make undeploy`), matching the `ScaleTarget` CRD/RBAC and control-plane metrics scrape target:
 
 ```bash
-# Run from repository root against a cluster with KEDA deployed in the "keda" namespace (e.g. via make deploy)
+# Run from repository root against a cluster deployed via make deploy
 make benchmark-test
 
-# Customize fleet size, steady-state observation window, and outer Go test timeout (default BENCHMARK_TIMEOUT=30m)
-BENCHMARK_SCALED_OBJECTS=200 BENCHMARK_HOLD_DURATION=30s BENCHMARK_TIMEOUT=45m make benchmark-test
+# Customize fleet size, steady-state observation window, or outer Go test timeout (defaults to BENCHMARK_HOLD_DURATION + 30m)
+BENCHMARK_SCALED_OBJECTS=200 BENCHMARK_HOLD_DURATION=30s make benchmark-test
 ```
 
 > **Note**

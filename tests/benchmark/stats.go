@@ -177,11 +177,10 @@ func ComputeComponentDelta(before, after ComponentMetrics) (ComponentDelta, bool
 		return ComponentDelta{}, false
 	}
 
-	elapsed := after.SampledAt.Sub(before.SampledAt)
 	apiDelta := after.RestRequestsTotal - before.RestRequestsTotal
 	var apiPerSec float64
-	if elapsed > 0 {
-		apiPerSec = round2(apiDelta / elapsed.Seconds())
+	if !before.SampledAt.IsZero() && after.SampledAt.After(before.SampledAt) {
+		apiPerSec = round2(apiDelta / after.SampledAt.Sub(before.SampledAt).Seconds())
 	}
 
 	return ComponentDelta{

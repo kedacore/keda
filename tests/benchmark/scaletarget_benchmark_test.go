@@ -23,8 +23,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"path/filepath"
-	"runtime"
 	"strconv"
 	"sync"
 	"testing"
@@ -33,6 +31,7 @@ import (
 	"github.com/joho/godotenv"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -49,20 +48,22 @@ import (
 var _ = godotenv.Load("../.env")
 
 const (
-	benchmarkNamespace    = "scaletarget-benchmark-ns"
-	metricsServerName     = "scaletarget-benchmark-metrics"
-	metricsServiceName    = "scaletarget-benchmark-metrics-svc"
-	webhookMetricsService = "keda-admission-webhooks"
-	targetValuePerPod     = 10
-	defaultObjectCount    = 50
-	defaultConcurrency    = 20
-	defaultReplicas       = 5
-	defaultPollInterval   = 5
-	defaultCooldown       = 5
+	benchmarkNamespacePrefix = "scaletarget-benchmark-"
+	metricsServerName        = "scaletarget-benchmark-metrics"
+	metricsServiceName       = "scaletarget-benchmark-metrics-svc"
+	webhookMetricsService    = "keda-admission-webhooks"
+	cleanupReserve           = 2*time.Minute + 15*time.Second
+	targetValuePerPod        = 10
+	defaultObjectCount       = 50
+	defaultConcurrency       = 20
+	defaultReplicas          = 5
+	defaultPollInterval      = 5
+	defaultCooldown          = 5
 )
 
 var (
-	scaleTargetGVR = schema.GroupVersionResource{
+	benchmarkNamespace string
+	scaleTargetGVR     = schema.GroupVersionResource{
 		Group:    "testing.keda.sh",
 		Version:  "v1alpha1",
 		Resource: "scaletargets",
@@ -131,13 +132,28 @@ spec:
 func TestScaleTargetBenchmark(t *testing.T) {
 	cfg := loadBenchmarkConfig(t)
 	ctx := t.Context()
+	if deadline, ok := t.Deadline(); ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline.Add(-cleanupReserve))
+		defer cancel()
+	}
 
 	kc := helper.GetKubernetesClient(t)
 	dyn := newBenchmarkDynamicClient(t)
 
-	ensureScaleTargetOverlay(t)
+	verifyScaleTargetOverlay(ctx, t, kc)
 
-	helper.CreateNamespace(t, kc, benchmarkNamespace)
+	nsObj, err := kc.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			GenerateName: benchmarkNamespacePrefix,
+			Labels:       map[string]string{"type": "e2e"},
+		},
+	}, metav1.CreateOptions{})
+	require.NoError(t, err, "create unique benchmark namespace")
+	benchmarkNamespace = nsObj.Name
+	ns, nsUID := nsObj.Name, nsObj.UID
+	t.Logf("Created benchmark namespace - %s", ns)
+
 	tmplData := metricsServerTemplateData{
 		TestNamespace: benchmarkNamespace,
 		DeployName:    metricsServerName,
@@ -153,7 +169,14 @@ func TestScaleTargetBenchmark(t *testing.T) {
 			}, 500*time.Millisecond)
 			cancel()
 		}
-		helper.DeleteNamespace(t, benchmarkNamespace)
+		zero := int64(0)
+		delErr := kc.CoreV1().Namespaces().Delete(context.Background(), ns, metav1.DeleteOptions{
+			GracePeriodSeconds: &zero,
+			Preconditions:      &metav1.Preconditions{UID: &nsUID},
+		})
+		if delErr != nil && !apierrors.IsNotFound(delErr) {
+			t.Logf("WARN: failed deleting benchmark namespace %s: %v", ns, delErr)
+		}
 	})
 
 	helper.KubectlApplyWithTemplate(t, tmplData, "metricsServerTemplate", metricsServerTemplate)
@@ -175,15 +198,7 @@ func TestScaleTargetBenchmark(t *testing.T) {
 	require.Zerof(t, targetPods, "ScaleTarget must schedule 0 target workload pods at peak scale (found %d)", targetPods)
 
 	beforeMetrics := scrapeControlPlaneSnapshot(ctx, t, kc)
-	holdStart := time.Now()
-	holdTimer := time.NewTimer(cfg.holdDuration)
-	select {
-	case <-holdTimer.C:
-	case <-ctx.Done():
-		holdTimer.Stop()
-		t.Fatalf("benchmark canceled during steady-state hold window: %v", ctx.Err())
-	}
-	holdElapsed := time.Since(holdStart)
+	holdElapsed := waitHoldWindow(ctx, t, cfg.holdDuration)
 	afterMetrics := scrapeControlPlaneSnapshot(ctx, t, kc)
 
 	scaleInLatencies := driveAndMeasureConvergence(ctx, t, kc, dyn, cfg.scaledObjects, 0, 0, cfg.scaleTimeout)
@@ -234,11 +249,24 @@ func loadBenchmarkConfig(t *testing.T) benchmarkConfig {
 		scaleTimeout:    envDuration(t, "BENCHMARK_SCALE_TIMEOUT", 5*time.Minute),
 		outputFile:      os.Getenv("BENCHMARK_OUTPUT_FILE"),
 	}
-	if deadline, ok := t.Deadline(); ok && time.Until(deadline) <= cfg.holdDuration+time.Minute {
-		t.Fatalf("test timeout (%s) must exceed BENCHMARK_HOLD_DURATION (%s) with headroom for setup/convergence/cleanup (set BENCHMARK_TIMEOUT)",
-			time.Until(deadline).Round(time.Second), cfg.holdDuration)
+	if deadline, ok := t.Deadline(); ok && time.Until(deadline) <= cfg.holdDuration+cleanupReserve+time.Minute {
+		t.Fatalf("test timeout (%s) must exceed BENCHMARK_HOLD_DURATION (%s) plus setup, convergence, and cleanup reserve (%s); increase BENCHMARK_TIMEOUT or -timeout",
+			time.Until(deadline).Round(time.Second), cfg.holdDuration, cleanupReserve+time.Minute)
 	}
 	return cfg
+}
+
+func waitHoldWindow(ctx context.Context, t *testing.T, d time.Duration) time.Duration {
+	t.Helper()
+	holdStart := time.Now()
+	holdTimer := time.NewTimer(d)
+	select {
+	case <-holdTimer.C:
+	case <-ctx.Done():
+		holdTimer.Stop()
+		t.Fatalf("benchmark canceled during steady-state hold window: %v", ctx.Err())
+	}
+	return time.Since(holdStart)
 }
 
 func envInt(t *testing.T, key string, fallback int) int {
@@ -276,19 +304,12 @@ func newBenchmarkDynamicClient(t *testing.T) dynamic.Interface {
 	return dyn
 }
 
-func ensureScaleTargetOverlay(t *testing.T) {
+func verifyScaleTargetOverlay(ctx context.Context, t *testing.T, kc *kubernetes.Clientset) {
 	t.Helper()
-	_, thisFile, _, ok := runtime.Caller(0)
-	require.True(t, ok, "resolve caller file path")
-	e2eDir := filepath.Join(filepath.Dir(thisFile), "..", "..", "config", "e2e")
-	applyCmd := fmt.Sprintf("kubectl apply -f %s -f %s",
-		filepath.Join(e2eDir, "scaletarget_crd.yaml"),
-		filepath.Join(e2eDir, "scaletarget_rbac.yaml"))
-	out, err := helper.ExecuteCommand(applyCmd)
-	require.NoErrorf(t, err, "apply ScaleTarget overlay failed: %s", string(out))
-
-	waitOut, waitErr := helper.ExecuteCommand("kubectl wait --for=condition=Established --timeout=30s crd/scaletargets.testing.keda.sh")
-	require.NoErrorf(t, waitErr, "wait for ScaleTarget CRD Established failed: %s", string(waitOut))
+	waitOut, err := helper.ExecuteCommand("kubectl wait --for=condition=Established --timeout=30s crd/scaletargets.testing.keda.sh")
+	require.NoErrorf(t, err, "ScaleTarget CRD not established (deploy KEDA with config/e2e via 'make deploy' first): %s", string(waitOut))
+	_, err = kc.RbacV1().ClusterRoleBindings().Get(ctx, "keda-operator-e2e-scaletarget", metav1.GetOptions{})
+	require.NoError(t, err, "ScaleTarget RBAC binding not found (deploy KEDA with config/e2e via 'make deploy' first)")
 }
 
 func createFleet(ctx context.Context, dyn dynamic.Interface, cfg benchmarkConfig) error {

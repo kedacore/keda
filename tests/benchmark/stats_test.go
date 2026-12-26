@@ -118,6 +118,13 @@ workqueue_depth{name="scaledobject"} 7
 	table := report.FormatTable()
 	assert.Contains(t, table, "5000 desired replicas across 1000 ScaleTargets (0 target pods scheduled)")
 	assert.Contains(t, table, "keda-operator")
+
+	// A slower scrape on another component uses its own SampledAt window (200 calls / 20s = 10/s).
+	slowerAfter := after
+	slowerAfter.SampledAt = base.Add(20 * time.Second)
+	slowerDelta, ok := ComputeComponentDelta(before, slowerAfter)
+	require.True(t, ok)
+	assert.InDelta(t, 10.0, slowerDelta.APICallsPerSec, 0.01)
 }
 
 func TestComputeComponentDeltaCounterReset(t *testing.T) {

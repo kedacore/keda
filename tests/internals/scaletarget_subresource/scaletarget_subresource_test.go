@@ -21,8 +21,6 @@ package scaletarget_subresource_test
 import (
 	"context"
 	"fmt"
-	"path/filepath"
-	"runtime"
 	"testing"
 	"time"
 
@@ -128,7 +126,7 @@ func TestScaler(t *testing.T) {
 	dyn, err := dynamic.NewForConfig(helper.KubeConfig)
 	require.NoError(t, err)
 
-	ensureScaleTargetOverlay(t)
+	verifyScaleTargetOverlay(t, kc)
 
 	data, templates := getTemplateData()
 	t.Cleanup(func() {
@@ -202,20 +200,12 @@ func assertZeroTargetPods(t *testing.T, kc *kubernetes.Clientset) {
 	assert.Empty(t, pods.Items, "ScaleTarget must schedule 0 target pods")
 }
 
-func ensureScaleTargetOverlay(t *testing.T) {
+func verifyScaleTargetOverlay(t *testing.T, kc *kubernetes.Clientset) {
 	t.Helper()
-	_, thisFile, _, ok := runtime.Caller(0)
-	require.True(t, ok, "resolve caller file path")
-	e2eDir := filepath.Join(filepath.Dir(thisFile), "..", "..", "..", "config", "e2e")
-
-	applyCmd := fmt.Sprintf("kubectl apply -f %s -f %s",
-		filepath.Join(e2eDir, "scaletarget_crd.yaml"),
-		filepath.Join(e2eDir, "scaletarget_rbac.yaml"))
-	out, err := helper.ExecuteCommand(applyCmd)
-	require.NoErrorf(t, err, "apply ScaleTarget overlay failed: %s", string(out))
-
-	waitOut, waitErr := helper.ExecuteCommand("kubectl wait --for=condition=Established --timeout=30s crd/scaletargets.testing.keda.sh")
-	require.NoErrorf(t, waitErr, "wait for ScaleTarget CRD Established failed: %s", string(waitOut))
+	waitOut, err := helper.ExecuteCommand("kubectl wait --for=condition=Established --timeout=30s crd/scaletargets.testing.keda.sh")
+	require.NoErrorf(t, err, "ScaleTarget CRD not established (deploy KEDA with config/e2e via 'make deploy' first): %s", string(waitOut))
+	_, err = kc.RbacV1().ClusterRoleBindings().Get(t.Context(), "keda-operator-e2e-scaletarget", metav1.GetOptions{})
+	require.NoError(t, err, "ScaleTarget RBAC binding not found (deploy KEDA with config/e2e via 'make deploy' first)")
 }
 
 func getTemplateData() (templateData, []helper.Template) {
