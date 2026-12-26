@@ -55,7 +55,7 @@ const (
 	metricsServerName        = "scaletarget-benchmark-metrics"
 	metricsServiceName       = "scaletarget-benchmark-metrics-svc"
 	webhookMetricsService    = "keda-admission-webhooks"
-	cleanupReserve           = 2*time.Minute + 45*time.Second
+	cleanupReserve           = 3*time.Minute + 45*time.Second
 	targetValuePerPod        = 10
 	defaultObjectCount       = 50
 	defaultConcurrency       = 20
@@ -177,7 +177,21 @@ func TestScaleTargetBenchmark(t *testing.T) {
 			}
 			return true, nil
 		}, 500*time.Millisecond)
-		assert.NoErrorf(t, delErr, "failed deleting benchmark namespace %s", ns)
+		if assert.NoErrorf(t, delErr, "failed deleting benchmark namespace %s", ns) {
+			waitDelCtx, cancelWaitDel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancelWaitDel()
+			waitErr := helper.KedaEventually(waitDelCtx, func(c context.Context) (bool, error) {
+				cur, getErr := kc.CoreV1().Namespaces().Get(c, ns, metav1.GetOptions{})
+				if apierrors.IsNotFound(getErr) {
+					return true, nil
+				}
+				if getErr != nil {
+					return false, getErr
+				}
+				return nsUID != "" && cur.UID != nsUID, nil
+			}, 500*time.Millisecond)
+			assert.NoErrorf(t, waitErr, "timed out waiting for benchmark namespace %s deletion", ns)
+		}
 	})
 
 	nsObj, err := kc.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{
