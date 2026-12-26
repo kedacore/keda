@@ -26,12 +26,15 @@ permissions
 package aws
 
 import (
+	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/kedacore/keda/v2/pkg/scalers/scalersconfig"
 	"github.com/kedacore/keda/v2/pkg/util"
 )
 
@@ -48,4 +51,39 @@ func TestSigV4RoundTripper(t *testing.T) {
 	defer r.Body.Close()
 
 	require.NotNil(t, req)
+}
+
+func TestNewSigV4RoundTripperUsesNextTransport(t *testing.T) {
+	for _, unsafeSsl := range []bool{true, false} {
+		t.Run(fmt.Sprintf("unsafeSsl=%t", unsafeSsl), func(t *testing.T) {
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(`{"status":"success"}`))
+			}))
+			defer srv.Close()
+
+			config := &scalersconfig.ScalerConfig{
+				TriggerUniqueKey: "test-sigv4",
+				TriggerMetadata:  map[string]string{},
+				AuthParams: map[string]string{
+					"awsAccessKeyID":     "AKIAIOSFODNN7EXAMPLE",
+					"awsSecretAccessKey": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+				},
+			}
+			rt, err := NewSigV4RoundTripper(config, "us-east-1", util.CreateRT(unsafeSsl))
+			require.NoError(t, err)
+			require.NotNil(t, rt)
+
+			req, err := http.NewRequest(http.MethodGet, srv.URL, nil)
+			require.NoError(t, err)
+			resp, err := rt.RoundTrip(req)
+			if unsafeSsl {
+				require.NoError(t, err)
+				defer resp.Body.Close()
+				require.Equal(t, http.StatusOK, resp.StatusCode)
+				require.NotEmpty(t, req.Header.Get("Authorization"))
+			} else {
+				require.Error(t, err)
+			}
+		})
+	}
 }
