@@ -153,6 +153,12 @@ func newMSSQLConnection(ctx context.Context, s *mssqlScaler) (*sql.DB, error) {
 	err = db.PingContext(ctx)
 	if err != nil {
 		s.logger.Error(err, "Found error pinging mssql")
+		// sql.Open already started the pool's connectionOpener goroutine; close
+		// it, otherwise every failed scaler build (for example a stopped database
+		// that KEDA retries each pollingInterval) leaks a pool and a goroutine.
+		if closeErr := db.Close(); closeErr != nil {
+			s.logger.Error(closeErr, "Error closing mssql connection after failed ping")
+		}
 		return nil, err
 	}
 
@@ -180,6 +186,11 @@ func newMSSQLWorkloadIdentityConnection(ctx context.Context, s *mssqlScaler) (*s
 	err = db.PingContext(ctx)
 	if err != nil {
 		s.logger.Error(err, "Found error pinging mssql with workload identity")
+		// sql.OpenDB already started the pool's connectionOpener goroutine; close
+		// it, otherwise every failed scaler build leaks a pool and a goroutine.
+		if closeErr := db.Close(); closeErr != nil {
+			s.logger.Error(closeErr, "Error closing mssql connection after failed ping")
+		}
 		return nil, err
 	}
 

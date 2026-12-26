@@ -3,7 +3,9 @@ package scalers
 import (
 	"context"
 	"database/sql"
+	"runtime"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
@@ -280,4 +282,43 @@ func TestMSSQLRegisteredDrivers(t *testing.T) {
 	drivers := sql.Drivers()
 	assert.Contains(t, drivers, mssqlDriverSQLServer)
 	assert.Contains(t, drivers, mssqlDriverAzureSQL)
+}
+
+// A failed PingContext must close the pool opened by sql.Open/sql.OpenDB,
+// otherwise every failed scaler build leaks the pool's connectionOpener
+// goroutine (see #8529; same bug as the MySQL scaler, fixed in #8363).
+// A black-hole address (no TCP answer) keeps the opener alive until Close,
+// so the goroutine count only returns to its baseline when the pool closes.
+func TestMSSQLFailedPingClosesPool(t *testing.T) {
+	meta := &mssqlMetadata{
+		Host:       "10.255.255.1", // RFC 1918 black hole; the ping fails after the connection timeout
+		Port:       1433,
+		DriverName: mssqlDriverSQLServer,
+	}
+	s := &mssqlScaler{
+		metadata: meta,
+		logger:   logr.Discard(),
+	}
+
+	// A pre-canceled context makes PingContext fail without dialing, so the
+	// test is deterministic and network-independent; sql.Open still creates
+	// the pool and its connectionOpener, which is what the leak check counts.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	before := runtime.NumGoroutine()
+	for range 3 {
+		db, err := newMSSQLConnection(ctx, s)
+		require.Error(t, err)
+		require.Nil(t, db)
+	}
+
+	// Close() runs on the failed-ping path; give those goroutines a moment
+	// to exit before sampling.
+	deadline := time.Now().Add(5 * time.Second)
+	for runtime.NumGoroutine() > before && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	assert.LessOrEqual(t, runtime.NumGoroutine(), before,
+		"connectionOpener goroutines leaked by failed ping were not closed")
 }
