@@ -10,6 +10,7 @@ export E2E_INSTALL_KAFKA="false"
 test_files=(
     "scalers/kubernetes_workload/kubernetes_workload_test.go"
     "scalers/cron/cron_test.go"
+    "internals/scaletarget_subresource/scaletarget_subresource_test.go"
 )
 
 concurrent_tests_limit=5
