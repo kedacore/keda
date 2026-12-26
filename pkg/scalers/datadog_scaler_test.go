@@ -487,6 +487,7 @@ func TestDatadogGetMetricsAndActivity(t *testing.T) {
 		{"api, no activation value", false, map[string]string{}, true},
 		{"api, activationQueryValue above the metric", false, map[string]string{"activationQueryValue": "1.1"}, false},
 		{"api, activationQueryValue below the metric", false, map[string]string{"activationQueryValue": "0.5"}, true},
+		{"api, activationQueryValue is used even if activationTargetValue is set", false, map[string]string{"activationTargetValue": "0.5", "activationQueryValue": "1.1"}, false},
 	}
 
 	for _, tc := range testCases {
