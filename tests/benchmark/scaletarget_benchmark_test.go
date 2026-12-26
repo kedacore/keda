@@ -20,6 +20,7 @@ package benchmark
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -29,6 +30,7 @@ import (
 	"time"
 
 	"github.com/joho/godotenv"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
 	corev1 "k8s.io/api/core/v1"
@@ -36,6 +38,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/dynamic/dynamicinformer"
 	"k8s.io/client-go/kubernetes"
@@ -52,7 +55,7 @@ const (
 	metricsServerName        = "scaletarget-benchmark-metrics"
 	metricsServiceName       = "scaletarget-benchmark-metrics-svc"
 	webhookMetricsService    = "keda-admission-webhooks"
-	cleanupReserve           = 2*time.Minute + 15*time.Second
+	cleanupReserve           = 2*time.Minute + 45*time.Second
 	targetValuePerPod        = 10
 	defaultObjectCount       = 50
 	defaultConcurrency       = 20
@@ -143,22 +146,13 @@ func TestScaleTargetBenchmark(t *testing.T) {
 
 	verifyScaleTargetOverlay(ctx, t, kc)
 
-	nsObj, err := kc.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{
-		ObjectMeta: metav1.ObjectMeta{
-			GenerateName: benchmarkNamespacePrefix,
-			Labels:       map[string]string{"type": "e2e"},
-		},
-	}, metav1.CreateOptions{})
-	require.NoError(t, err, "create unique benchmark namespace")
-	benchmarkNamespace = nsObj.Name
-	ns, nsUID := nsObj.Name, nsObj.UID
-	t.Logf("Created benchmark namespace - %s", ns)
+	var suffix [6]byte
+	_, err := rand.Read(suffix[:])
+	require.NoError(t, err, "generate benchmark namespace suffix")
+	ns := fmt.Sprintf("%s%x", benchmarkNamespacePrefix, suffix)
+	benchmarkNamespace = ns
 
-	tmplData := metricsServerTemplateData{
-		TestNamespace: benchmarkNamespace,
-		DeployName:    metricsServerName,
-		ServiceName:   metricsServiceName,
-	}
+	var nsUID types.UID
 	fleetCleaned := false
 	t.Cleanup(func() {
 		if !fleetCleaned {
@@ -170,14 +164,39 @@ func TestScaleTargetBenchmark(t *testing.T) {
 			cancel()
 		}
 		zero := int64(0)
-		delErr := kc.CoreV1().Namespaces().Delete(context.Background(), ns, metav1.DeleteOptions{
-			GracePeriodSeconds: &zero,
-			Preconditions:      &metav1.Preconditions{UID: &nsUID},
-		})
-		if delErr != nil && !apierrors.IsNotFound(delErr) {
-			t.Logf("WARN: failed deleting benchmark namespace %s: %v", ns, delErr)
+		delOpts := metav1.DeleteOptions{GracePeriodSeconds: &zero}
+		if nsUID != "" {
+			delOpts.Preconditions = &metav1.Preconditions{UID: &nsUID}
 		}
+		delCtx, cancelDel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancelDel()
+		delErr := helper.KedaEventually(delCtx, func(c context.Context) (bool, error) {
+			err := kc.CoreV1().Namespaces().Delete(c, ns, delOpts)
+			if err != nil && !apierrors.IsNotFound(err) {
+				return false, err
+			}
+			return true, nil
+		}, 500*time.Millisecond)
+		assert.NoErrorf(t, delErr, "failed deleting benchmark namespace %s", ns)
 	})
+
+	nsObj, err := kc.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   ns,
+			Labels: map[string]string{"type": "e2e"},
+		},
+	}, metav1.CreateOptions{})
+	if nsObj != nil {
+		nsUID = nsObj.UID
+	}
+	require.NoError(t, err, "create unique benchmark namespace")
+	t.Logf("Created benchmark namespace - %s", ns)
+
+	tmplData := metricsServerTemplateData{
+		TestNamespace: benchmarkNamespace,
+		DeployName:    metricsServerName,
+		ServiceName:   metricsServiceName,
+	}
 
 	helper.KubectlApplyWithTemplate(t, tmplData, "metricsServerTemplate", metricsServerTemplate)
 	require.True(t,
