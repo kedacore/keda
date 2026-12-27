@@ -84,7 +84,6 @@ func (e *scaleExecutor) RequestScale(ctx context.Context, scaledObject *kedav1al
 			logger.V(1).Info("Some triggers defined in ScaledObject are not working correctly")
 		default:
 			// triggers are active, but we didn't need to scale (replica count > 0)
-			// Throttling preserves cooldown because the first inactive evaluation records a fresh timestamp.
 			cooldownPeriod := getCooldownPeriod(scaledObject)
 			if scaledObject.IsCooldownPeriodRelevant() && cooldownPeriod > 0 &&
 				(scaledObject.Status.LastActiveTime == nil || time.Since(scaledObject.Status.LastActiveTime.Time) >= cooldownPeriod/2) {
@@ -93,10 +92,9 @@ func (e *scaleExecutor) RequestScale(ctx context.Context, scaledObject *kedav1al
 		}
 	} else {
 		// isActive == false
-		// Unknown with recorded activity conservatively starts a full cooldown. Without a
-		// recorded timestamp, initialCooldownPeriod still applies from creation.
+		// Only confirmed activity restarts cooldown; Unknown does not establish new activity.
 		activeCondition := scaledObject.Status.Conditions.GetActiveCondition()
-		if activeCondition.IsTrue() || (activeCondition.IsUnknown() && scaledObject.Status.LastActiveTime != nil) {
+		if activeCondition.IsTrue() {
 			result.LastActiveTime = &metav1.Time{Time: time.Now()}
 		}
 		result.Conditions.SetActiveCondition(metav1.ConditionFalse, "ScalerNotActive", "Scaling is not performed because triggers are not active")

@@ -1580,9 +1580,19 @@ func TestRequestScale_ZeroCooldownScalesDownOnInactiveTransition(t *testing.T) {
 	assert.Equal(t, "ScalerNotActive", result.Conditions.GetActiveCondition().Reason)
 }
 
-func TestRequestScale_UnknownActiveConditionWithRecordedActivityUsesFullCooldown(t *testing.T) {
-	for _, age := range []time.Duration{149 * time.Second, time.Hour} {
-		t.Run(age.String(), func(t *testing.T) {
+func TestRequestScale_RepeatedUnknownUsesRecordedActivityForCooldown(t *testing.T) {
+	idleReplicas := int32(0)
+	tests := []struct {
+		name         string
+		minReplicas  int32
+		idleReplicas *int32
+	}{
+		{name: "scale to zero"},
+		{name: "scale to idle replicas", minReplicas: 1, idleReplicas: &idleReplicas},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			mockClient := mock_client.NewMockClient(ctrl)
 			recorder := events.NewFakeRecorder(1)
@@ -1591,33 +1601,53 @@ func TestRequestScale_UnknownActiveConditionWithRecordedActivityUsesFullCooldown
 			exec := NewScaleExecutor(mockClient, mockScaleClient, nil, kubernetesAPITimeout, recorder)
 
 			so := newSOWithHPA()
-			minReplicas := int32(0)
 			cooldownPeriod := int32(300)
-			so.Spec.MinReplicaCount = &minReplicas
+			so.Spec.MinReplicaCount = &test.minReplicas
+			so.Spec.IdleReplicaCount = test.idleReplicas
 			so.Spec.CooldownPeriod = &cooldownPeriod
 			so.Status.Conditions = *v1alpha1.GetInitializedConditions()
-			previousTime := v1.NewTime(time.Now().Add(-age))
+			previousTime := v1.NewTime(time.Now().Add(-149 * time.Second))
 			so.Status.LastActiveTime = &previousTime
 
+			mockScaleClient.EXPECT().Scales(gomock.Any()).Return(mockScaleInterface).Times(0)
+			for range 3 {
+				mockDeploymentGet(mockClient)
+				mockHealthyHPA(mockClient)
+				// A failed reconcile can restore Unknown between inactive polls.
+				so.Status.Conditions.SetReadyCondition(v1.ConditionFalse, "ScaledObjectCheckFailed", "ScaledObject check failed")
+				so.Status.Conditions.SetActiveCondition(v1.ConditionUnknown, "UnknownState", "ScaledObject check failed")
+
+				result := exec.RequestScale(context.Background(), &so, false, false, ScaleExecutorOptions{})
+
+				assert.Nil(t, result.LastActiveTime)
+				assert.NoError(t, result.Error)
+				assert.Equal(t, v1.ConditionTrue, result.Conditions.GetReadyCondition().Status)
+				assert.Equal(t, "ScalerCooldown", result.Conditions.GetActiveCondition().Reason)
+				so.Status.Conditions = result.Conditions
+				if result.LastActiveTime != nil {
+					so.Status.LastActiveTime = result.LastActiveTime
+				}
+				assert.Equal(t, previousTime, *so.Status.LastActiveTime)
+			}
+
+			// An elapsed saved cooldown permits scale-down even if reconciliation still fails.
+			expiredTime := v1.NewTime(time.Now().Add(-time.Hour))
+			so.Status.LastActiveTime = &expiredTime
+			so.Status.Conditions.SetReadyCondition(v1.ConditionFalse, "ScaledObjectCheckFailed", "ScaledObject check failed")
+			so.Status.Conditions.SetActiveCondition(v1.ConditionUnknown, "UnknownState", "ScaledObject check failed")
 			mockDeploymentGet(mockClient)
 			mockHealthyHPA(mockClient)
 			scale := &autoscalingv1.Scale{Spec: autoscalingv1.ScaleSpec{Replicas: 1}}
-			var scaleUpdates int
-			mockScaleClient.EXPECT().Scales(gomock.Any()).Return(mockScaleInterface).AnyTimes()
-			mockScaleInterface.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(scale, nil).AnyTimes()
-			mockScaleInterface.EXPECT().Update(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
-				DoAndReturn(func(_ context.Context, _ schema.GroupVersionResource, value *autoscalingv1.Scale, _ v1.UpdateOptions) (*autoscalingv1.Scale, error) {
-					scaleUpdates++
-					return value, nil
-				}).AnyTimes()
+			mockScaleClient.EXPECT().Scales(gomock.Any()).Return(mockScaleInterface).Times(2)
+			mockScaleInterface.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(scale, nil)
+			mockScaleInterface.EXPECT().Update(gomock.Any(), gomock.Any(), gomock.Eq(scale), gomock.Any()).Return(scale, nil)
 
 			result := exec.RequestScale(context.Background(), &so, false, false, ScaleExecutorOptions{})
 
-			if assert.NotNil(t, result.LastActiveTime) {
-				assert.WithinDuration(t, time.Now(), result.LastActiveTime.Time, time.Second)
-			}
-			assert.Zero(t, scaleUpdates)
-			assert.Equal(t, "ScalerCooldown", result.Conditions.GetActiveCondition().Reason)
+			assert.Nil(t, result.LastActiveTime)
+			assert.NoError(t, result.Error)
+			assert.Zero(t, scale.Spec.Replicas)
+			assert.Equal(t, "ScalerNotActive", result.Conditions.GetActiveCondition().Reason)
 		})
 	}
 }
