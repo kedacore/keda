@@ -248,6 +248,50 @@ func TestMap(t *testing.T) {
 	Expect(ts.MapVal["key2"]).To(Equal(2))
 }
 
+// TestMapValueWithKeyValSeparator tests that map values may contain the key/value separator
+func TestMapValueWithKeyValSeparator(t *testing.T) {
+	RegisterTestingT(t)
+
+	sc := &ScalerConfig{
+		TriggerMetadata: map[string]string{
+			"mapVal": "X-Api-Key=abc=def==,Cookie=session=abc,plain=value",
+		},
+	}
+
+	type testStruct struct {
+		TriggerIndex int
+		MapVal       map[string]string `keda:"name=mapVal, order=triggerMetadata"`
+	}
+
+	ts := testStruct{}
+	err := sc.TypedConfig(&ts)
+	Expect(err).To(BeNil())
+	Expect(ts.MapVal).To(HaveLen(3))
+	Expect(ts.MapVal["X-Api-Key"]).To(Equal("abc=def=="))
+	Expect(ts.MapVal["Cookie"]).To(Equal("session=abc"))
+	Expect(ts.MapVal["plain"]).To(Equal("value"))
+}
+
+// TestMapWithoutKeyValSeparator tests that a map entry missing the key/value separator is still rejected
+func TestMapWithoutKeyValSeparator(t *testing.T) {
+	RegisterTestingT(t)
+
+	sc := &ScalerConfig{
+		TriggerMetadata: map[string]string{
+			"mapVal": "key1=value1,key2",
+		},
+	}
+
+	type testStruct struct {
+		TriggerIndex int
+		MapVal       map[string]string `keda:"name=mapVal, order=triggerMetadata"`
+	}
+
+	ts := testStruct{}
+	err := sc.TypedConfig(&ts)
+	Expect(err).To(MatchError(ContainSubstring(`expected format key=value, got "key2"`)))
+}
+
 // TestSlice tests the slice type
 func TestSlice(t *testing.T) {
 	RegisterTestingT(t)

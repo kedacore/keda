@@ -62,10 +62,14 @@ var testPromMetadata = []parsePrometheusMetadataTestData{
 	{map[string]string{"serverAddress": "http://localhost:9090", "metricName": "http_requests_total", "threshold": "100", "query": "up", "customHeaders": "key1=value1,key2=value2"}, false},
 	// customHeaders with wrong format
 	{map[string]string{"serverAddress": "http://localhost:9090", "metricName": "http_requests_total", "threshold": "100", "query": "up", "customHeaders": "key1=value1,key2"}, true},
+	// customHeaders with '=' in the value
+	{map[string]string{"serverAddress": "http://localhost:9090", "metricName": "http_requests_total", "threshold": "100", "query": "up", "customHeaders": "X-Api-Key=abc=def=="}, false},
 	// queryParameters
 	{map[string]string{"serverAddress": "http://localhost:9090", "metricName": "http_requests_total", "threshold": "100", "query": "up", "queryParameters": "key1=value1,key2=value2"}, false},
 	// queryParameters with wrong format
 	{map[string]string{"serverAddress": "http://localhost:9090", "metricName": "http_requests_total", "threshold": "100", "query": "up", "queryParameters": "key1=value1,key2"}, true},
+	// queryParameters with '=' in the value
+	{map[string]string{"serverAddress": "http://localhost:9090", "metricName": "http_requests_total", "threshold": "100", "query": "up", "queryParameters": "filter=job=api"}, false},
 	// valid custom http client timeout
 	{map[string]string{"serverAddress": "http://localhost:9090", "metricName": "http_requests_total", "threshold": "100", "query": "up", "timeout": "1000"}, false},
 	// invalid - negative - custom http client timeout
@@ -149,6 +153,20 @@ func TestPrometheusParseMetadata(t *testing.T) {
 			t.Error("Expected error but got success")
 		}
 	}
+}
+
+func TestPrometheusParseMetadataWithKeyValSeparatorInValues(t *testing.T) {
+	meta, err := parsePrometheusMetadata(&scalersconfig.ScalerConfig{TriggerMetadata: map[string]string{
+		"serverAddress":   "http://localhost:9090",
+		"metricName":      "http_requests_total",
+		"threshold":       "100",
+		"query":           "up",
+		"customHeaders":   "X-Api-Key=abc=def==,Cookie=session=abc",
+		"queryParameters": "filter=job=api",
+	}})
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{"X-Api-Key": "abc=def==", "Cookie": "session=abc"}, meta.CustomHeaders)
+	require.Equal(t, map[string]string{"filter": "job=api"}, meta.QueryParameters)
 }
 
 func TestPrometheusGetMetricSpecForScaling(t *testing.T) {

@@ -347,12 +347,14 @@ func setConfigValueMap(params Params, valFromConfig string, field reflect.Value)
 	split := splitWithSeparator(valFromConfig, params.Separator)
 	for _, s := range split {
 		s := strings.TrimSpace(s)
-		kv := strings.Split(s, ElemKeyValSeparator)
-		if len(kv) != 2 {
+		// only the first separator divides the key from the value, so values that
+		// contain the separator (e.g. base64 padding or cookies) are preserved
+		key, val, found := strings.Cut(s, ElemKeyValSeparator)
+		if !found {
 			return fmt.Errorf("expected format key%vvalue, got %q", ElemKeyValSeparator, s)
 		}
-		key := strings.TrimSpace(kv[0])
-		val := strings.TrimSpace(kv[1])
+		key = strings.TrimSpace(key)
+		val = strings.TrimSpace(val)
 		ifcKeyElem := reflect.New(field.Type().Key()).Elem()
 		if err := setConfigValueHelper(params, key, ifcKeyElem); err != nil {
 			return fmt.Errorf("map key %q: %w", key, err)
