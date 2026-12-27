@@ -725,7 +725,7 @@ func TestPrometheusScalerAwsSigV4HonorsUnsafeSsl(t *testing.T) {
 			})
 			require.NoError(t, err)
 
-			value, err := s.(*prometheusScaler).ExecutePromQuery(context.TODO())
+			value, err := s.(*prometheusScaler).ExecutePromQuery(t.Context())
 			if unsafeSsl {
 				require.NoError(t, err)
 				assert.Equal(t, float64(3), value)
