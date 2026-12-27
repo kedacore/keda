@@ -25,13 +25,13 @@ import (
 // Interface provides access to all the informers in this group version.
 type Interface interface {
 	// ClusterTriggerAuthentications returns a ClusterTriggerAuthenticationInformer.
-	ClusterTriggerAuthentications() ClusterTriggerAuthenticationInformer
+	ClusterTriggerAuthentications() TypedClusterTriggerAuthenticationInformer
 	// ScaledJobs returns a ScaledJobInformer.
-	ScaledJobs() ScaledJobInformer
+	ScaledJobs() TypedScaledJobInformer
 	// ScaledObjects returns a ScaledObjectInformer.
-	ScaledObjects() ScaledObjectInformer
+	ScaledObjects() TypedScaledObjectInformer
 	// TriggerAuthentications returns a TriggerAuthenticationInformer.
-	TriggerAuthentications() TriggerAuthenticationInformer
+	TriggerAuthentications() TypedTriggerAuthenticationInformer
 }
 
 type version struct {
@@ -45,22 +45,22 @@ func New(f internalinterfaces.SharedInformerFactory, namespace string, tweakList
 	return &version{factory: f, namespace: namespace, tweakListOptions: tweakListOptions}
 }
 
-// ClusterTriggerAuthentications returns a ClusterTriggerAuthenticationInformer.
-func (v *version) ClusterTriggerAuthentications() ClusterTriggerAuthenticationInformer {
+// ClusterTriggerAuthentications returns a TypedClusterTriggerAuthenticationInformer.
+func (v *version) ClusterTriggerAuthentications() TypedClusterTriggerAuthenticationInformer {
 	return &clusterTriggerAuthenticationInformer{factory: v.factory, tweakListOptions: v.tweakListOptions}
 }
 
-// ScaledJobs returns a ScaledJobInformer.
-func (v *version) ScaledJobs() ScaledJobInformer {
+// ScaledJobs returns a TypedScaledJobInformer.
+func (v *version) ScaledJobs() TypedScaledJobInformer {
 	return &scaledJobInformer{factory: v.factory, namespace: v.namespace, tweakListOptions: v.tweakListOptions}
 }
 
-// ScaledObjects returns a ScaledObjectInformer.
-func (v *version) ScaledObjects() ScaledObjectInformer {
+// ScaledObjects returns a TypedScaledObjectInformer.
+func (v *version) ScaledObjects() TypedScaledObjectInformer {
 	return &scaledObjectInformer{factory: v.factory, namespace: v.namespace, tweakListOptions: v.tweakListOptions}
 }
 
-// TriggerAuthentications returns a TriggerAuthenticationInformer.
-func (v *version) TriggerAuthentications() TriggerAuthenticationInformer {
+// TriggerAuthentications returns a TypedTriggerAuthenticationInformer.
+func (v *version) TriggerAuthentications() TypedTriggerAuthenticationInformer {
 	return &triggerAuthenticationInformer{factory: v.factory, namespace: v.namespace, tweakListOptions: v.tweakListOptions}
 }

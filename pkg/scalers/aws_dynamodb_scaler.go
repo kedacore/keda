@@ -199,14 +199,25 @@ func (s *awsDynamoDBScaler) GetQueryMetrics(ctx context.Context) (float64, error
 		dimensions.IndexName = aws.String(s.metadata.IndexName)
 	}
 
-	res, err := s.dbClient.Query(ctx, &dimensions)
-
-	if err != nil {
-		s.logger.Error(err, "Failed to get output")
-		return 0, err
+	// A DynamoDB Query returns at most 1 MB of data per call, so the result set
+	// can span multiple pages. Follow LastEvaluatedKey and sum the per-page
+	// counts, otherwise the scaler only sees the first page and undercounts the
+	// matching items, leading to under-scaling.
+	// Only the count is used, so ask DynamoDB to omit the item payloads.
+	dimensions.Select = types.SelectCount
+	// Each page's Count fits in an int32, but the total across pages may not.
+	var itemCount int64
+	paginator := dynamodb.NewQueryPaginator(s.dbClient, &dimensions)
+	for paginator.HasMorePages() {
+		res, err := paginator.NextPage(ctx)
+		if err != nil {
+			s.logger.Error(err, "Failed to get output")
+			return 0, err
+		}
+		itemCount += int64(res.Count)
 	}
 
-	return float64(res.Count), nil
+	return float64(itemCount), nil
 }
 
 // json2Map convert Json to map[string]string
@@ -250,7 +261,11 @@ func attributeValueFromInterface(value any) (types.AttributeValue, error) {
 		for dataType, val := range v {
 			switch dataType {
 			case "S":
-				return &types.AttributeValueMemberS{Value: val.(string)}, nil
+				s, ok := val.(string)
+				if !ok {
+					return nil, ErrAwsDynamoInvalidExpressionAttributeValues
+				}
+				return &types.AttributeValueMemberS{Value: s}, nil
 			case "N":
 				switch av := val.(type) {
 				case string:
@@ -259,11 +274,22 @@ func attributeValueFromInterface(value any) (types.AttributeValue, error) {
 					return nil, ErrAwsDynamoInvalidExpressionAttributeValues
 				}
 			case "BOOL":
-				return &types.AttributeValueMemberBOOL{Value: val.(bool)}, nil
+				b, ok := val.(bool)
+				if !ok {
+					return nil, ErrAwsDynamoInvalidExpressionAttributeValues
+				}
+				return &types.AttributeValueMemberBOOL{Value: b}, nil
 			case "B":
-				return &types.AttributeValueMemberB{Value: []byte(val.(string))}, nil
+				s, ok := val.(string)
+				if !ok {
+					return nil, ErrAwsDynamoInvalidExpressionAttributeValues
+				}
+				return &types.AttributeValueMemberB{Value: []byte(s)}, nil
 			case "L":
-				listValues := val.([]any)
+				listValues, ok := val.([]any)
+				if !ok {
+					return nil, ErrAwsDynamoInvalidExpressionAttributeValues
+				}
 				list := make([]types.AttributeValue, len(listValues))
 				for i, listVal := range listValues {
 					list[i], err = attributeValueFromInterface(listVal)
@@ -273,7 +299,10 @@ func attributeValueFromInterface(value any) (types.AttributeValue, error) {
 				}
 				return &types.AttributeValueMemberL{Value: list}, nil
 			case "M":
-				mapValues := val.(map[string]any)
+				mapValues, ok := val.(map[string]any)
+				if !ok {
+					return nil, ErrAwsDynamoInvalidExpressionAttributeValues
+				}
 				m := make(map[string]types.AttributeValue)
 				for mapKey, mapVal := range mapValues {
 					mapAttr, err := attributeValueFromInterface(mapVal)
@@ -292,5 +321,5 @@ func attributeValueFromInterface(value any) (types.AttributeValue, error) {
 	default:
 		return nil, fmt.Errorf("unsupported data type for attribute value")
 	}
-	return nil, nil
+	return nil, ErrAwsDynamoInvalidExpressionAttributeValues
 }

@@ -13,7 +13,7 @@ reviews:
   poem: false
   request_changes_workflow: false
   collapse_walkthrough: true
-  enable_prompt_for_ai_agents: false
+  enable_prompt_for_ai_agents: true
   assess_linked_issues: true
 
   path_filters:
