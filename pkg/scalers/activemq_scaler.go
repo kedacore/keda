@@ -165,15 +165,12 @@ func (s *activeMQScaler) getJolokiaPostRequest() (string, []byte, error) {
 	if err != nil {
 		return "", nil, fmt.Errorf("unable to parse the Jolokia read URL: %w", err)
 	}
-	basePath, readPath, found := strings.Cut(u.EscapedPath(), "/read/")
+	basePath, readPath, found := strings.Cut(u.Path, "/read/")
 	if !found {
 		return "", nil, fmt.Errorf("usePost requires a Jolokia read URL containing /read/, got: %s", monitoringEndpoint)
 	}
 	// The read path is "<mbean>/<attribute>", so a restAPITemplate with a custom JMX domain keeps it.
-	parts, err := splitJolokiaPath(readPath)
-	if err != nil {
-		return "", nil, fmt.Errorf("unable to parse the Jolokia read URL: %w", err)
-	}
+	parts := splitJolokiaPath(readPath)
 	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
 		return "", nil, fmt.Errorf("usePost requires a Jolokia read URL ending in /read/<mbean>/<attribute>, got: %s", monitoringEndpoint)
 	}
@@ -181,10 +178,7 @@ func (s *activeMQScaler) getJolokiaPostRequest() (string, []byte, error) {
 
 	// The query parameters, if any, stay on the POST endpoint.
 	u.RawPath = ""
-	u.Path, err = url.PathUnescape(basePath)
-	if err != nil {
-		return "", nil, fmt.Errorf("unable to parse the Jolokia read URL: %w", err)
-	}
+	u.Path = basePath
 	endpoint := u.String()
 
 	body, err := json.Marshal(jolokiaReadRequest{
@@ -198,9 +192,9 @@ func (s *activeMQScaler) getJolokiaPostRequest() (string, []byte, error) {
 	return endpoint, body, nil
 }
 
-// splitJolokiaPath splits a Jolokia GET path at its unescaped "/" separators. Each part is URL-decoded, then
-// Jolokia's escapes are decoded: "!/" for "/", "!!" for "!" and "!" before any other character for that character.
-func splitJolokiaPath(path string) ([]string, error) {
+// splitJolokiaPath splits an already URL-decoded Jolokia GET path at its unescaped "/" separators and decodes
+// Jolokia's escapes: "!/" for "/", "!!" for "!" and "!" before any other character for that character.
+func splitJolokiaPath(path string) []string {
 	var parts []string
 	var part strings.Builder
 	for i := 0; i < len(path); i++ {
@@ -215,15 +209,7 @@ func splitJolokiaPath(path string) ([]string, error) {
 			part.WriteByte(path[i])
 		}
 	}
-	parts = append(parts, part.String())
-	for i, p := range parts {
-		decoded, err := url.PathUnescape(p)
-		if err != nil {
-			return nil, err
-		}
-		parts[i] = decoded
-	}
-	return parts, nil
+	return append(parts, part.String())
 }
 
 func (s *activeMQScaler) getQueueMessageCount(ctx context.Context) (int64, error) {

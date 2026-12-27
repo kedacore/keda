@@ -551,6 +551,18 @@ func TestActiveMQUsePostParsesTheReadURL(t *testing.T) {
 			wantEndpoint: "http://localhost:8161/api/jolokia",
 			wantMBean:    "org.apache.activemq:type=Broker,brokerName=b,destinationType=Queue,destinationName=a/b!c",
 		},
+		{
+			name:         "jolokia escapes are decoded when the path has a space",
+			template:     "http://localhost:8161/api/jolokia/read/org.apache.activemq:type=Broker,brokerName=b,destinationType=Queue,destinationName=a!/b c/QueueSize",
+			wantEndpoint: "http://localhost:8161/api/jolokia",
+			wantMBean:    "org.apache.activemq:type=Broker,brokerName=b,destinationType=Queue,destinationName=a/b c",
+		},
+		{
+			name:         "percent-encoded jolokia escapes are decoded",
+			template:     "http://localhost:8161/api/jolokia/read/org.apache.activemq:type=Broker,brokerName=b,destinationType=Queue,destinationName=a%21%2Fb%20c/QueueSize",
+			wantEndpoint: "http://localhost:8161/api/jolokia",
+			wantMBean:    "org.apache.activemq:type=Broker,brokerName=b,destinationType=Queue,destinationName=a/b c",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			metadata, err := parseActiveMQMetadata(&scalersconfig.ScalerConfig{
