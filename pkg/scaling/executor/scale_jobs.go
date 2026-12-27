@@ -48,9 +48,12 @@ func (e *scaleExecutor) RequestJobScale(ctx context.Context, scaledJob *kedav1al
 	result.TriggersActivity = getTriggersActivity(scaledJob, options)
 
 	runningJobCount := e.getRunningJobCount(ctx, scaledJob)
-	pendingJobCount := e.getPendingJobCount(ctx, scaledJob)
 	logger.Info("Scaling Jobs", "Number of running Jobs", runningJobCount)
-	logger.Info("Scaling Jobs", "Number of pending Jobs", pendingJobCount)
+	var pendingJobCount int64
+	if needsPendingJobCount(scaledJob) {
+		pendingJobCount = e.getPendingJobCount(ctx, scaledJob)
+		logger.Info("Scaling Jobs", "Number of pending Jobs", pendingJobCount)
+	}
 
 	effectiveMaxScale, scaleTo := e.getScalingDecision(scaledJob, runningJobCount, scaleTo, maxScale, pendingJobCount, logger)
 
@@ -261,6 +264,36 @@ func (e *scaleExecutor) getRunningJobCount(ctx context.Context, scaledJob *kedav
 	return runningJobs
 }
 
+func isAnyPodInSliceRunningOrCompleted(pods []corev1.Pod) bool {
+	for _, pod := range pods {
+		if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodRunning {
+			return true
+		}
+	}
+
+	return false
+}
+
+func areAllPendingPodConditionsFulfilledInSlice(pods []corev1.Pod, requiredConditions map[string]struct{}) bool {
+	// Check if any pod has all required conditions fulfilled
+	for _, pod := range pods {
+		fulfilledConditions := make(map[string]struct{}, len(requiredConditions))
+
+		for _, podCondition := range pod.Status.Conditions {
+			if _, isRequired := requiredConditions[string(podCondition.Type)]; isRequired && podCondition.Status == corev1.ConditionTrue {
+				fulfilledConditions[string(podCondition.Type)] = struct{}{}
+			}
+		}
+
+		// If this pod has all required conditions fulfilled, the job is no longer pending
+		if len(fulfilledConditions) == len(requiredConditions) {
+			return true
+		}
+	}
+
+	return false
+}
+
 func (e *scaleExecutor) isAnyPodRunningOrCompleted(ctx context.Context, j *batchv1.Job) bool {
 	opts := []client.ListOption{
 		client.InNamespace(j.GetNamespace()),
@@ -274,13 +307,7 @@ func (e *scaleExecutor) isAnyPodRunningOrCompleted(ctx context.Context, j *batch
 		return false
 	}
 
-	for _, pod := range pods.Items {
-		if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodRunning {
-			return true
-		}
-	}
-
-	return false
+	return isAnyPodInSliceRunningOrCompleted(pods.Items)
 }
 
 func (e *scaleExecutor) areAllPendingPodConditionsFulfilled(ctx context.Context, j *batchv1.Job, pendingPodConditions []string) bool {
@@ -296,28 +323,21 @@ func (e *scaleExecutor) areAllPendingPodConditionsFulfilled(ctx context.Context,
 	}
 
 	// Convert pendingPodConditions to a map for faster lookup
-	requiredConditions := make(map[string]struct{})
+	requiredConditions := make(map[string]struct{}, len(pendingPodConditions))
 	for _, condition := range pendingPodConditions {
 		requiredConditions[condition] = struct{}{}
 	}
 
-	// Check if any pod has all required conditions fulfilled
-	for _, pod := range pods.Items {
-		fulfilledConditions := make(map[string]struct{})
+	return areAllPendingPodConditionsFulfilledInSlice(pods.Items, requiredConditions)
+}
 
-		for _, podCondition := range pod.Status.Conditions {
-			if _, isRequired := requiredConditions[string(podCondition.Type)]; isRequired && podCondition.Status == corev1.ConditionTrue {
-				fulfilledConditions[string(podCondition.Type)] = struct{}{}
-			}
-		}
-
-		// If this pod has all required conditions fulfilled, the job is no longer pending
-		if len(fulfilledConditions) == len(pendingPodConditions) {
-			return true
-		}
+func needsPendingJobCount(scaledJob *kedav1alpha1.ScaledJob) bool {
+	switch scaledJob.Spec.ScalingStrategy.Strategy {
+	case "accurate", "eager":
+		return true
+	default:
+		return false
 	}
-
-	return false
 }
 
 func (e *scaleExecutor) getPendingJobCount(ctx context.Context, scaledJob *kedav1alpha1.ScaledJob) int64 {
@@ -335,16 +355,48 @@ func (e *scaleExecutor) getPendingJobCount(ctx context.Context, scaledJob *kedav
 		return 0
 	}
 
+	unfinishedJobs := make([]batchv1.Job, 0, len(jobs.Items))
+	unfinishedJobNames := make(map[string]struct{}, len(jobs.Items))
 	for _, job := range jobs.Items {
 		if !e.isJobFinished(&job) {
-			if len(scaledJob.Spec.ScalingStrategy.PendingPodConditions) > 0 {
-				if !e.areAllPendingPodConditionsFulfilled(ctx, &job, scaledJob.Spec.ScalingStrategy.PendingPodConditions) {
-					pendingJobs++
-				}
-			} else {
-				if !e.isAnyPodRunningOrCompleted(ctx, &job) {
-					pendingJobs++
-				}
+			unfinishedJobs = append(unfinishedJobs, job)
+			unfinishedJobNames[job.GetName()] = struct{}{}
+		}
+	}
+	if len(unfinishedJobs) == 0 {
+		return 0
+	}
+
+	pods := &corev1.PodList{}
+	if err := e.client.List(ctx, pods, client.InNamespace(scaledJob.GetNamespace())); err != nil {
+		return int64(len(unfinishedJobs))
+	}
+
+	podsByJob := make(map[string][]corev1.Pod, len(unfinishedJobs))
+	for _, pod := range pods.Items {
+		jobName := pod.Labels["job-name"]
+		if _, ok := unfinishedJobNames[jobName]; ok {
+			podsByJob[jobName] = append(podsByJob[jobName], pod)
+		}
+	}
+
+	var requiredConditions map[string]struct{}
+	if len(scaledJob.Spec.ScalingStrategy.PendingPodConditions) > 0 {
+		requiredConditions = make(map[string]struct{}, len(scaledJob.Spec.ScalingStrategy.PendingPodConditions))
+		for _, condition := range scaledJob.Spec.ScalingStrategy.PendingPodConditions {
+			requiredConditions[condition] = struct{}{}
+		}
+	}
+
+	for _, job := range unfinishedJobs {
+		jobPods := podsByJob[job.GetName()]
+		if len(requiredConditions) > 0 {
+			if !areAllPendingPodConditionsFulfilledInSlice(jobPods, requiredConditions) {
+				pendingJobs++
+			}
+		} else {
+			if !isAnyPodInSliceRunningOrCompleted(jobPods) {
+				pendingJobs++
 			}
 		}
 	}

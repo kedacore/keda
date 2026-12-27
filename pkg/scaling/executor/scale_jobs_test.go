@@ -449,6 +449,93 @@ func TestAreAllPendingPodConditionsFulfilledBugScenario(t *testing.T) {
 	assert.Equal(t, int64(0), result, "Job with pods having all conditions should not be pending")
 }
 
+func TestGetPendingJobCount_ListsPodsOnceForMultipleJobs(t *testing.T) {
+	ctx := context.Background()
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mockClient := mock_client.NewMockClient(ctrl)
+	scaleExecutor := getMockScaleExecutor(mockClient)
+	scaledJob := getMockScaledJobWithPendingPodConditions(nil)
+
+	gomock.InOrder(
+		mockClient.EXPECT().
+			List(gomock.Any(), gomock.AssignableToTypeOf(&batchv1.JobList{}), gomock.Any()).
+			Do(func(_ context.Context, list runtime.Object, _ ...runtimeclient.ListOption) {
+				jl := list.(*batchv1.JobList)
+				jl.Items = []batchv1.Job{
+					{ObjectMeta: metav1.ObjectMeta{Name: "job-running"}},
+					{ObjectMeta: metav1.ObjectMeta{Name: "job-pending"}},
+					{ObjectMeta: metav1.ObjectMeta{Name: "job-no-pods"}},
+					*getJob(t, "job-finished", "2024-01-01T00:00:00Z", batchv1.JobComplete),
+				}
+			}).
+			Return(nil).
+			Times(1),
+		mockClient.EXPECT().
+			List(gomock.Any(), gomock.AssignableToTypeOf(&v1.PodList{}), gomock.Any()).
+			Do(func(_ context.Context, list runtime.Object, _ ...runtimeclient.ListOption) {
+				pl := list.(*v1.PodList)
+				pl.Items = []v1.Pod{
+					{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"job-name": "job-running"}}, Status: v1.PodStatus{Phase: v1.PodRunning}},
+					{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"job-name": "job-pending"}}, Status: v1.PodStatus{Phase: v1.PodPending}},
+					{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"job-name": "unrelated-job"}}, Status: v1.PodStatus{Phase: v1.PodRunning}},
+				}
+			}).
+			Return(nil).
+			Times(1),
+	)
+
+	result := scaleExecutor.getPendingJobCount(ctx, scaledJob)
+	assert.Equal(t, int64(2), result)
+}
+
+func TestRequestJobScale_SkipsPendingPodListWhenStrategyIgnoresIt(t *testing.T) {
+	strategies := []struct {
+		name               string
+		strategy           string
+		expectPodListCalls int
+	}{
+		{name: "default", strategy: "default", expectPodListCalls: 0},
+		{name: "empty", strategy: "", expectPodListCalls: 0},
+		{name: "custom", strategy: "custom", expectPodListCalls: 0},
+		{name: "accurate", strategy: "accurate", expectPodListCalls: 1},
+		{name: "eager", strategy: "eager", expectPodListCalls: 1},
+	}
+
+	for _, tc := range strategies {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			ctrl := gomock.NewController(t)
+			defer ctrl.Finish()
+
+			mockClient := mock_client.NewMockClient(ctrl)
+			scaleExecutor := getMockScaleExecutor(mockClient)
+			scaleExecutor.recorder = events.NewFakeRecorder(10)
+			scaledJob := getMockScaledJobWithDefaultStrategyAndMeta()
+			scaledJob.Spec.ScalingStrategy.Strategy = tc.strategy
+
+			mockClient.EXPECT().
+				List(gomock.Any(), gomock.AssignableToTypeOf(&batchv1.JobList{}), gomock.Any()).
+				Do(func(_ context.Context, list runtime.Object, _ ...runtimeclient.ListOption) {
+					jl := list.(*batchv1.JobList)
+					jl.Items = []batchv1.Job{
+						{ObjectMeta: metav1.ObjectMeta{Name: "job-1"}},
+						{ObjectMeta: metav1.ObjectMeta{Name: "job-2"}},
+					}
+				}).
+				Return(nil).
+				AnyTimes()
+			mockClient.EXPECT().
+				List(gomock.Any(), gomock.AssignableToTypeOf(&v1.PodList{}), gomock.Any()).
+				Return(nil).
+				Times(tc.expectPodListCalls)
+
+			scaleExecutor.RequestJobScale(ctx, scaledJob, false, false, 0, 10, ScaleExecutorOptions{})
+		})
+	}
+}
+
 func TestCreateJobs(t *testing.T) {
 	ctx := context.Background()
 	logger := logf.Log.WithName("CreateJobsTest")
