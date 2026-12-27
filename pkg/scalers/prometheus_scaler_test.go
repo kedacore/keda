@@ -2,6 +2,7 @@ package scalers
 
 import (
 	"context"
+	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -693,6 +694,46 @@ h+VRH7M7/22LuSxeKoQaRqeBRbvGup/oHGr9Ks/sVi0EQRUqwB45QLNiF1bi
 			got, err := s.ExecutePromQuery(context.TODO())
 			require.NoError(t, err)
 			assert.Equal(t, float64(777), got)
+		})
+	}
+}
+
+func TestPrometheusScalerAwsSigV4HonorsUnsafeSsl(t *testing.T) {
+	for _, unsafeSsl := range []bool{true, false} {
+		t.Run(fmt.Sprintf("unsafeSsl=%t", unsafeSsl), func(t *testing.T) {
+			var authorization atomic.String
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				authorization.Store(r.Header.Get("Authorization"))
+				_, _ = w.Write([]byte(`{"data":{"result":[{"value":[0,"3"]}]}}`))
+			}))
+			defer server.Close()
+
+			s, err := NewPrometheusScaler(&scalersconfig.ScalerConfig{
+				TriggerUniqueKey: "test-prometheus-sigv4",
+				TriggerMetadata: map[string]string{
+					"serverAddress": server.URL,
+					"query":         "up",
+					"threshold":     "100",
+					"awsRegion":     "us-east-1",
+					"unsafeSsl":     fmt.Sprintf("%t", unsafeSsl),
+					"timeout":       "5000",
+				},
+				AuthParams: map[string]string{
+					"awsAccessKeyID":     "AKIAIOSFODNN7EXAMPLE",
+					"awsSecretAccessKey": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+				},
+			})
+			require.NoError(t, err)
+
+			value, err := s.(*prometheusScaler).ExecutePromQuery(context.TODO())
+			if unsafeSsl {
+				require.NoError(t, err)
+				assert.Equal(t, float64(3), value)
+				assert.True(t, strings.HasPrefix(authorization.Load(), "AWS4-HMAC-SHA256"))
+			} else {
+				var unknownAuthority x509.UnknownAuthorityError
+				require.ErrorAs(t, err, &unknownAuthority)
+			}
 		})
 	}
 }

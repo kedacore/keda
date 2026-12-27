@@ -79,7 +79,7 @@ func parseAwsAMPMetadata(config *scalersconfig.ScalerConfig, awsRegion string) (
 // NewSigV4RoundTripper returns a new http.RoundTripper that will sign requests
 // using Amazon's Signature Verification V4 signing procedure. The request will
 // then be handed off to the next RoundTripper provided by next. If next is nil,
-// http.DefaultTransport will be used.
+// a transport that verifies TLS certificates is used.
 //
 // Credentials for signing are retrieving used the default AWS credential chain.
 // If credentials could not be found, an error will be returned.

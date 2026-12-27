@@ -26,6 +26,7 @@ permissions
 package aws
 
 import (
+	"crypto/x509"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -82,7 +83,8 @@ func TestNewSigV4RoundTripperUsesNextTransport(t *testing.T) {
 				require.Equal(t, http.StatusOK, resp.StatusCode)
 				require.NotEmpty(t, req.Header.Get("Authorization"))
 			} else {
-				require.Error(t, err)
+				var unknownAuthority x509.UnknownAuthorityError
+				require.ErrorAs(t, err, &unknownAuthority)
 			}
 		})
 	}
