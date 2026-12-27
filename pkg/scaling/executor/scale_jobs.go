@@ -294,43 +294,6 @@ func areAllPendingPodConditionsFulfilledInSlice(pods []corev1.Pod, requiredCondi
 	return false
 }
 
-func (e *scaleExecutor) isAnyPodRunningOrCompleted(ctx context.Context, j *batchv1.Job) bool {
-	opts := []client.ListOption{
-		client.InNamespace(j.GetNamespace()),
-		client.MatchingLabels(map[string]string{"job-name": j.GetName()}),
-	}
-
-	pods := &corev1.PodList{}
-	err := e.client.List(ctx, pods, opts...)
-
-	if err != nil {
-		return false
-	}
-
-	return isAnyPodInSliceRunningOrCompleted(pods.Items)
-}
-
-func (e *scaleExecutor) areAllPendingPodConditionsFulfilled(ctx context.Context, j *batchv1.Job, pendingPodConditions []string) bool {
-	opts := []client.ListOption{
-		client.InNamespace(j.GetNamespace()),
-		client.MatchingLabels(map[string]string{"job-name": j.GetName()}),
-	}
-
-	pods := &corev1.PodList{}
-	err := e.client.List(ctx, pods, opts...)
-	if err != nil {
-		return false
-	}
-
-	// Convert pendingPodConditions to a map for faster lookup
-	requiredConditions := make(map[string]struct{}, len(pendingPodConditions))
-	for _, condition := range pendingPodConditions {
-		requiredConditions[condition] = struct{}{}
-	}
-
-	return areAllPendingPodConditionsFulfilledInSlice(pods.Items, requiredConditions)
-}
-
 func needsPendingJobCount(scaledJob *kedav1alpha1.ScaledJob) bool {
 	switch scaledJob.Spec.ScalingStrategy.Strategy {
 	case "accurate", "eager":
