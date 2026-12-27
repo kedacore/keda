@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/kedacore/keda/v2/pkg/scalers/scalersconfig"
@@ -608,7 +609,7 @@ func TestActiveMQUsePostRequiresReadURL(t *testing.T) {
 			"brokerName":         "myBrokerName",
 			"destinationName":    "keda-test",
 			"usePost":            "true",
-			"restAPITemplate":    "http://localhost:8161/api/other/org.apache.activemq:type=Broker,brokerName=myBrokerName,destinationType=Queue,destinationName=keda-test/QueueSize",
+			"restAPITemplate":    "http://localhost:8161/api/other/org.apache.activemq:type=Broker,brokerName=myBrokerName,destinationType=Queue,destinationName=keda-test/QueueSize?token=secret",
 		},
 		AuthParams: map[string]string{"username": "u", "password": "p"},
 	})
@@ -617,7 +618,11 @@ func TestActiveMQUsePostRequiresReadURL(t *testing.T) {
 	}
 	scaler := activeMQScaler{metadata: metadata, httpClient: http.DefaultClient}
 
-	if _, _, err := scaler.getJolokiaPostRequest(); err == nil {
-		t.Error("Expected an error for a URL without /read/")
+	_, _, err = scaler.getJolokiaPostRequest()
+	if err == nil {
+		t.Fatal("Expected an error for a URL without /read/")
+	}
+	if strings.Contains(err.Error(), "secret") {
+		t.Errorf("Expected the error not to include the configured URL, got: %s", err)
 	}
 }

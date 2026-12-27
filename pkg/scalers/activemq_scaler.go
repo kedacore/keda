@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html/template"
 	"net/http"
@@ -41,7 +42,7 @@ type activeMQMetadata struct {
 
 	CorsHeader string `keda:"name=corsHeader, order=triggerMetadata, optional"`
 
-	// UsePost sends the Jolokia request as a POST with a JSON body, as brokers with a hardened Jolokia configuration only allow
+	// UsePost sends the Jolokia request as a POST with a JSON body, for brokers whose Jolokia configuration only allows POST
 	UsePost bool `keda:"name=usePost, order=triggerMetadata, default=false"`
 
 	RestAPITemplate           string `keda:"name=restAPITemplate,           order=triggerMetadata, optional"`
@@ -167,12 +168,12 @@ func (s *activeMQScaler) getJolokiaPostRequest() (string, []byte, error) {
 	}
 	basePath, readPath, found := strings.Cut(u.Path, "/read/")
 	if !found {
-		return "", nil, fmt.Errorf("usePost requires a Jolokia read URL containing /read/, got: %s", monitoringEndpoint)
+		return "", nil, errors.New("usePost requires a Jolokia read URL containing /read/")
 	}
 	// The read path is "<mbean>/<attribute>", so a restAPITemplate with a custom JMX domain keeps it.
 	parts := splitJolokiaPath(readPath)
 	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
-		return "", nil, fmt.Errorf("usePost requires a Jolokia read URL ending in /read/<mbean>/<attribute>, got: %s", monitoringEndpoint)
+		return "", nil, errors.New("usePost requires a Jolokia read URL ending in /read/<mbean>/<attribute>")
 	}
 	mbean, attribute := parts[0], parts[1]
 
