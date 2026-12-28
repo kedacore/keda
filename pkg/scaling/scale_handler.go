@@ -1243,12 +1243,13 @@ func (h *scaleHandler) getScalerState(ctx context.Context, scaler scalers.Scaler
 			}
 		}
 
+		scalerErr := err
 		result.Pairs, err = modifiers.GetPairTriggerAndMetric(scaledObject, metricName, scalerConfig.TriggerName)
 		if err != nil {
 			logger.Error(err, "error pairing triggers & metrics for compositeScaler")
 		}
 
-		metricscollector.RecordScalerError(scaledObject.Namespace, scaledObject.Name, result.TriggerName, triggerIndex, metricName, true, err)
+		metricscollector.RecordScalerError(scaledObject.Namespace, scaledObject.Name, result.TriggerName, triggerIndex, metricName, true, scalerErr)
 	}
 	return result
 }
