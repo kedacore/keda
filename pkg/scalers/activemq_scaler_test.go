@@ -320,6 +320,12 @@ func TestActiveMQRestAPITemplateParsing(t *testing.T) {
 			wantDestination: "q,r",
 		},
 		{
+			name:            "encoded separators",
+			template:        prefix + "%3Atype%3DBroker%2CbrokerName%3Dlocalhost%2CdestinationType%3DQueue%2CdestinationName%3DtestQueue/QueueSize",
+			wantBroker:      "localhost",
+			wantDestination: "testQueue",
+		},
+		{
 			name:            "colon in a value",
 			template:        prefix + ":type=Broker,brokerName=localhost,destinationType=Queue,destinationName=q:r/QueueSize",
 			wantBroker:      "localhost",

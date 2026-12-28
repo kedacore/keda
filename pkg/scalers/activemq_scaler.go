@@ -61,6 +61,10 @@ func (a *activeMQMetadata) Validate() error {
 		if path == "" {
 			path = u.EscapedPath()
 		}
+		// If the ':' is percent-encoded, so are the other separators: split the decoded path.
+		if !strings.Contains(path, ":") {
+			path = u.Path
+		}
 		// This returns : type=Broker,brokerName=<<brokerName>>,destinationType=Queue,destinationName=<<destinationName>>
 		// It is empty when the path has no ':', and the checks below report the missing names.
 		_, properties, _ := strings.Cut(path, ":")
