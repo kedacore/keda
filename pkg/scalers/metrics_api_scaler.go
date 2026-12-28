@@ -456,7 +456,7 @@ func (s *metricsAPIScaler) getMetricValue(ctx context.Context) (float64, error) 
 	// get single/unaggregated metric
 	metric, err := s.getMetricValueFromURL(ctx, nil)
 	if err == nil {
-		s.logger.V(1).Info(fmt.Sprintf("fetched single metric from metrics API url : %s. Value is %v\n", s.metadata.URL, metric))
+		s.logger.V(1).Info(fmt.Sprintf("fetched single metric from metrics API url : %s. Value is %v\n", sanitizeURL(s.metadata.URL), metric))
 	}
 	return metric, err
 }
@@ -486,7 +486,7 @@ func (s *metricsAPIScaler) aggregateMetricsFromMultipleEndpoints(ctx context.Con
 			metric, err := s.getMetricValueFromURL(ctx, &endpointURL)
 
 			if err != nil {
-				s.logger.V(1).Info(fmt.Sprintf("Error fetching metric for %s: %v\n", url, err))
+				s.logger.V(1).Info(fmt.Sprintf("Error fetching metric for %s: %v\n", sanitizeURL(url), err))
 				// we will ignore metric for computing aggregation when encountering error : decrease expectedNbMetrics
 				mu.Lock()
 				expectedNbMetrics--
@@ -563,27 +563,61 @@ func (s *metricsAPIScaler) getMetricValueFromURL(ctx context.Context, url *strin
 	return v, nil
 }
 
-// sanitizeRequestError removes the query string and userinfo from the URL carried
-// by a *url.Error from http.Client.Do. The scaler can add credentials to the query
-// string (apiKey with method=query), and its errors end up in logs and Events.
+// sanitizeURL returns rawURL without query string, userinfo, or fragment.
+func sanitizeURL(rawURL string) string {
+	parsedURL, err := neturl.Parse(rawURL)
+	if err != nil {
+		return ""
+	}
+	parsedURL.RawQuery = ""
+	parsedURL.ForceQuery = false
+	parsedURL.User = nil
+	parsedURL.Fragment = ""
+	return parsedURL.String()
+}
+
+// sanitizedRequestError reports a failed request using only the sanitized URL.
+// The underlying error is not rendered because it can contain URLs from redirect
+// or proxy errors, and those can carry credentials. Unwrap keeps the original
+// error available for errors.Is and errors.As.
+type sanitizedRequestError struct {
+	op    string
+	url   string
+	cause error
+}
+
+func (e *sanitizedRequestError) Error() string {
+	reason := "request failed"
+	switch {
+	case errors.Is(e.cause, context.DeadlineExceeded):
+		reason = "context deadline exceeded"
+	case errors.Is(e.cause, context.Canceled):
+		reason = "context canceled"
+	}
+	if e.url == "" {
+		return fmt.Sprintf("%s: %s", e.op, reason)
+	}
+	return fmt.Sprintf("%s %q: %s", e.op, e.url, reason)
+}
+
+func (e *sanitizedRequestError) Unwrap() error {
+	return e.cause
+}
+
+// sanitizeRequestError wraps a *url.Error from http.Client.Do so its message
+// contains no query string or userinfo from the request URL. The scaler can add
+// credentials to the query string (apiKey with method=query), and these errors
+// end up in logs and Events.
 func sanitizeRequestError(err error) error {
 	var urlErr *neturl.Error
 	if !errors.As(err, &urlErr) {
 		return err
 	}
-
-	redactedURL := ""
-	if parsedURL, parseErr := neturl.Parse(urlErr.URL); parseErr == nil {
-		parsedURL.RawQuery = ""
-		parsedURL.ForceQuery = false
-		parsedURL.User = nil
-		parsedURL.Fragment = ""
-		redactedURL = parsedURL.String()
+	return &sanitizedRequestError{
+		op:    urlErr.Op,
+		url:   sanitizeURL(urlErr.URL),
+		cause: urlErr,
 	}
-	if redactedURL == "" {
-		return fmt.Errorf("%s: %w", urlErr.Op, urlErr.Err)
-	}
-	return fmt.Errorf("%s %q: %w", urlErr.Op, redactedURL, urlErr.Err)
 }
 
 // Close does nothing in case of metricsAPIScaler

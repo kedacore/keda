@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -533,23 +534,69 @@ func TestGetMetricValueErrorMessage(t *testing.T) {
 	assert.Equal(t, err.Error(), "/api/v1/: api returned 418")
 }
 
+func TestSanitizeURL(t *testing.T) {
+	assert.Equal(t, "http://metrics.example.com:8080/metrics",
+		sanitizeURL("http://user:password@metrics.example.com:8080/metrics?api_key=SUPER_SECRET_KEY&family=a#fragment"))
+	assert.Equal(t, "http://metrics.example.com:8080/metrics", sanitizeURL("http://metrics.example.com:8080/metrics?"))
+	assert.Equal(t, "", sanitizeURL("http://metrics.example.com:bad/metrics"))
+}
+
 func TestSanitizeRequestError(t *testing.T) {
 	cause := errors.New("dial tcp: connection refused")
 
-	sanitized := sanitizeRequestError(&url.Error{
-		Op:  "Get",
-		URL: "http://user:password@metrics.example.com:8080/metrics?api_key=SUPER_SECRET_KEY&family=a#fragment",
-		Err: cause,
-	})
-	assert.EqualError(t, sanitized, `Get "http://metrics.example.com:8080/metrics": dial tcp: connection refused`)
-	assert.ErrorIs(t, sanitized, cause)
+	t.Run("removes credentials from URL", func(t *testing.T) {
+		original := &url.Error{
+			Op:  "Get",
+			URL: "http://user:password@metrics.example.com:8080/metrics?api_key=SUPER_SECRET_KEY&family=a#fragment",
+			Err: cause,
+		}
+		sanitized := sanitizeRequestError(original)
 
-	assert.Equal(t, cause, sanitizeRequestError(cause))
+		assert.EqualError(t, sanitized, `Get "http://metrics.example.com:8080/metrics": request failed`)
+		assert.NotContains(t, sanitized.Error(), "SUPER_SECRET_KEY")
+		assert.ErrorIs(t, sanitized, cause)
+		assert.ErrorIs(t, sanitized, original)
+		var urlErr *url.Error
+		assert.ErrorAs(t, sanitized, &urlErr)
+	})
+
+	t.Run("does not render a cause that contains credentials", func(t *testing.T) {
+		sanitized := sanitizeRequestError(&url.Error{
+			Op:  "Get",
+			URL: "http://metrics.example.com:8080/metrics?api_key=SUPER_SECRET_KEY",
+			Err: errors.New(`failed to parse Location header "/next%zz?api_key=SUPER_SECRET_KEY": invalid URL escape "%zz"`),
+		})
+
+		assert.EqualError(t, sanitized, `Get "http://metrics.example.com:8080/metrics": request failed`)
+		assert.NotContains(t, sanitized.Error(), "SUPER_SECRET_KEY")
+	})
+
+	t.Run("keeps safe timeout and cancellation reasons", func(t *testing.T) {
+		sanitized := sanitizeRequestError(&url.Error{
+			Op:  "Get",
+			URL: "http://metrics.example.com:8080/metrics?api_key=SUPER_SECRET_KEY",
+			Err: fmt.Errorf("request: %w", context.DeadlineExceeded),
+		})
+		assert.EqualError(t, sanitized, `Get "http://metrics.example.com:8080/metrics": context deadline exceeded`)
+		assert.ErrorIs(t, sanitized, context.DeadlineExceeded)
+
+		sanitized = sanitizeRequestError(&url.Error{
+			Op:  "Get",
+			URL: "http://metrics.example.com:8080/metrics?api_key=SUPER_SECRET_KEY",
+			Err: context.Canceled,
+		})
+		assert.EqualError(t, sanitized, `Get "http://metrics.example.com:8080/metrics": context canceled`)
+		assert.ErrorIs(t, sanitized, context.Canceled)
+	})
+
+	t.Run("passes through non-url errors", func(t *testing.T) {
+		assert.Equal(t, cause, sanitizeRequestError(cause))
+	})
 }
 
 func TestMetricsAPIErrorDoesNotLeakAPIKey(t *testing.T) {
 	const secret = "SUPER_SECRET_KEY"
-	const transportErr = "dial tcp 10.0.0.1:9999: connect: connection refused"
+	transportCause := errors.New("dial tcp 10.0.0.1:9999: connect: connection refused")
 
 	newScaler := func(t *testing.T, metadata, authParams map[string]string) *metricsAPIScaler {
 		t.Helper()
@@ -617,7 +664,7 @@ func TestMetricsAPIErrorDoesNotLeakAPIKey(t *testing.T) {
 			var gotKey string
 			s.httpClient.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
 				gotKey = req.URL.Query().Get(tt.paramName)
-				return nil, errors.New(transportErr)
+				return nil, transportCause
 			})
 
 			var err error
@@ -632,9 +679,103 @@ func TestMetricsAPIErrorDoesNotLeakAPIKey(t *testing.T) {
 			assert.NotContains(t, err.Error(), secret)
 			assert.NotContains(t, err.Error(), tt.paramName+"=")
 			assert.NotContains(t, err.Error(), "family=")
-			assert.Contains(t, err.Error(), fmt.Sprintf("Get %q: %s", tt.wantURL, transportErr))
+			assert.Contains(t, err.Error(), fmt.Sprintf("Get %q: request failed", tt.wantURL))
+			assert.ErrorIs(t, err, transportCause)
 		})
 	}
+}
+
+func TestMetricsAPIMalformedRedirectDoesNotLeakAPIKey(t *testing.T) {
+	const secret = "SUPER_SECRET_KEY"
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", "/next%zz?api_key="+secret)
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer server.Close()
+
+	scaler, err := NewMetricsAPIScaler(&scalersconfig.ScalerConfig{
+		ResolvedEnv: map[string]string{},
+		TriggerMetadata: map[string]string{
+			"url":           server.URL + "/metrics",
+			"valueLocation": "value",
+			"targetValue":   "1",
+			"authMode":      "apiKey",
+		},
+		AuthParams:        map[string]string{"apiKey": secret, "method": "query"},
+		GlobalHTTPTimeout: time.Second,
+	}, nil)
+	require.NoError(t, err)
+
+	_, _, err = scaler.GetMetricsAndActivity(t.Context(), "metric")
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), secret)
+	assert.NotContains(t, err.Error(), "api_key")
+	assert.EqualError(t, err, fmt.Sprintf("error requesting metrics endpoint: Get %q: request failed", server.URL+"/metrics"))
+}
+
+func TestMetricsAPILogsRedactURL(t *testing.T) {
+	const configuredSecret = "CONFIGURED_SECRET"
+	const baseURL = "http://metrics.example.com:8080/metrics"
+
+	newLogger := func() (logr.Logger, *[]string) {
+		var logs []string
+		logger := funcr.New(func(prefix, args string) {
+			logs = append(logs, prefix+" "+args)
+		}, funcr.Options{Verbosity: 1})
+		return logger, &logs
+	}
+
+	t.Run("single metric log", func(t *testing.T) {
+		logger, logs := newLogger()
+		s := &metricsAPIScaler{
+			metadata: &metricsAPIScalerMetadata{
+				URL:           baseURL + "?api_key=" + configuredSecret,
+				Format:        JSONFormat,
+				ValueLocation: "value",
+				TargetValue:   1,
+			},
+			httpClient: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(`{"value": 5}`)),
+					Header:     make(http.Header),
+					Request:    req,
+				}, nil
+			})},
+			logger: logger,
+		}
+
+		val, err := s.getMetricValue(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, 5.0, val)
+		joined := strings.Join(*logs, "\n")
+		assert.NotContains(t, joined, configuredSecret)
+		assert.Contains(t, joined, baseURL)
+	})
+
+	t.Run("aggregation failure log", func(t *testing.T) {
+		logger, logs := newLogger()
+		s := &metricsAPIScaler{
+			metadata: &metricsAPIScalerMetadata{
+				URL:             baseURL + "?api_key=" + configuredSecret,
+				Format:          JSONFormat,
+				ValueLocation:   "value",
+				AggregationType: SumAggregationType,
+			},
+			httpClient: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return nil, errors.New("dial tcp: connection refused")
+			})},
+			logger: logger,
+		}
+
+		_, err := s.aggregateMetricsFromMultipleEndpoints(t.Context(), []string{s.metadata.URL})
+		require.Error(t, err)
+		joined := strings.Join(*logs, "\n")
+		assert.NotEmpty(t, joined)
+		assert.NotContains(t, joined, configuredSecret)
+		assert.Contains(t, joined, baseURL)
+	})
 }
 
 func TestGetEndpointsUrlsFromServiceURL_SelectorFiltersCorrectly(t *testing.T) {
