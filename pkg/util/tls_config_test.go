@@ -272,6 +272,12 @@ func TestDecryptClientKey_InvalidPEMKey(t *testing.T) {
 	}
 }
 
+func TestDecryptClientKey_TrailingDataAfterPEMBlock(t *testing.T) {
+	if _, err := decryptClientKey(encryptedKeyPEM+"GARBAGE\n", "keypass"); err == nil {
+		t.Errorf("Expected error for trailing data after PEM block, got nil")
+	}
+}
+
 func TestNewTLSConfigWithPassword_InvalidPEMKey(t *testing.T) {
 	if _, err := NewTLSConfigWithPassword("dummy-cert", "not-a-valid-pem-key", "secret-password", "", false); err == nil {
 		t.Errorf("expected an error for invalid PEM client key, got nil")
