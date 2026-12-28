@@ -279,6 +279,9 @@ jobs:
       - uses: oNaiPs/secrets-to-env-action@75f319b3c8c926ac2eabcca34daa6cf531daf32f # v1.8
         with:
           secrets: ${{ toJSON(secrets) }}
+          vars: ${{ toJSON(vars) }}
+          # Already set as a repository variable, but it must not change how the tests run
+          exclude: ENABLE_OPENTELEMETRY
 
       - name: Scale cluster
         run: make scale-node-pool
