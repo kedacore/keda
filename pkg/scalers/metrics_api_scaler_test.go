@@ -2,11 +2,13 @@ package scalers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -267,6 +269,12 @@ func TestBearerAuth(t *testing.T) {
 	}
 }
 
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(request *http.Request) (*http.Response, error) {
+	return f(request)
+}
+
 type MockHTTPRoundTripper struct {
 	mock.Mock
 }
@@ -523,6 +531,110 @@ func TestGetMetricValueErrorMessage(t *testing.T) {
 	_, err := s.getMetricValue(context.TODO())
 
 	assert.Equal(t, err.Error(), "/api/v1/: api returned 418")
+}
+
+func TestSanitizeRequestError(t *testing.T) {
+	cause := errors.New("dial tcp: connection refused")
+
+	sanitized := sanitizeRequestError(&url.Error{
+		Op:  "Get",
+		URL: "http://user:password@metrics.example.com:8080/metrics?api_key=SUPER_SECRET_KEY&family=a#fragment",
+		Err: cause,
+	})
+	assert.EqualError(t, sanitized, `Get "http://metrics.example.com:8080/metrics": dial tcp: connection refused`)
+	assert.ErrorIs(t, sanitized, cause)
+
+	assert.Equal(t, cause, sanitizeRequestError(cause))
+}
+
+func TestMetricsAPIErrorDoesNotLeakAPIKey(t *testing.T) {
+	const secret = "SUPER_SECRET_KEY"
+	const transportErr = "dial tcp 10.0.0.1:9999: connect: connection refused"
+
+	newScaler := func(t *testing.T, metadata, authParams map[string]string) *metricsAPIScaler {
+		t.Helper()
+		scaler, err := NewMetricsAPIScaler(&scalersconfig.ScalerConfig{
+			ResolvedEnv:       map[string]string{},
+			TriggerMetadata:   metadata,
+			AuthParams:        authParams,
+			GlobalHTTPTimeout: time.Second,
+		}, nil)
+		require.NoError(t, err)
+		return scaler.(*metricsAPIScaler)
+	}
+
+	tests := []struct {
+		name        string
+		authParams  map[string]string
+		metadata    map[string]string
+		paramName   string
+		wantURL     string
+		endpointURL string // when set, call getMetricValueFromURL as the endpoint aggregation path does
+	}{
+		{
+			name:       "default query parameter",
+			authParams: map[string]string{"apiKey": secret, "method": "query"},
+			metadata: map[string]string{
+				"url":           "http://metrics.example.com:9999/metrics?family=a",
+				"valueLocation": "value",
+				"targetValue":   "1",
+				"authMode":      "apiKey",
+			},
+			paramName: "api_key",
+			wantURL:   "http://metrics.example.com:9999/metrics",
+		},
+		{
+			name:       "custom query parameter",
+			authParams: map[string]string{"apiKey": secret, "method": "query", "keyParamName": "token"},
+			metadata: map[string]string{
+				"url":           "http://metrics.example.com:9999/metrics",
+				"valueLocation": "value",
+				"targetValue":   "1",
+				"authMode":      "apiKey",
+			},
+			paramName: "token",
+			wantURL:   "http://metrics.example.com:9999/metrics",
+		},
+		{
+			name:       "service endpoint request",
+			authParams: map[string]string{"apiKey": secret, "method": "query"},
+			metadata: map[string]string{
+				"url":                               "http://metrics.example.com:9999/metrics",
+				"valueLocation":                     "value",
+				"targetValue":                       "1",
+				"authMode":                          "apiKey",
+				"aggregateFromKubeServiceEndpoints": "true",
+			},
+			paramName:   "api_key",
+			wantURL:     "http://10.0.0.1:9999/metrics",
+			endpointURL: "http://10.0.0.1:9999/metrics?family=a",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := newScaler(t, tt.metadata, tt.authParams)
+			var gotKey string
+			s.httpClient.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				gotKey = req.URL.Query().Get(tt.paramName)
+				return nil, errors.New(transportErr)
+			})
+
+			var err error
+			if tt.endpointURL != "" {
+				_, err = s.getMetricValueFromURL(t.Context(), &tt.endpointURL)
+			} else {
+				_, _, err = s.GetMetricsAndActivity(t.Context(), "metric")
+			}
+
+			require.Error(t, err)
+			assert.Equal(t, secret, gotKey, "the request should carry the API key in the query string")
+			assert.NotContains(t, err.Error(), secret)
+			assert.NotContains(t, err.Error(), tt.paramName+"=")
+			assert.NotContains(t, err.Error(), "family=")
+			assert.Contains(t, err.Error(), fmt.Sprintf("Get %q: %s", tt.wantURL, transportErr))
+		})
+	}
 }
 
 func TestGetEndpointsUrlsFromServiceURL_SelectorFiltersCorrectly(t *testing.T) {

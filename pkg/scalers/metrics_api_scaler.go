@@ -543,7 +543,7 @@ func (s *metricsAPIScaler) getMetricValueFromURL(ctx context.Context, url *strin
 
 	r, err := s.httpClient.Do(request)
 	if err != nil {
-		return 0, err
+		return 0, sanitizeRequestError(err)
 	}
 	defer r.Body.Close()
 
@@ -561,6 +561,29 @@ func (s *metricsAPIScaler) getMetricValueFromURL(ctx context.Context, url *strin
 		return 0, err
 	}
 	return v, nil
+}
+
+// sanitizeRequestError removes the query string and userinfo from the URL carried
+// by a *url.Error from http.Client.Do. The scaler can add credentials to the query
+// string (apiKey with method=query), and its errors end up in logs and Events.
+func sanitizeRequestError(err error) error {
+	var urlErr *neturl.Error
+	if !errors.As(err, &urlErr) {
+		return err
+	}
+
+	redactedURL := ""
+	if parsedURL, parseErr := neturl.Parse(urlErr.URL); parseErr == nil {
+		parsedURL.RawQuery = ""
+		parsedURL.ForceQuery = false
+		parsedURL.User = nil
+		parsedURL.Fragment = ""
+		redactedURL = parsedURL.String()
+	}
+	if redactedURL == "" {
+		return fmt.Errorf("%s: %w", urlErr.Op, urlErr.Err)
+	}
+	return fmt.Errorf("%s %q: %w", urlErr.Op, redactedURL, urlErr.Err)
 }
 
 // Close does nothing in case of metricsAPIScaler
