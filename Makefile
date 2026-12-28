@@ -48,7 +48,7 @@ COSIGN_FLAGS ?= -y -a GIT_HASH=${GIT_COMMIT} -a GIT_VERSION=${VERSION} -a BUILD_
 ENVTEST_K8S_VERSION = 1.37
 
 # renovate: datasource=github-releases depName=golangci/golangci-lint
-GOLANGCI_VERSION:=v2.15.0
+GOLANGCI_VERSION:=v2.16.0
 GOLANGCI_CONFIG ?=
 
 # Setting SHELL to bash allows bash commands to be executed by recipes.
