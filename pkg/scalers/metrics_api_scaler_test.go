@@ -714,6 +714,56 @@ func TestMetricsAPIMalformedRedirectDoesNotLeakAPIKey(t *testing.T) {
 	assert.EqualError(t, err, fmt.Sprintf("error requesting metrics endpoint: Get %q: request failed", server.URL+"/metrics"))
 }
 
+func TestMetricsAPIRequestConstructionErrorDoesNotLeakCredentials(t *testing.T) {
+	const rawURL = "http://user:password@metrics.example.com:bad/metrics?api_key=SUPER_SECRET_KEY"
+
+	scaler, err := NewMetricsAPIScaler(&scalersconfig.ScalerConfig{
+		ResolvedEnv: map[string]string{},
+		TriggerMetadata: map[string]string{
+			"url":           rawURL,
+			"valueLocation": "value",
+			"targetValue":   "1",
+		},
+		GlobalHTTPTimeout: time.Second,
+	}, nil)
+	require.NoError(t, err)
+
+	_, _, err = scaler.GetMetricsAndActivity(t.Context(), "metric")
+	require.Error(t, err)
+	assert.EqualError(t, err, "error requesting metrics endpoint: parse: request failed")
+	for _, secret := range []string{"user", "password", "SUPER_SECRET_KEY", "api_key"} {
+		assert.NotContains(t, err.Error(), secret)
+	}
+	var urlErr *url.Error
+	require.ErrorAs(t, err, &urlErr)
+	assert.Equal(t, rawURL, urlErr.URL)
+}
+
+func TestGetEndpointsUrlsFromServiceURLMalformedURLRedactsLog(t *testing.T) {
+	const rawURL = "http://user:password@metrics-fixture.default:bad/metrics?api_key=SUPER_SECRET_KEY"
+
+	var logs []string
+	s := &metricsAPIScaler{
+		logger: funcr.New(func(prefix, args string) {
+			logs = append(logs, prefix+" "+args)
+		}, funcr.Options{}),
+	}
+
+	_, err := s.getEndpointsUrlsFromServiceURL(t.Context(), rawURL)
+	require.Error(t, err)
+	assert.EqualError(t, err, "parse: request failed")
+	var urlErr *url.Error
+	require.ErrorAs(t, err, &urlErr)
+	assert.Equal(t, rawURL, urlErr.URL)
+
+	joined := strings.Join(logs, "\n")
+	assert.NotEmpty(t, joined)
+	assert.NotContains(t, joined, "password")
+	assert.NotContains(t, joined, "SUPER_SECRET_KEY")
+	assert.NotContains(t, joined, "api_key")
+	assert.Contains(t, joined, "parse: request failed")
+}
+
 func TestMetricsAPILogsRedactURL(t *testing.T) {
 	const configuredSecret = "CONFIGURED_SECRET"
 	const baseURL = "http://metrics.example.com:8080/metrics"

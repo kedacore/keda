@@ -341,6 +341,7 @@ func (s *metricsAPIScaler) getEndpointsUrlsFromServiceURL(ctx context.Context, s
 	// parse service name from s.meta.url
 	url, err := neturl.Parse(serviceURL)
 	if err != nil {
+		err = sanitizeRequestError(err)
 		s.logger.Error(err, "Failed parsing url for metrics API")
 		return nil, err
 	}
@@ -538,7 +539,7 @@ func (s *metricsAPIScaler) aggregateMetricsFromMultipleEndpoints(ctx context.Con
 func (s *metricsAPIScaler) getMetricValueFromURL(ctx context.Context, url *string) (float64, error) {
 	request, err := getMetricAPIServerRequest(ctx, s.metadata, url)
 	if err != nil {
-		return 0, err
+		return 0, sanitizeRequestError(err)
 	}
 
 	r, err := s.httpClient.Do(request)
