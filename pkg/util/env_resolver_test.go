@@ -1,6 +1,7 @@
 package util
 
 import (
+	"sync"
 	"testing"
 	"time"
 
@@ -40,4 +41,24 @@ func TestResolveValidOsEnvDuration(t *testing.T) {
 	actual, err = ResolveOsEnvDuration("valid_duration_minutes")
 	assert.Equal(t, time.Duration(30)*time.Minute, *actual)
 	assert.Nil(t, err)
+}
+
+func TestGetClusterObjectNamespace_Concurrent(t *testing.T) {
+	t.Setenv("KEDA_CLUSTER_OBJECT_NAMESPACE", "keda-test")
+	clusterObjectNamespaceCache.Store(nil)
+	t.Cleanup(func() {
+		clusterObjectNamespaceCache.Store(nil)
+	})
+
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ns, err := GetClusterObjectNamespace()
+			assert.NoError(t, err)
+			assert.Equal(t, "keda-test", ns)
+		}()
+	}
+	wg.Wait()
 }

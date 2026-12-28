@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"k8s.io/utils/ptr"
@@ -28,7 +29,7 @@ import (
 const RestrictSecretAccessEnvVar = "KEDA_RESTRICT_SECRET_ACCESS"
 const BoundServiceAccountTokenExpiryEnvVar = "KEDA_BOUND_SERVICE_ACCOUNT_TOKEN_EXPIRY"
 
-var clusterObjectNamespaceCache *string
+var clusterObjectNamespaceCache atomic.Pointer[string]
 
 func ResolveOsEnvBool(envName string, defaultValue bool) (bool, error) {
 	valueStr, found := os.LookupEnv(envName)
@@ -64,12 +65,12 @@ func ResolveOsEnvDuration(envName string) (*time.Duration, error) {
 // GetClusterObjectNamespace retrieves the cluster object namespace of KEDA, default is the namespace of KEDA Operator & Metrics Server
 func GetClusterObjectNamespace() (string, error) {
 	// Check if a cached value is available.
-	if clusterObjectNamespaceCache != nil {
-		return *clusterObjectNamespaceCache, nil
+	if cached := clusterObjectNamespaceCache.Load(); cached != nil {
+		return *cached, nil
 	}
 	env := os.Getenv("KEDA_CLUSTER_OBJECT_NAMESPACE")
 	if env != "" {
-		clusterObjectNamespaceCache = &env
+		clusterObjectNamespaceCache.Store(&env)
 		return env, nil
 	}
 	data, err := os.ReadFile("/var/run/secrets/kubernetes.io/serviceaccount/namespace")
@@ -77,7 +78,7 @@ func GetClusterObjectNamespace() (string, error) {
 		return "", err
 	}
 	strData := string(data)
-	clusterObjectNamespaceCache = &strData
+	clusterObjectNamespaceCache.Store(&strData)
 	return strData, nil
 }
 
