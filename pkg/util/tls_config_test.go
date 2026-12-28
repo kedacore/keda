@@ -261,7 +261,7 @@ func TestDecryptClientKey_InvalidPEMKey(t *testing.T) {
 	}{
 		{name: "non-PEM key", key: "not-a-valid-pem-key"},
 		{name: "empty key", key: ""},
-		{name: "truncated PEM block", key: "-----BEGIN PRIVATE KEY-----\nabc"},
+		{name: "truncated PEM block", key: testingKey("-----BEGIN TESTING KEY-----\nabc")},
 	}
 	for _, test := range testCases {
 		t.Run(test.name, func(t *testing.T) {
