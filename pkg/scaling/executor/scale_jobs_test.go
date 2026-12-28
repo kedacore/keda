@@ -33,6 +33,8 @@ import (
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/events"
 	runtimeclient "sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	kedav1alpha1 "github.com/kedacore/keda/v2/apis/keda/v1alpha1"
@@ -202,6 +204,19 @@ func TestEagerScalingStrategy(t *testing.T) {
 	maxScale, scaleTo = strategy.GetEffectiveMaxScale(15, 0, 0, 10, 1)
 	assert.Equal(t, int64(10), maxScale)
 	assert.Equal(t, int64(10), scaleTo)
+}
+
+// A strategy that uses the pending Jobs without being listed in usesPendingJobCount would always get 0
+func TestUsesPendingJobCountMatchesStrategies(t *testing.T) {
+	logger := logf.Log.WithName("ScaledJobTest")
+	for _, strategyName := range []string{"", "default", "custom", "accurate", "eager"} {
+		scaledJob := getMockScaledJobWithStrategy(strategyName, strategyName, 1, "0.5")
+		strategy := NewScalingStrategy(logger, scaledJob)
+
+		withoutPendingJobs := maxScaleValue(strategy.GetEffectiveMaxScale(5, 3, 0, 7, 5))
+		withPendingJobs := maxScaleValue(strategy.GetEffectiveMaxScale(5, 3, 2, 7, 5))
+		assert.Equal(t, withoutPendingJobs != withPendingJobs, usesPendingJobCount(scaledJob), "strategy %q", strategyName)
+	}
 }
 
 func TestCleanUpMixedCaseWithSortByTime(t *testing.T) {
@@ -449,6 +464,140 @@ func TestAreAllPendingPodConditionsFulfilledBugScenario(t *testing.T) {
 	assert.Equal(t, int64(0), result, "Job with pods having all conditions should not be pending")
 }
 
+// Test to check that every Job is only matched with its own Pods
+func TestGetPendingJobCount_MultipleJobs(t *testing.T) {
+	ready := getPodCondition(v1.PodReady)
+	scheduled := getPodCondition(v1.PodScheduled)
+	podInOtherNamespace := getPodOfJob("pending", "other-namespace", v1.PodStatus{Phase: v1.PodRunning, Conditions: []v1.PodCondition{ready, scheduled}})
+	podInOtherNamespace.Namespace = "other"
+
+	objs := []runtimeclient.Object{
+		// never pending
+		getJobOfScaledJob("running"),
+		getPodOfJob("running", "1", v1.PodStatus{Phase: v1.PodRunning, Conditions: []v1.PodCondition{ready, scheduled}}),
+		getJobOfScaledJob("retried"),
+		getPodOfJob("retried", "1", v1.PodStatus{Phase: v1.PodFailed}),
+		getPodOfJob("retried", "2", v1.PodStatus{Phase: v1.PodRunning, Conditions: []v1.PodCondition{ready, scheduled}}),
+
+		// only pending with pendingPodConditions
+		getJobOfScaledJob("completed-pod"),
+		getPodOfJob("completed-pod", "1", v1.PodStatus{Phase: v1.PodSucceeded, Conditions: []v1.PodCondition{scheduled}}),
+		getJobOfScaledJob("split-conditions"),
+		getPodOfJob("split-conditions", "1", v1.PodStatus{Phase: v1.PodRunning, Conditions: []v1.PodCondition{ready}}),
+		getPodOfJob("split-conditions", "2", v1.PodStatus{Phase: v1.PodRunning, Conditions: []v1.PodCondition{scheduled}}),
+
+		// always pending
+		getJobOfScaledJob("pending"),
+		getPodOfJob("pending", "1", v1.PodStatus{Phase: v1.PodPending, Conditions: []v1.PodCondition{scheduled}}),
+		podInOtherNamespace,
+		getJobOfScaledJob("no-pod"),
+
+		// not counted, because the Job is finished
+		getJobOfScaledJob("finished", batchv1.JobCondition{Type: batchv1.JobComplete, Status: v1.ConditionTrue}),
+	}
+
+	tests := []struct {
+		name                 string
+		pendingPodConditions []string
+		podListErr           error
+		expected             int64
+	}{
+		{name: "pod phases", expected: 2},
+		{name: "pendingPodConditions", pendingPodConditions: []string{"Ready", "PodScheduled"}, expected: 4},
+		{name: "pod phases, listing Pods fails", podListErr: errors.New("list failed"), expected: 6},
+		{name: "pendingPodConditions, listing Pods fails", pendingPodConditions: []string{"Ready", "PodScheduled"}, podListErr: errors.New("list failed"), expected: 6},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			scaleExecutor, podLists := getScaleExecutorCountingPodLists(tt.podListErr, objs...)
+			scaledJob := getMockScaledJobWithPendingPodConditions(tt.pendingPodConditions)
+			scaledJob.Name = "test"
+			scaledJob.Namespace = "test"
+
+			assert.Equal(t, tt.expected, scaleExecutor.getPendingJobCount(context.Background(), scaledJob))
+			assert.Equal(t, 1, *podLists)
+		})
+	}
+}
+
+func TestGetPendingJobCount_ListsPodsAtMostOnce(t *testing.T) {
+	for unfinishedJobs, expectedPodLists := range map[int]int{0: 0, 1: 1, 50: 1} {
+		t.Run(fmt.Sprintf("%d unfinished Jobs", unfinishedJobs), func(t *testing.T) {
+			objs := []runtimeclient.Object{
+				getJobOfScaledJob("finished", batchv1.JobCondition{Type: batchv1.JobComplete, Status: v1.ConditionTrue}),
+			}
+			for i := range unfinishedJobs {
+				objs = append(objs, getJobOfScaledJob(fmt.Sprintf("job-%d", i)))
+			}
+			scaleExecutor, podLists := getScaleExecutorCountingPodLists(nil, objs...)
+			scaledJob := getMockScaledJobWithDefaultStrategyAndMeta()
+
+			assert.Equal(t, int64(unfinishedJobs), scaleExecutor.getPendingJobCount(context.Background(), scaledJob))
+			assert.Equal(t, expectedPodLists, *podLists)
+		})
+	}
+}
+
+// Loading the Pods of other workloads would slow down small ScaledJobs in busy namespaces
+func TestGetPodsByJobName_OnlyLoadsPodsOfScaledJob(t *testing.T) {
+	otherPod := getPodOfJob("other-job", "1", v1.PodStatus{Phase: v1.PodRunning})
+	otherPod.Labels["scaledjob.keda.sh/name"] = "other-scaledjob"
+	scaleExecutor, _ := getScaleExecutorCountingPodLists(nil, getPodOfJob("job", "1", v1.PodStatus{Phase: v1.PodRunning}), otherPod)
+
+	podsByJobName := scaleExecutor.getPodsByJobName(context.Background(), getMockScaledJobWithDefaultStrategyAndMeta())
+
+	assert.Len(t, podsByJobName, 1)
+	assert.Len(t, podsByJobName["job"], 1)
+}
+
+func TestRequestJobScale_ListsPodsOnlyIfStrategyUsesPendingJobs(t *testing.T) {
+	// 3 unfinished Jobs, 2 of them are pending
+	objs := []runtimeclient.Object{
+		getJobOfScaledJob("running"),
+		getPodOfJob("running", "1", v1.PodStatus{Phase: v1.PodRunning}),
+		getJobOfScaledJob("pending"),
+		getPodOfJob("pending", "1", v1.PodStatus{Phase: v1.PodPending}),
+		getJobOfScaledJob("no-pod"),
+	}
+
+	tests := []struct {
+		name                 string
+		strategy             string
+		runningJobPercentage string
+		expectedPodLists     int
+		expectedCreatedJobs  int
+	}{
+		{name: "unset", strategy: "", expectedPodLists: 0, expectedCreatedJobs: 2},
+		{name: "default", strategy: "default", expectedPodLists: 0, expectedCreatedJobs: 2},
+		{name: "custom", strategy: "custom", runningJobPercentage: "0.5", expectedPodLists: 0, expectedCreatedJobs: 3},
+		{name: "custom with fallback to default", strategy: "custom", runningJobPercentage: "invalid", expectedPodLists: 0, expectedCreatedJobs: 2},
+		// both would create 4 Jobs if the pending Jobs weren't taken into account
+		{name: "accurate", strategy: "accurate", expectedPodLists: 1, expectedCreatedJobs: 3},
+		{name: "eager", strategy: "eager", expectedPodLists: 1, expectedCreatedJobs: 2},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			scaleExecutor, podLists := getScaleExecutorCountingPodLists(nil, objs...)
+			scaledJob := getMockScaledJobWithStrategy("test", tt.strategy, 1, tt.runningJobPercentage)
+			scaledJob.Namespace = "test"
+			scaledJob.Spec.JobTargetRef = &batchv1.JobSpec{}
+			maxReplicaCount := int32(7)
+			scaledJob.Spec.MaxReplicaCount = &maxReplicaCount
+
+			result := scaleExecutor.RequestJobScale(ctx, scaledJob, true, false, 5, 5, ScaleExecutorOptions{})
+
+			assert.NoError(t, result.Error)
+			assert.Equal(t, tt.expectedPodLists, *podLists)
+			jobs := &batchv1.JobList{}
+			assert.NoError(t, scaleExecutor.client.List(ctx, jobs))
+			assert.Len(t, jobs.Items, 3+tt.expectedCreatedJobs)
+		})
+	}
+}
+
 func TestCreateJobs(t *testing.T) {
 	ctx := context.Background()
 	logger := logf.Log.WithName("CreateJobsTest")
@@ -589,6 +738,8 @@ func TestGenerateJobs(t *testing.T) {
 	for _, j := range jobs {
 		assert.Equal(t, expectedAnnotations, j.Annotations)
 		assert.Equal(t, expectedLabels, j.Labels)
+		// getPendingJobCount finds the Pods by this label
+		assert.Equal(t, "test", j.Spec.Template.Labels["scaledjob.keda.sh/name"])
 		assert.Equal(t, v1.RestartPolicyOnFailure, j.Spec.Template.Spec.RestartPolicy)
 	}
 }
@@ -852,4 +1003,49 @@ func getPodCondition(podConditionType v1.PodConditionType) v1.PodCondition {
 		Type:   podConditionType,
 		Status: v1.ConditionTrue,
 	}
+}
+
+// getJobOfScaledJob returns a Job of the ScaledJob test/test, it is unfinished unless conditions say otherwise
+func getJobOfScaledJob(name string, conditions ...batchv1.JobCondition) *batchv1.Job {
+	return &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: "test",
+			Labels:    map[string]string{"scaledjob.keda.sh/name": "test"},
+		},
+		Status: batchv1.JobStatus{Conditions: conditions},
+	}
+}
+
+// getPodOfJob returns a Pod with the labels that Kubernetes and generateJobs give to the Pods of a Job
+func getPodOfJob(jobName, podSuffix string, status v1.PodStatus) *v1.Pod {
+	return &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      jobName + "-" + podSuffix,
+			Namespace: "test",
+			Labels:    map[string]string{"job-name": jobName, "scaledjob.keda.sh/name": "test"},
+		},
+		Status: status,
+	}
+}
+
+// getScaleExecutorCountingPodLists returns a scaleExecutor whose client holds objs, and the number of times it has listed Pods.
+// If podListErr is set, listing Pods fails.
+func getScaleExecutorCountingPodLists(podListErr error, objs ...runtimeclient.Object) (*scaleExecutor, *int) {
+	podLists := 0
+	scaleExecutor := getMockScaleExecutor(nil)
+	scaleExecutor.recorder = events.NewFakeRecorder(10)
+	// unlike the mock client, the fake client applies the namespace and label selector of a List
+	scaleExecutor.client = fake.NewClientBuilder().WithObjects(objs...).WithInterceptorFuncs(interceptor.Funcs{
+		List: func(ctx context.Context, client runtimeclient.WithWatch, list runtimeclient.ObjectList, opts ...runtimeclient.ListOption) error {
+			if _, ok := list.(*v1.PodList); ok {
+				podLists++
+				if podListErr != nil {
+					return podListErr
+				}
+			}
+			return client.List(ctx, list, opts...)
+		},
+	}).Build()
+	return scaleExecutor, &podLists
 }
