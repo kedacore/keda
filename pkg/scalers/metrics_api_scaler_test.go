@@ -157,6 +157,7 @@ func TestMetricsAPIGetMetricSpecForScaling(t *testing.T) {
 func TestGetValueFromResponse(t *testing.T) {
 	inputJSON := []byte(`{"components":[{"id": "82328e93e", "tasks": 32, "str": "64", "k":"1k","wrong":"NaN"}],"count":2.43}`)
 	inputYAML := []byte(`{components: [{id: 82328e93e, tasks: 32, str: '64', k: 1k, wrong: NaN}], count: 2.43}`)
+	inputXML := []byte(`<response><queue>5</queue><components><component><tasks>32</tasks><str>64</str><k>1k</k><wrong>NaN</wrong></component><component><tasks>33</tasks><str>65</str></component></components><count>2.43</count></response>`)
 	inputPrometheus := []byte(`# HELP backend_queue_size Total number of items
 	# TYPE backend_queue_size counter
 	backend_queue_size{queueName="zero"} 0
@@ -186,6 +187,14 @@ func TestGetValueFromResponse(t *testing.T) {
 		{name: "string", input: inputYAML, key: "components.0.str", format: YAMLFormat, expectVal: 64},
 		{name: "{}.[].{}", input: inputYAML, key: "components.0.tasks", format: YAMLFormat, expectVal: 32},
 		{name: "invalid data", input: inputYAML, key: "components.0.wrong", format: YAMLFormat, expectErr: true},
+
+		{name: "integer", input: inputXML, key: "count", format: XMLFormat, expectVal: 2.43},
+		{name: "root-qualified integer", input: inputXML, key: "response.count", format: XMLFormat, expectVal: 2.43},
+		{name: "string", input: inputXML, key: "components.component.0.str", format: XMLFormat, expectVal: 64},
+		{name: "{}.[].{}", input: inputXML, key: "components.component.0.tasks", format: XMLFormat, expectVal: 32},
+		{name: "quantity", input: inputXML, key: "components.component.0.k", format: XMLFormat, expectVal: 1000},
+		{name: "invalid data", input: inputXML, key: "components.component.0.wrong", format: XMLFormat, expectErr: true},
+		{name: "malformed xml", input: []byte(`<response><queue>5</response>`), key: "queue", format: XMLFormat, expectErr: true},
 
 		{name: "no labels", input: inputPrometheus, key: "random_metric", format: PrometheusFormat, expectVal: 10},
 		{name: "one label", input: inputPrometheus, key: "backend_queue_size{queueName=\"one\"}", format: PrometheusFormat, expectVal: 1},

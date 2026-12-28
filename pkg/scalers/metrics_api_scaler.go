@@ -1,6 +1,7 @@
 package scalers
 
 import (
+	"bytes"
 	"context"
 	"encoding/xml"
 	"errors"
@@ -272,10 +273,11 @@ func getValueFromJSONResponse(body []byte, valueLocation string) (float64, error
 	return r.Num, nil
 }
 
-// getValueFromXMLResponse uses provided valueLocation to access the numeric value in provided body
+// getValueFromXMLResponse uses provided valueLocation to access the numeric value in provided body.
+// encoding/xml cannot unmarshal a document into a map, so the body is decoded
+// with a minimal token parser into the map shape GetValueByPath expects.
 func getValueFromXMLResponse(body []byte, valueLocation string) (float64, error) {
-	var xmlMap map[string]any
-	err := xml.Unmarshal(body, &xmlMap)
+	xmlMap, err := xmlResponseToMap(body)
 	if err != nil {
 		return 0, err
 	}
@@ -301,6 +303,85 @@ func getValueFromXMLResponse(body []byte, valueLocation string) (float64, error)
 	default:
 		return 0, fmt.Errorf(valueLocationWrongErrorMsg, valueLocation, fmt.Sprintf("%T", v))
 	}
+}
+
+// xmlResponseToMap decodes an XML document into a map[string]any mirroring the
+// shape of a JSON object: child elements become keys of their parent element,
+// repeated sibling elements become a []any in document order, and an element
+// without children becomes its trimmed text content. Element attributes are
+// ignored. The document root is dual-mapped: its children are merged into the
+// top-level map (so a valueLocation of "queue" resolves against
+// <root><queue>5</queue></root>) and the root element itself is also present
+// under its name when that name is not already a child key (so "root.queue"
+// resolves too).
+func xmlResponseToMap(body []byte) (map[string]any, error) {
+	dec := xml.NewDecoder(bytes.NewReader(body))
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		start, ok := tok.(xml.StartElement)
+		if !ok {
+			continue
+		}
+		content, err := parseXMLContent(dec, start)
+		if err != nil {
+			return nil, err
+		}
+		children, ok := content.(map[string]any)
+		if !ok {
+			return map[string]any{start.Name.Local: content}, nil
+		}
+		result := make(map[string]any, len(children)+1)
+		for k, v := range children {
+			result[k] = v
+		}
+		if _, exists := result[start.Name.Local]; !exists {
+			result[start.Name.Local] = children
+		}
+		return result, nil
+	}
+}
+
+// parseXMLContent reads tokens up to the end of start element, which the
+// caller has just consumed, and returns its content.
+func parseXMLContent(dec *xml.Decoder, start xml.StartElement) (any, error) {
+	children := make(map[string]any)
+	var text strings.Builder
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			child, err := parseXMLContent(dec, t)
+			if err != nil {
+				return nil, err
+			}
+			addXMLChild(children, t.Name.Local, child)
+		case xml.CharData:
+			text.Write([]byte(t))
+		case xml.EndElement:
+			if len(children) > 0 {
+				return children, nil
+			}
+			return strings.TrimSpace(text.String()), nil
+		}
+	}
+}
+
+func addXMLChild(children map[string]any, name string, value any) {
+	if existing, ok := children[name]; ok {
+		if list, ok := existing.([]any); ok {
+			children[name] = append(list, value)
+		} else {
+			children[name] = []any{existing, value}
+		}
+		return
+	}
+	children[name] = value
 }
 
 // getValueFromYAMLResponse uses provided valueLocation to access the numeric value in provided body
