@@ -42,7 +42,10 @@ var (
 // SetCACertDirs sets location(s) containing CA certificates which should be trusted for
 // all future calls to CreateTLSClientConfig
 func SetCACertDirs(caCertDirs []string) {
-	customCAPaths = caCertDirs
+	rootCAsLock.Lock()
+	defer rootCAsLock.Unlock()
+
+	customCAPaths = append([]string(nil), caCertDirs...)
 	rootCAs = nil // force a reload on the next call to getRootCAs()
 }
 

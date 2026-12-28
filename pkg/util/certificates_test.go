@@ -26,6 +26,7 @@ import (
 	"math/big"
 	"os"
 	"path"
+	"sync"
 	"testing"
 	"time"
 
@@ -133,4 +134,27 @@ func generateCA(t *testing.T, cn, dir string) {
 		Bytes: caBytes,
 	})
 	require.NoErrorf(t, err, "error opening custom CA file - %s", err)
+}
+
+func TestSetCACertDirs_Concurrent(t *testing.T) {
+	dir := t.TempDir()
+	t.Cleanup(func() {
+		SetCACertDirs([]string{defaultCustomCAPath})
+	})
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for range 100 {
+			SetCACertDirs([]string{dir})
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 100 {
+			_ = CreateTLSClientConfig(false)
+		}
+	}()
+	wg.Wait()
 }
