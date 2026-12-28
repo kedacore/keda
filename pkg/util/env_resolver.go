@@ -20,9 +20,9 @@ import (
 	"fmt"
 	"os"
 	"strconv"
-	"sync/atomic"
 	"time"
 
+	"go.uber.org/atomic"
 	"k8s.io/utils/ptr"
 )
 
