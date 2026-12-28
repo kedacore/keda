@@ -254,6 +254,30 @@ func TestNewTLSConfig_WithPassword(t *testing.T) {
 	}
 }
 
+func TestDecryptClientKey_InvalidPEMKey(t *testing.T) {
+	testCases := []struct {
+		name string
+		key  string
+	}{
+		{name: "non-PEM key", key: "not-a-valid-pem-key"},
+		{name: "empty key", key: ""},
+		{name: "truncated PEM block", key: "-----BEGIN PRIVATE KEY-----\nabc"},
+	}
+	for _, test := range testCases {
+		t.Run(test.name, func(t *testing.T) {
+			if _, err := decryptClientKey(test.key, "secret-password"); err == nil {
+				t.Errorf("Expected error for invalid PEM key, got nil")
+			}
+		})
+	}
+}
+
+func TestNewTLSConfigWithPassword_InvalidPEMKey(t *testing.T) {
+	if _, err := NewTLSConfigWithPassword("dummy-cert", "not-a-valid-pem-key", "secret-password", "", false); err == nil {
+		t.Errorf("expected an error for invalid PEM client key, got nil")
+	}
+}
+
 func TestNewTLSConfig_ConcurrentCACertAppend(t *testing.T) {
 	const goroutines = 50
 

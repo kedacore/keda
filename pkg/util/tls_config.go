@@ -173,6 +173,9 @@ func ParseTLSVersion(version string, defaultVersion uint16) (uint16, error) {
 
 func decryptClientKey(clientKey, clientKeyPassword string) ([]byte, error) {
 	block, _ := pem.Decode([]byte(clientKey))
+	if block == nil {
+		return nil, fmt.Errorf("no PEM block found in client key")
+	}
 
 	key, err := pkcs8.ParsePKCS8PrivateKey(block.Bytes, []byte(clientKeyPassword))
 	if err != nil {
