@@ -2,6 +2,7 @@ package scalers
 
 import (
 	"context"
+	"errors"
 	"strconv"
 	"testing"
 
@@ -2076,6 +2077,98 @@ func TestActivityCount(t *testing.T) {
 
 		assert.Equal(t, isActive, true, "redis scaler should be active when lag is greater than activation")
 	})
+}
+
+// fakeRedisStreamsClient answers the commands that the lag count function
+// sends. Any other command panics on the nil embedded interface.
+type fakeRedisStreamsClient struct {
+	redis.Cmdable
+	groups    []redis.XInfoGroup
+	groupsErr error
+	streamLen int64
+	xLenCalls int
+}
+
+func (f *fakeRedisStreamsClient) Info(context.Context, ...string) *redis.StringCmd {
+	return redis.NewStringResult("# Server\r\nredis_version:7.0.15\r\n", nil)
+}
+
+func (f *fakeRedisStreamsClient) XInfoGroups(ctx context.Context, key string) *redis.XInfoGroupsCmd {
+	cmd := redis.NewXInfoGroupsCmd(ctx, key)
+	if f.groupsErr != nil {
+		cmd.SetErr(f.groupsErr)
+		return cmd
+	}
+	cmd.SetVal(f.groups)
+	return cmd
+}
+
+func (f *fakeRedisStreamsClient) XLen(context.Context, string) *redis.IntCmd {
+	f.xLenCalls++
+	return redis.NewIntResult(f.streamLen, nil)
+}
+
+func TestRedisStreamsLagCount(t *testing.T) {
+	errNoPerm := errors.New("NOPERM this user has no permissions to run the 'xinfo|groups' command")
+	testCases := []struct {
+		name          string
+		client        *fakeRedisStreamsClient
+		wantCount     int64
+		wantErr       error
+		wantXLenCalls int
+	}{
+		{
+			name: "consumer group is registered",
+			client: &fakeRedisStreamsClient{
+				groups:    []redis.XInfoGroup{{Name: "other-group", Lag: 9}, {Name: "my-group", Lag: 3}},
+				streamLen: 100,
+			},
+			wantCount: 3,
+		},
+		{
+			name: "consumer group is not registered yet",
+			client: &fakeRedisStreamsClient{
+				groups:    []redis.XInfoGroup{{Name: "other-group", Lag: 9}},
+				streamLen: 100,
+			},
+			wantCount:     100,
+			wantXLenCalls: 1,
+		},
+		{
+			name: "stream does not exist yet",
+			client: &fakeRedisStreamsClient{
+				groupsErr: errors.New("ERR no such key"),
+				streamLen: 100,
+			},
+			wantCount: 0,
+		},
+		{
+			name: "XINFO GROUPS fails",
+			client: &fakeRedisStreamsClient{
+				groupsErr: errNoPerm,
+				streamLen: 100,
+			},
+			wantCount: -1,
+			wantErr:   errNoPerm,
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			meta := &redisStreamsMetadata{
+				StreamName:        "my-stream",
+				ConsumerGroupName: "my-group",
+				scaleFactor:       lagFactor,
+			}
+			entriesCountFn, err := createEntriesCountFn(tc.client, meta)
+			assert.NoError(t, err)
+
+			count, err := entriesCountFn(context.Background())
+
+			assert.ErrorIs(t, err, tc.wantErr)
+			assert.Equal(t, tc.wantCount, count)
+			assert.Equal(t, tc.wantXLenCalls, tc.client.xLenCalls)
+		})
+	}
 }
 
 // fakeRedisStreamsLagClient answers the commands that the lag count function

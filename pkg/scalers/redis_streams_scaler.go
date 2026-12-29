@@ -240,6 +240,11 @@ func createEntriesCountFn(client redis.Cmdable, meta *redisStreamsMetadata) (ent
 			if fmt.Sprint(err) == "ERR no such key" {
 				return 0, nil
 			}
+			// Any other error means that the groups are unknown, which is not
+			// the same as the consumer group not being registered yet.
+			if err != nil {
+				return -1, err
+			}
 
 			// If the stream has been created, then we find the consumer group
 			// associated with this scaler and return its lag.
