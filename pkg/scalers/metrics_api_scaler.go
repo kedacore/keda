@@ -2,6 +2,7 @@ package scalers
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -578,9 +579,9 @@ func sanitizeURL(rawURL string) string {
 }
 
 // sanitizedRequestError reports a failed request using only the sanitized URL.
-// The underlying error is not rendered because it can contain URLs from redirect
-// or proxy errors, and those can carry credentials. Unwrap keeps the original
-// error available for errors.Is and errors.As.
+// It is used when the underlying cause is not known to be safe to render, such
+// as redirect or proxy errors that can carry credentials. Unwrap keeps the
+// original error available for errors.Is and errors.As.
 type sanitizedRequestError struct {
 	op    string
 	url   string
@@ -588,35 +589,46 @@ type sanitizedRequestError struct {
 }
 
 func (e *sanitizedRequestError) Error() string {
-	reason := "request failed"
-	switch {
-	case errors.Is(e.cause, context.DeadlineExceeded):
-		reason = "context deadline exceeded"
-	case errors.Is(e.cause, context.Canceled):
-		reason = "context canceled"
-	}
 	if e.url == "" {
-		return fmt.Sprintf("%s: %s", e.op, reason)
+		return fmt.Sprintf("%s: request failed", e.op)
 	}
-	return fmt.Sprintf("%s %q: %s", e.op, e.url, reason)
+	return fmt.Sprintf("%s %q: request failed", e.op, e.url)
 }
 
 func (e *sanitizedRequestError) Unwrap() error {
 	return e.cause
 }
 
-// sanitizeRequestError wraps a *url.Error from http.Client.Do so its message
-// contains no query string or userinfo from the request URL. The scaler can add
-// credentials to the query string (apiKey with method=query), and these errors
-// end up in logs and Events.
+// isSafeErrorCause reports whether err is a cause whose message is known not to
+// contain request credentials and is useful to expose.
+func isSafeErrorCause(err error) bool {
+	var opErr *net.OpError
+	var certErr *tls.CertificateVerificationError
+	return errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, context.Canceled) ||
+		errors.As(err, &certErr) ||
+		errors.As(err, &opErr)
+}
+
+// sanitizeRequestError removes the query string, userinfo, and fragment from
+// the URL carried by a *url.Error. The scaler can add credentials to the query
+// string (apiKey with method=query), and these errors end up in logs and Events.
+// The original error is returned when its cause is safe to render, keeping the
+// *url.Error type and useful dial, DNS, and TLS details.
 func sanitizeRequestError(err error) error {
 	var urlErr *neturl.Error
 	if !errors.As(err, &urlErr) {
 		return err
 	}
+
+	urlErr.URL = sanitizeURL(urlErr.URL)
+	if isSafeErrorCause(urlErr.Err) {
+		return err
+	}
+
 	return &sanitizedRequestError{
 		op:    urlErr.Op,
-		url:   sanitizeURL(urlErr.URL),
+		url:   urlErr.URL,
 		cause: urlErr,
 	}
 }

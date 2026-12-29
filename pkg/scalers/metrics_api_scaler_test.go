@@ -2,10 +2,12 @@ package scalers
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -577,7 +579,7 @@ func TestSanitizeRequestError(t *testing.T) {
 			URL: "http://metrics.example.com:8080/metrics?api_key=SUPER_SECRET_KEY",
 			Err: fmt.Errorf("request: %w", context.DeadlineExceeded),
 		})
-		assert.EqualError(t, sanitized, `Get "http://metrics.example.com:8080/metrics": context deadline exceeded`)
+		assert.EqualError(t, sanitized, `Get "http://metrics.example.com:8080/metrics": request: context deadline exceeded`)
 		assert.ErrorIs(t, sanitized, context.DeadlineExceeded)
 
 		sanitized = sanitizeRequestError(&url.Error{
@@ -589,6 +591,41 @@ func TestSanitizeRequestError(t *testing.T) {
 		assert.ErrorIs(t, sanitized, context.Canceled)
 	})
 
+	t.Run("keeps safe network and TLS causes", func(t *testing.T) {
+		tests := []struct {
+			name string
+			err  error
+			want string
+		}{
+			{
+				name: "connection refused",
+				err:  &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connect: connection refused")},
+				want: `Get "http://metrics.example.com:8080/metrics": dial tcp: connect: connection refused`,
+			},
+			{
+				name: "dns",
+				err:  &net.OpError{Op: "dial", Net: "tcp", Err: &net.DNSError{Err: "no such host", Name: "metrics.example.com"}},
+				want: `Get "http://metrics.example.com:8080/metrics": dial tcp: lookup metrics.example.com: no such host`,
+			},
+			{
+				name: "tls",
+				err:  &tls.CertificateVerificationError{Err: fmt.Errorf("x509: certificate signed by unknown authority")},
+				want: `Get "http://metrics.example.com:8080/metrics": tls: failed to verify certificate: x509: certificate signed by unknown authority`,
+			},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				original := &url.Error{Op: "Get", URL: "http://metrics.example.com:8080/metrics?api_key=SUPER_SECRET_KEY", Err: tt.err}
+				sanitized := sanitizeRequestError(original)
+				assert.EqualError(t, sanitized, tt.want)
+				assert.NotContains(t, sanitized.Error(), "SUPER_SECRET_KEY")
+				var urlErr *url.Error
+				assert.ErrorAs(t, sanitized, &urlErr)
+				assert.Equal(t, "http://metrics.example.com:8080/metrics", urlErr.URL)
+			})
+		}
+	})
+
 	t.Run("passes through non-url errors", func(t *testing.T) {
 		assert.Equal(t, cause, sanitizeRequestError(cause))
 	})
@@ -596,7 +633,7 @@ func TestSanitizeRequestError(t *testing.T) {
 
 func TestMetricsAPIErrorDoesNotLeakAPIKey(t *testing.T) {
 	const secret = "SUPER_SECRET_KEY"
-	transportCause := errors.New("dial tcp 10.0.0.1:9999: connect: connection refused")
+	transportCause := &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connect: connection refused")}
 
 	newScaler := func(t *testing.T, metadata, authParams map[string]string) *metricsAPIScaler {
 		t.Helper()
@@ -679,7 +716,7 @@ func TestMetricsAPIErrorDoesNotLeakAPIKey(t *testing.T) {
 			assert.NotContains(t, err.Error(), secret)
 			assert.NotContains(t, err.Error(), tt.paramName+"=")
 			assert.NotContains(t, err.Error(), "family=")
-			assert.Contains(t, err.Error(), fmt.Sprintf("Get %q: request failed", tt.wantURL))
+			assert.Contains(t, err.Error(), fmt.Sprintf("Get %q: dial tcp: connect: connection refused", tt.wantURL))
 			assert.ErrorIs(t, err, transportCause)
 		})
 	}
@@ -736,7 +773,7 @@ func TestMetricsAPIRequestConstructionErrorDoesNotLeakCredentials(t *testing.T) 
 	}
 	var urlErr *url.Error
 	require.ErrorAs(t, err, &urlErr)
-	assert.Equal(t, rawURL, urlErr.URL)
+	assert.Empty(t, urlErr.URL)
 }
 
 func TestGetEndpointsUrlsFromServiceURLMalformedURLRedactsLog(t *testing.T) {
@@ -754,7 +791,7 @@ func TestGetEndpointsUrlsFromServiceURLMalformedURLRedactsLog(t *testing.T) {
 	assert.EqualError(t, err, "parse: request failed")
 	var urlErr *url.Error
 	require.ErrorAs(t, err, &urlErr)
-	assert.Equal(t, rawURL, urlErr.URL)
+	assert.Empty(t, urlErr.URL)
 
 	joined := strings.Join(logs, "\n")
 	assert.NotEmpty(t, joined)
