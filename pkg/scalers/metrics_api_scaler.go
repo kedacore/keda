@@ -674,15 +674,18 @@ func getMetricAPIServerRequest(ctx context.Context, meta *metricsAPIScalerMetada
 	}
 	// Handle API Key as query parameter if needed
 	if meta.MetricsAPIAuth != nil && meta.MetricsAPIAuth.EnabledAPIKeyAuth() && meta.MetricsAPIAuth.Method == methodValueQuery {
-		url, _ := neturl.Parse(*url)
-		queryString := url.Query()
+		parsedURL, err := neturl.Parse(*url)
+		if err != nil {
+			return nil, err
+		}
+		queryString := parsedURL.Query()
 		if meta.MetricsAPIAuth.KeyParamName == "" {
 			queryString.Set("api_key", meta.MetricsAPIAuth.APIKey)
 		} else {
 			queryString.Set(meta.MetricsAPIAuth.KeyParamName, meta.MetricsAPIAuth.APIKey)
 		}
-		url.RawQuery = queryString.Encode()
-		requestURL = url.String()
+		parsedURL.RawQuery = queryString.Encode()
+		requestURL = parsedURL.String()
 	} else {
 		requestURL = *url
 	}

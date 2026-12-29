@@ -722,6 +722,34 @@ func TestMetricsAPIErrorDoesNotLeakAPIKey(t *testing.T) {
 	}
 }
 
+func TestMetricsAPIRequestConstructionErrorWithQueryAuthDoesNotPanicOrLeakCredentials(t *testing.T) {
+	const secret = "SUPER_SECRET_KEY"
+	const rawURL = "http://user:password@metrics.example.com:bad/metrics?api_key=" + secret
+
+	scaler, err := NewMetricsAPIScaler(&scalersconfig.ScalerConfig{
+		ResolvedEnv: map[string]string{},
+		TriggerMetadata: map[string]string{
+			"url":           rawURL,
+			"valueLocation": "value",
+			"targetValue":   "1",
+			"authMode":      "apiKey",
+		},
+		AuthParams:        map[string]string{"apiKey": secret, "method": "query"},
+		GlobalHTTPTimeout: time.Second,
+	}, nil)
+	require.NoError(t, err)
+
+	_, _, err = scaler.GetMetricsAndActivity(t.Context(), "metric")
+	require.Error(t, err)
+	assert.EqualError(t, err, "error requesting metrics endpoint: parse: request failed")
+	for _, part := range []string{"user", "password", secret, "api_key"} {
+		assert.NotContains(t, err.Error(), part)
+	}
+	var urlErr *url.Error
+	require.ErrorAs(t, err, &urlErr)
+	assert.Empty(t, urlErr.URL)
+}
+
 func TestMetricsAPIMalformedRedirectDoesNotLeakAPIKey(t *testing.T) {
 	const secret = "SUPER_SECRET_KEY"
 
