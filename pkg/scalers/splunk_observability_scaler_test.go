@@ -231,9 +231,25 @@ func TestSplunkObservabilityGetQueryResultReturnsOnParentContextCancel(t *testin
 	}
 }
 
+// newConnectedSplunkO11yScaler returns a scaler whose client has authenticated. The
+// client's connect loop takes the client lock before dialing, so a test that locks the
+// client any earlier can keep it from connecting. Execute then returns on its ctx
+// instead of blocking on the lock.
+func newConnectedSplunkO11yScaler(t *testing.T) *splunkObservabilityScaler {
+	t.Helper()
+	scaler, backend := newSplunkO11yLifecycleScaler(t, 3600, splunkO11yLifecycleConfig{})
+	select {
+	case <-backend.connected:
+	case <-time.After(5 * time.Second):
+		t.Fatal("SignalFlow client did not authenticate")
+	}
+	return scaler
+}
+
 // startStuckSplunkO11yQuery holds the SignalFlow client lock so Execute blocks inside
 // the client, and returns once getQueryResult has given up waiting on it. The query
 // stays in flight, keeping Close's teardown pending, until unlock is called.
+// The client must already be connected; see newConnectedSplunkO11yScaler.
 func startStuckSplunkO11yQuery(t *testing.T, scaler *splunkObservabilityScaler) (unlock func()) {
 	t.Helper()
 
@@ -291,8 +307,7 @@ func splunkO11yClientClosed(client *signalflow.Client) (closed bool) {
 // neither getQueryResult nor Close may block past their own bounds, and the client
 // must still be closed once the stuck query is released.
 func TestSplunkObservabilityStuckExecuteDoesNotHang(t *testing.T) {
-	scaler, stop := newFakeSplunkO11yScaler(t, 3600)
-	defer stop()
+	scaler := newConnectedSplunkO11yScaler(t)
 	client := scaler.apiClient
 	unlock := startStuckSplunkO11yQuery(t, scaler)
 	defer unlock()
@@ -320,8 +335,7 @@ func TestSplunkObservabilityStuckExecuteDoesNotHang(t *testing.T) {
 // must still give up after executeTimeout, and the query must stay in flight until
 // Execute returns so Close does not tear the client down under it.
 func TestSplunkObservabilityStuckExecuteTimesOutWithoutDeadline(t *testing.T) {
-	scaler, stop := newFakeSplunkO11yScaler(t, 3600)
-	defer stop()
+	scaler := newConnectedSplunkO11yScaler(t)
 	const executeTimeout = 200 * time.Millisecond
 	scaler.executeTimeout = executeTimeout
 
@@ -369,8 +383,7 @@ func TestSplunkObservabilityStuckExecuteTimesOutWithoutDeadline(t *testing.T) {
 // A Close that times out must not publish completion while teardown is pending, and a
 // repeated Close must wait on that same teardown instead of returning as if it were done.
 func TestSplunkObservabilityCloseTimeoutDoesNotReportCompletionEarly(t *testing.T) {
-	scaler, stop := newFakeSplunkO11yScaler(t, 3600)
-	defer stop()
+	scaler := newConnectedSplunkO11yScaler(t)
 	client := scaler.apiClient
 	unlock := startStuckSplunkO11yQuery(t, scaler)
 	defer unlock()
@@ -411,8 +424,7 @@ func TestSplunkObservabilityCloseTimeoutDoesNotReportCompletionEarly(t *testing.
 
 // Every concurrent Close caller must return only after the client is torn down.
 func TestSplunkObservabilityConcurrentCloseWaitsForTeardown(t *testing.T) {
-	scaler, stop := newFakeSplunkO11yScaler(t, 3600)
-	defer stop()
+	scaler := newConnectedSplunkO11yScaler(t)
 	client := scaler.apiClient
 	unlock := startStuckSplunkO11yQuery(t, scaler)
 	defer unlock()
