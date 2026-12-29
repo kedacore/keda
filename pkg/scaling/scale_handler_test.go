@@ -38,6 +38,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/metrics/pkg/apis/external_metrics"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
 
@@ -1941,7 +1942,7 @@ func TestGetScaledJobMetrics_CacheClosedIsBenign(t *testing.T) {
 	}
 }
 
-func TestGetScaledObjectState_CacheClosedIsBenign(t *testing.T) {
+func TestGetScaledObjectState_CacheClosedSkipsScaleDecision(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	mockClient := mock_client.NewMockClient(ctrl)
 	mockExecutor := mock_executor.NewMockScaleExecutor(ctrl)
@@ -1968,6 +1969,12 @@ func TestGetScaledObjectState_CacheClosedIsBenign(t *testing.T) {
 
 	key := scaledObject.GenerateIdentifier()
 	caches := map[string]*cache.ScalersCache{key: scalerCache}
+	metricsCache := metricscache.NewMetricsCache()
+	cachedRecord := metricscache.MetricsRecord{
+		IsMetricActive: true,
+		Metric:         []external_metrics.ExternalMetricValue{scalers.GenerateMetricInMili("cached-metric", float64(10))},
+	}
+	metricsCache.StoreRecord(key, "cached-metric", cachedRecord)
 
 	sh := scaleHandler{
 		client:                   mockClient,
@@ -1977,20 +1984,266 @@ func TestGetScaledObjectState_CacheClosedIsBenign(t *testing.T) {
 		recorder:                 recorder,
 		scalerCaches:             caches,
 		scalerCachesLock:         &sync.RWMutex{},
+		scaledObjectsMetricCache: metricsCache,
+		rawMetricsSubscriptions:  map[string]*RawMetricSubscriptions{},
+		metricToSubscriptions:    map[metricMeta][]*RawMetricSubscriptions{},
+		subsLock:                 &sync.RWMutex{},
+	}
+
+	isActive, isError, records, activeTriggers, isFallbackActive, err := sh.getScaledObjectState(context.Background(), &scaledObject)
+	assert.ErrorIs(t, err, cache.ErrCacheClosed)
+	assert.False(t, isActive)
+	assert.True(t, isError)
+	assert.Empty(t, records)
+	assert.Empty(t, activeTriggers)
+	assert.False(t, isFallbackActive)
+
+	sh.scalerCachesLock.RLock()
+	_, stillPresent := sh.scalerCaches[key]
+	sh.scalerCachesLock.RUnlock()
+	assert.True(t, stillPresent, "ClearScalersCache should not have run")
+
+	// The mock executor has no RequestScale expectation: checkScalers must
+	// discard this invalid observation before it can request any scale change.
+	mockClient.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
+	sh.checkScalers(context.Background(), &scaledObject, &sync.RWMutex{})
+}
+
+func TestGetScaledObjectState_ScalerErrorDuringCloseDiscardsTick(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	recorder := events.NewFakeRecorder(10)
+	metricName := "race-metric"
+	metricsSpecs := []v2.MetricSpec{createMetricSpec(10, metricName)}
+
+	release := make(chan struct{})
+	entered := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseFn := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(releaseFn)
+
+	scaler := mock_scalers.NewMockScaler(ctrl)
+	scaler.EXPECT().GetMetricSpecForScaling(gomock.Any()).Return(metricsSpecs)
+	// The scaler read blocks until the test releases it, then fails. The
+	// cache is closed while the read is in flight, so the refresh that
+	// follows the failure can only return ErrCacheClosed.
+	scaler.EXPECT().GetMetricsAndActivity(gomock.Any(), metricName).DoAndReturn(
+		func(_ context.Context, _ string) ([]external_metrics.ExternalMetricValue, bool, error) {
+			close(entered)
+			<-release
+			return nil, false, errors.New("scaler read failed")
+		},
+	)
+	scaler.EXPECT().Close(gomock.Any())
+
+	factory := func(context.Context) (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
+		return scaler, &scalersconfig.ScalerConfig{}, nil
+	}
+	scalerCache := &cache.ScalersCache{
+		Scalers:  []cache.ScalerBuilder{{Scaler: scaler, Factory: factory}},
+		Recorder: recorder,
+	}
+
+	scaledObject := kedav1alpha1.ScaledObject{
+		ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "test"},
+		Spec: kedav1alpha1.ScaledObjectSpec{
+			ScaleTargetRef: &kedav1alpha1.ScaleTarget{Name: "test"},
+		},
+	}
+	key := scaledObject.GenerateIdentifier()
+	sh := scaleHandler{
+		scaleLoopContexts:        &sync.Map{},
+		globalHTTPTimeout:        time.Duration(1000),
+		recorder:                 recorder,
+		scalerCaches:             map[string]*cache.ScalersCache{key: scalerCache},
+		scalerCachesLock:         &sync.RWMutex{},
 		scaledObjectsMetricCache: metricscache.NewMetricsCache(),
 		rawMetricsSubscriptions:  map[string]*RawMetricSubscriptions{},
 		metricToSubscriptions:    map[metricMeta][]*RawMetricSubscriptions{},
 		subsLock:                 &sync.RWMutex{},
 	}
 
-	_, isError, _, _, _, err := sh.getScaledObjectState(context.Background(), &scaledObject)
-	assert.NoError(t, err)
-	assert.False(t, isError)
+	type stateResult struct {
+		isActive bool
+		isError  bool
+		records  map[string]metricscache.MetricsRecord
+		err      error
+	}
+	stateDone := make(chan stateResult, 1)
+	go func() {
+		isActive, isError, records, _, _, err := sh.getScaledObjectState(context.Background(), &scaledObject)
+		stateDone <- stateResult{isActive: isActive, isError: isError, records: records, err: err}
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("scaler read did not start")
+	}
+
+	closeReturned := make(chan struct{})
+	go func() {
+		defer close(closeReturned)
+		scalerCache.Close(context.Background())
+	}()
+	t.Cleanup(func() {
+		releaseFn()
+		<-closeReturned
+	})
+
+	// Wait until Close has marked the cache as closed; polling with -1
+	// doesn't invoke the scaler (same approach as startInFlightCloseRace).
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		_, _, _, err := scalerCache.GetMetricsAndActivityForScaler(context.Background(), -1, "")
+		if errors.Is(err, cache.ErrCacheClosed) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("cache did not transition to closed state in time")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// The in-flight read now fails and its refresh hits the closed cache,
+	// so the whole tick is discarded as a closed-cache observation.
+	releaseFn()
+
+	result := <-stateDone
+	assert.ErrorIs(t, result.err, cache.ErrCacheClosed)
+	assert.False(t, result.isActive)
+	assert.True(t, result.isError)
+	assert.Empty(t, result.records)
 
 	sh.scalerCachesLock.RLock()
 	_, stillPresent := sh.scalerCaches[key]
 	sh.scalerCachesLock.RUnlock()
 	assert.True(t, stillPresent, "ClearScalersCache should not have run")
+
+	<-closeReturned
+}
+
+func TestGetScalerState_CacheClosedMetricReadRecordsError(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	metricName := "cache-closed-metric"
+	metricSpecs := []v2.MetricSpec{createMetricSpec(10, metricName)}
+	scalerConfig := scalersconfig.ScalerConfig{TriggerName: "cache-closed-trigger"}
+
+	refreshedScaler := mock_scalers.NewMockScaler(ctrl)
+	refreshedScaler.EXPECT().GetMetricsAndActivity(gomock.Any(), metricName).Return(nil, false, cache.ErrCacheClosed)
+	refreshedScaler.EXPECT().Close(gomock.Any())
+
+	scaler := mock_scalers.NewMockScaler(ctrl)
+	scaler.EXPECT().GetMetricSpecForScaling(gomock.Any()).Return(metricSpecs)
+	scaler.EXPECT().GetMetricsAndActivity(gomock.Any(), metricName).Return(nil, false, cache.ErrCacheClosed)
+	scaler.EXPECT().Close(gomock.Any())
+
+	factory := func(context.Context) (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
+		return refreshedScaler, &scalerConfig, nil
+	}
+	scalerCache := &cache.ScalersCache{
+		Scalers:  []cache.ScalerBuilder{{Scaler: scaler, ScalerConfig: scalerConfig, Factory: factory}},
+		Recorder: events.NewFakeRecorder(10),
+	}
+	scaledObject := kedav1alpha1.ScaledObject{
+		ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "test"},
+		Spec: kedav1alpha1.ScaledObjectSpec{
+			ScaleTargetRef: &kedav1alpha1.ScaleTarget{Name: "test"},
+		},
+	}
+
+	sh := scaleHandler{}
+	result := sh.getScalerState(context.Background(), scaler, 0, scalerConfig, scalerCache, log, &scaledObject, false)
+	scalerCache.Close(context.Background())
+
+	assert.ErrorIs(t, result.Err, cache.ErrCacheClosed)
+	assert.False(t, result.IsActive)
+	assert.Empty(t, result.Metrics)
+	assert.Empty(t, result.Records)
+}
+
+func TestGetScaledObjectState_CacheClosedNotOverwrittenByLaterHPAError(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	scaledObject := scaledObjectWithIrrelevantPolling()
+
+	closedMetric := "cache-closed-metric"
+	hpaMetric := "hpa-error-metric"
+
+	scaler := mock_scalers.NewMockScaler(ctrl)
+	scaler.EXPECT().GetMetricSpecForScaling(gomock.Any()).Return([]v2.MetricSpec{
+		createMetricSpec(10, closedMetric),
+		createMetricSpec(10, hpaMetric),
+	})
+	// The closed-cache read is retried once on the refreshed scaler.
+	scaler.EXPECT().GetMetricsAndActivity(gomock.Any(), closedMetric).Return(nil, false, cache.ErrCacheClosed).Times(2)
+	scaler.EXPECT().Close(gomock.Any()).AnyTimes()
+
+	sh, scalerCache, mockClient := newHPAObservationsHandler(ctrl, scaledObject, scaler)
+	expectHPAScalingActive(mockClient, v1.ConditionTrue)
+	// The second spec reuses an HPA observation carrying a ScalerError.
+	// Without the early return in getScalerState, that error overwrites
+	// ErrCacheClosed and the tick is no longer discarded as closed-cache.
+	sh.scaledObjectsMetricCache.StoreRecord(scaledObject.GenerateIdentifier(), hpaMetric, metricscache.MetricsRecord{
+		IsMetricActive: false,
+		ScalerError:    errors.New("hpa scaler error"),
+	})
+
+	isActive, isError, records, activeTriggers, isFallbackActive, err := sh.getScaledObjectState(t.Context(), scaledObject)
+
+	scalerCache.Close(t.Context())
+
+	assert.ErrorIs(t, err, cache.ErrCacheClosed)
+	assert.False(t, isActive)
+	assert.True(t, isError)
+	assert.Empty(t, records)
+	assert.Empty(t, activeTriggers)
+	assert.False(t, isFallbackActive)
+
+	sh.scalerCachesLock.RLock()
+	_, stillPresent := sh.scalerCaches[scaledObject.GenerateIdentifier()]
+	sh.scalerCachesLock.RUnlock()
+	assert.True(t, stillPresent, "ClearScalersCache should not have run")
+}
+
+func TestGetScaledObjectState_EmptyScalerSnapshotIsError(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	recorder := events.NewFakeRecorder(10)
+	scaledObject := kedav1alpha1.ScaledObject{
+		ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "test"},
+		Spec: kedav1alpha1.ScaledObjectSpec{
+			ScaleTargetRef: &kedav1alpha1.ScaleTarget{Name: "test"},
+			Triggers:       []kedav1alpha1.ScaleTriggers{{Type: "external"}},
+		},
+	}
+	scaler := mock_scalers.NewMockScaler(ctrl)
+	scaler.EXPECT().Close(gomock.Any())
+	scalerCache := &cache.ScalersCache{
+		Scalers:  []cache.ScalerBuilder{{Scaler: scaler}},
+		Recorder: recorder,
+	}
+	// GetScalers returns an empty snapshot only once the cache has been
+	// closed and its scalers cleared.
+	scalerCache.Close(context.Background())
+	sh := scaleHandler{
+		scaleLoopContexts:        &sync.Map{},
+		globalHTTPTimeout:        time.Duration(1000),
+		recorder:                 recorder,
+		scalerCaches:             map[string]*cache.ScalersCache{scaledObject.GenerateIdentifier(): scalerCache},
+		scalerCachesLock:         &sync.RWMutex{},
+		scaledObjectsMetricCache: metricscache.NewMetricsCache(),
+		rawMetricsSubscriptions:  map[string]*RawMetricSubscriptions{},
+		metricToSubscriptions:    map[metricMeta][]*RawMetricSubscriptions{},
+		subsLock:                 &sync.RWMutex{},
+	}
+
+	isActive, isError, records, activeTriggers, isFallbackActive, err := sh.getScaledObjectState(context.Background(), &scaledObject)
+
+	assert.ErrorContains(t, err, "no scalers found in scalers cache")
+	assert.ErrorIs(t, err, cache.ErrCacheClosed)
+	assert.False(t, isActive)
+	assert.True(t, isError)
+	assert.Empty(t, records)
+	assert.Empty(t, activeTriggers)
+	assert.False(t, isFallbackActive)
 }
 
 func TestHandleResult_DeltaDoesNotOverwriteConcurrentChanges(t *testing.T) {
@@ -2668,4 +2921,265 @@ func TestGetScaledObjectMetrics_StoresRecordsForTheScaleLoop(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestJitterOffsetUsesConfiguredWindow(t *testing.T) {
+	tests := []struct {
+		name            string
+		uid             types.UID
+		pollingInterval time.Duration
+		jitterMax       time.Duration
+		want            time.Duration
+	}{
+		{
+			name:            "configured maximum caps the polling interval",
+			uid:             "test-uid",
+			pollingInterval: 30 * time.Second,
+			jitterMax:       10 * time.Second,
+			want:            7*time.Second + 960300218*time.Nanosecond,
+		},
+		{
+			name:            "polling interval caps the configured maximum",
+			uid:             "test-uid",
+			pollingInterval: 5 * time.Second,
+			jitterMax:       10 * time.Second,
+			want:            2*time.Second + 960300218*time.Nanosecond,
+		},
+		{name: "zero maximum disables jitter", uid: "test-uid", pollingInterval: 30 * time.Second},
+		{name: "zero polling interval disables jitter", uid: "test-uid", jitterMax: time.Second},
+		{name: "negative maximum disables jitter", uid: "test-uid", pollingInterval: 30 * time.Second, jitterMax: -time.Second},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			assert.Equal(t, test.want, jitterOffset(test.uid, test.pollingInterval, test.jitterMax))
+		})
+	}
+}
+
+func TestJitterOffsetDistribution(t *testing.T) {
+	const (
+		count        = 10000
+		buckets      = 10
+		interval     = 30 * time.Second
+		minPerBucket = 700
+		maxPerBucket = 1300
+	)
+	counts := make([]int, buckets)
+	bucketWidth := interval / buckets
+	for i := range count {
+		uid := types.UID(fmt.Sprintf("scaledobject-uid-%d", i))
+		offset := jitterOffset(uid, interval, interval)
+		counts[int(offset/bucketWidth)]++
+	}
+	for bucket, inBucket := range counts {
+		assert.GreaterOrEqual(t, inBucket, minPerBucket, "bucket %d counts: %v", bucket, counts)
+		assert.LessOrEqual(t, inBucket, maxPerBucket, "bucket %d counts: %v", bucket, counts)
+	}
+}
+
+func newScaleLoopTestHandler(mockClient client.Client, jitterMax time.Duration) *scaleHandler {
+	return NewScaleHandler(mockClient, nil, nil, 0, 0, jitterMax, nil, nil).(*scaleHandler)
+}
+
+func TestStartScaleLoopDelaysFirstPollForScaledObjectsAndJobs(t *testing.T) {
+	makeScaledObject := func() kedav1alpha1.ScalableObject {
+		pollingInterval := int32(2)
+		return &kedav1alpha1.ScaledObject{
+			ObjectMeta: metav1.ObjectMeta{Name: "jitter-test", Namespace: "ns", UID: "test-uid"},
+			Spec:       kedav1alpha1.ScaledObjectSpec{PollingInterval: &pollingInterval},
+		}
+	}
+	makeScaledJob := func() kedav1alpha1.ScalableObject {
+		pollingInterval := int32(2)
+		return &kedav1alpha1.ScaledJob{
+			ObjectMeta: metav1.ObjectMeta{Name: "jitter-test", Namespace: "ns", UID: "test-uid"},
+			Spec:       kedav1alpha1.ScaledJobSpec{PollingInterval: &pollingInterval},
+		}
+	}
+
+	for _, test := range []struct {
+		name   string
+		object func() kedav1alpha1.ScalableObject
+	}{
+		{name: "ScaledObject", object: makeScaledObject},
+		{name: "ScaledJob", object: makeScaledJob},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			mockClient := mock_client.NewMockClient(ctrl)
+			firstPoll := make(chan time.Time, 1)
+			mockClient.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+				func(context.Context, client.ObjectKey, client.Object, ...client.GetOption) error {
+					firstPoll <- time.Now()
+					return errors.New("stop after first poll")
+				},
+			).Times(1)
+
+			object := test.object()
+			withTriggers, err := kedav1alpha1.AsDuckWithTriggers(object)
+			assert.NoError(t, err)
+			ctx, cancel := context.WithCancel(t.Context())
+			t.Cleanup(cancel)
+			handler := newScaleLoopTestHandler(mockClient, 250*time.Millisecond)
+			done := make(chan struct{})
+			startedAt := time.Now()
+			go func() {
+				handler.startScaleLoop(ctx, withTriggers, object, &sync.Mutex{})
+				close(done)
+			}()
+
+			var polledAt time.Time
+			select {
+			case polledAt = <-firstPoll:
+				assert.GreaterOrEqual(t, polledAt.Sub(startedAt), 150*time.Millisecond, "the initial UID-derived delay must postpone the first poll")
+			case <-time.After(time.Second):
+				cancel()
+				t.Fatal("timed out waiting for the first scale poll")
+			}
+			cancel()
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				t.Fatal("scale loop did not stop after cancellation")
+			}
+		})
+	}
+}
+
+func TestStartScaleLoopCancellationDuringInitialJitterSkipsPollAndCleansMetrics(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	mockClient := mock_client.NewMockClient(ctrl)
+	pollingInterval := int32(30)
+	scaledObject := &kedav1alpha1.ScaledObject{
+		ObjectMeta: metav1.ObjectMeta{Name: "cancel-jitter-test", Namespace: "ns", UID: "test-uid"},
+		Spec:       kedav1alpha1.ScaledObjectSpec{PollingInterval: &pollingInterval},
+	}
+	withTriggers, err := kedav1alpha1.AsDuckWithTriggers(scaledObject)
+	assert.NoError(t, err)
+	metricCache := metricscache.NewMetricsCache()
+	metricCache.StoreRecords(scaledObject.GenerateIdentifier(), map[string]metricscache.MetricsRecord{
+		"metric": {IsMetricActive: true},
+	})
+	// The initial delay for this UID is 7.96s, so the test always cancels long before it elapses.
+	handler := newScaleLoopTestHandler(mockClient, 10*time.Second)
+	handler.scaledObjectsMetricCache = metricCache
+	baseContext, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	ctx := &contextDoneObserver{Context: baseContext, doneObserved: make(chan struct{})}
+	done := make(chan struct{})
+	go func() {
+		handler.startScaleLoop(ctx, withTriggers, scaledObject, &sync.Mutex{})
+		close(done)
+	}()
+	select {
+	case <-ctx.doneObserved:
+	case <-time.After(time.Second):
+		t.Fatal("scale loop did not enter its initial delay")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("scale loop did not stop after cancellation")
+	}
+	if _, found := metricCache.ReadRecord(scaledObject.GenerateIdentifier(), "metric"); found {
+		t.Fatal("metric cache records must be cleared when cancellation interrupts the initial delay")
+	}
+}
+
+func TestStartScaleLoopSteadyStateCadenceIsUnchangedByJitter(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	mockClient := mock_client.NewMockClient(ctrl)
+	pollingInterval := int32(1)
+	scaledObject := &kedav1alpha1.ScaledObject{
+		ObjectMeta: metav1.ObjectMeta{Name: "cadence-test", Namespace: "ns", UID: "test-uid"},
+		Spec:       kedav1alpha1.ScaledObjectSpec{PollingInterval: &pollingInterval},
+	}
+	withTriggers, err := kedav1alpha1.AsDuckWithTriggers(scaledObject)
+	assert.NoError(t, err)
+	polls := make(chan time.Time, 2)
+	mockClient.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+		func(context.Context, client.ObjectKey, client.Object, ...client.GetOption) error {
+			polls <- time.Now()
+			return errors.New("stop after poll")
+		},
+	).Times(2)
+	handler := newScaleLoopTestHandler(mockClient, time.Second)
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	done := make(chan struct{})
+	go func() {
+		handler.startScaleLoop(ctx, withTriggers, scaledObject, &sync.Mutex{})
+		close(done)
+	}()
+	var firstPoll, secondPoll time.Time
+	select {
+	case firstPoll = <-polls:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the first poll")
+	}
+	select {
+	case secondPoll = <-polls:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the second poll")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("scale loop did not stop after cancellation")
+	}
+	assert.InDelta(t, float64(time.Second), float64(secondPoll.Sub(firstPoll)), float64(350*time.Millisecond), "steady-state polls should remain one polling interval apart")
+}
+
+func TestStartScaleLoopWithoutJitterPollsImmediately(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	mockClient := mock_client.NewMockClient(ctrl)
+	pollingInterval := int32(2)
+	scaledObject := &kedav1alpha1.ScaledObject{
+		ObjectMeta: metav1.ObjectMeta{Name: "no-jitter-test", Namespace: "ns", UID: "test-uid"},
+		Spec:       kedav1alpha1.ScaledObjectSpec{PollingInterval: &pollingInterval},
+	}
+	withTriggers, err := kedav1alpha1.AsDuckWithTriggers(scaledObject)
+	assert.NoError(t, err)
+	firstPoll := make(chan time.Time, 1)
+	mockClient.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+		func(context.Context, client.ObjectKey, client.Object, ...client.GetOption) error {
+			firstPoll <- time.Now()
+			return errors.New("stop after first poll")
+		},
+	).Times(1)
+	handler := newScaleLoopTestHandler(mockClient, 0)
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	done := make(chan struct{})
+	startedAt := time.Now()
+	go func() {
+		handler.startScaleLoop(ctx, withTriggers, scaledObject, &sync.Mutex{})
+		close(done)
+	}()
+	select {
+	case <-firstPoll:
+		assert.Less(t, time.Since(startedAt), time.Second, "disabled jitter must leave the first poll immediate")
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for the first scale poll")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("scale loop did not stop after cancellation")
+	}
+}
+
+type contextDoneObserver struct {
+	context.Context
+	doneObserved chan struct{}
+	once         sync.Once
+}
+
+func (ctx *contextDoneObserver) Done() <-chan struct{} {
+	ctx.once.Do(func() { close(ctx.doneObserved) })
+	return ctx.Context.Done()
 }

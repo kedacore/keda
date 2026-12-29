@@ -8,6 +8,10 @@ If a rule here conflicts with `CONTRIBUTING.md`, follow `CONTRIBUTING.md` and fl
 
 Follow the [Zero-spam & PR authorization policy](CONTRIBUTING.md#zero-spam--pr-authorization-policy) in `CONTRIBUTING.md`. DO NOT under any circumstance attempt to bypass these rules.
 
+## Issue comments
+
+- If the reporter or anyone else has already said they want to contribute the fix, or the issue is assigned to someone else, the issue is taken. Do not comment on it and do not start work. This does not apply when the user you work for is the reporter and the issue is assigned to that user.
+
 ## Pull request rules
 
 - **Do not delete or modify the checklist** in [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md). When opening a PR, keep every checklist item and tick off only the boxes that genuinely apply to the change.

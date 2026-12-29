@@ -34,11 +34,39 @@ import (
 )
 
 // ScaledJobInformer provides access to a shared informer and lister for
-// ScaledJobs.
+// ScaledJobs. Prefer using the type-safe variant (see [TypedScaledJobInformer]).
 type ScaledJobInformer interface {
 	Informer() cache.SharedIndexInformer
 	Lister() kedav1alpha1.ScaledJobLister
 }
+
+// TypedScaledJobInformer provides access to a shared informer and lister for
+// ScaledJobs, including the type-safe TypedInformer variant.
+// It is a superset of ScaledJobInformer.
+type TypedScaledJobInformer interface {
+	Informer() cache.SharedIndexInformer
+	TypedInformer() ScaledJobIndexInformer
+	Lister() kedav1alpha1.ScaledJobLister
+}
+
+// ScaledJobIndexInformer is a wrapper around the underlying [cache.SharedIndexInformer]
+// with type-safe variants of several methods.
+type ScaledJobIndexInformer cache.TypedSharedIndexInformer[*apiskedav1alpha1.ScaledJob]
+
+// ScaledJobHandlerFuncs is a specialization of [cache.TypedResourceEventHandlerFuncs] for ScaledJob.
+type ScaledJobHandlerFuncs = cache.TypedResourceEventHandlerFuncs[*apiskedav1alpha1.ScaledJob]
+
+// ScaledJobDetailedHandlerFuncs is a specialization of [cache.TypedResourceEventHandlerDetailedFuncs] for ScaledJob.
+type ScaledJobDetailedHandlerFuncs = cache.TypedResourceEventHandlerDetailedFuncs[*apiskedav1alpha1.ScaledJob]
+
+// ScaledJobFilteringHandler is a specialization of [cache.TypedFilteringResourceEventHandler] for ScaledJob.
+type ScaledJobFilteringHandler = cache.TypedFilteringResourceEventHandler[*apiskedav1alpha1.ScaledJob]
+
+// ScaledJobIndexers is a specialization of [cache.TypedIndexers] for ScaledJob.
+type ScaledJobIndexers = cache.TypedIndexers[*apiskedav1alpha1.ScaledJob]
+
+// DeletedScaledJob is a specialization of [cache.DeletedObject] for ScaledJob.
+type DeletedScaledJob = cache.DeletedObject[*apiskedav1alpha1.ScaledJob]
 
 type scaledJobInformer struct {
 	factory          internalinterfaces.SharedInformerFactory
@@ -49,25 +77,49 @@ type scaledJobInformer struct {
 // NewScaledJobInformer constructs a new informer for ScaledJob type.
 // Always prefer using an informer factory to get a shared informer instead of getting an independent
 // one. This reduces memory footprint and number of connections to the server.
+// If you really need an independent one, prefer using the type-safe variant (see [NewTypedScaledJobInformer]).
 func NewScaledJobInformer(client versioned.Interface, namespace string, resyncPeriod time.Duration, indexers cache.Indexers) cache.SharedIndexInformer {
 	return NewScaledJobInformerWithOptions(client, namespace, internalinterfaces.InformerOptions{ResyncPeriod: resyncPeriod, Indexers: indexers})
+}
+
+// NewTypedScaledJobInformer constructs a new informer for ScaledJob type.
+// Always prefer using an informer factory to get a shared informer instead of getting an independent
+// one. This reduces memory footprint and number of connections to the server.
+func NewTypedScaledJobInformer(client versioned.Interface, namespace string, resyncPeriod time.Duration, indexers ScaledJobIndexers) ScaledJobIndexInformer {
+	return NewTypedScaledJobInformerWithOptions(client, namespace, internalinterfaces.InformerOptions{ResyncPeriod: resyncPeriod, Indexers: cache.TypedIndexersToIndexers(indexers)})
 }
 
 // NewFilteredScaledJobInformer constructs a new informer for ScaledJob type.
 // Always prefer using an informer factory to get a shared informer instead of getting an independent
 // one. This reduces memory footprint and number of connections to the server.
+// If you really need an independent one, prefer using the type-safe variant (see [NewTypedFilteredScaledJobInformer]).
 func NewFilteredScaledJobInformer(client versioned.Interface, namespace string, resyncPeriod time.Duration, indexers cache.Indexers, tweakListOptions internalinterfaces.TweakListOptionsFunc) cache.SharedIndexInformer {
-	return NewScaledJobInformerWithOptions(client, namespace, internalinterfaces.InformerOptions{ResyncPeriod: resyncPeriod, Indexers: indexers, TweakListOptions: tweakListOptions})
+	return NewTypedScaledJobInformerWithOptions(client, namespace, internalinterfaces.InformerOptions{ResyncPeriod: resyncPeriod, Indexers: indexers, TweakListOptions: tweakListOptions})
+}
+
+// NewTypedFilteredScaledJobInformer constructs a new informer for ScaledJob type.
+// Always prefer using an informer factory to get a shared informer instead of getting an independent
+// one. This reduces memory footprint and number of connections to the server.
+func NewTypedFilteredScaledJobInformer(client versioned.Interface, namespace string, resyncPeriod time.Duration, indexers ScaledJobIndexers, tweakListOptions internalinterfaces.TweakListOptionsFunc) ScaledJobIndexInformer {
+	return NewTypedScaledJobInformerWithOptions(client, namespace, internalinterfaces.InformerOptions{ResyncPeriod: resyncPeriod, Indexers: cache.TypedIndexersToIndexers(indexers), TweakListOptions: tweakListOptions})
 }
 
 // NewScaledJobInformerWithOptions constructs a new informer for ScaledJob type with additional options.
 // Always prefer using an informer factory to get a shared informer instead of getting an independent
 // one. This reduces memory footprint and number of connections to the server.
+// If you really need an independent one, prefer using the type-safe variant (see [NewTypedScaledJobInformerWithOptions]).
 func NewScaledJobInformerWithOptions(client versioned.Interface, namespace string, options internalinterfaces.InformerOptions) cache.SharedIndexInformer {
+	return NewTypedScaledJobInformerWithOptions(client, namespace, options)
+}
+
+// NewTypedScaledJobInformerWithOptions constructs a new informer for ScaledJob type with additional options.
+// Always prefer using an informer factory to get a shared informer instead of getting an independent
+// one. This reduces memory footprint and number of connections to the server.
+func NewTypedScaledJobInformerWithOptions(client versioned.Interface, namespace string, options internalinterfaces.InformerOptions) ScaledJobIndexInformer {
 	gvr := schema.GroupVersionResource{Group: "keda", Version: "v1alpha1", Resource: "scaledjobs"}
 	identifier := options.InformerName.WithResource(gvr)
 	tweakListOptions := options.TweakListOptions
-	return cache.NewSharedIndexInformerWithOptions(
+	return cache.NewTypedSharedIndexInformer[*apiskedav1alpha1.ScaledJob](cache.NewSharedIndexInformerWithOptions(
 		cache.ToListWatcherWithWatchListSemantics(&cache.ListWatch{
 			ListFunc: func(opts v1.ListOptions) (runtime.Object, error) {
 				if tweakListOptions != nil {
@@ -100,17 +152,57 @@ func NewScaledJobInformerWithOptions(client versioned.Interface, namespace strin
 			Indexers:     options.Indexers,
 			Identifier:   identifier,
 		},
-	)
+	))
 }
 
 func (f *scaledJobInformer) defaultInformer(client versioned.Interface, resyncPeriod time.Duration) cache.SharedIndexInformer {
-	return NewScaledJobInformerWithOptions(client, f.namespace, internalinterfaces.InformerOptions{ResyncPeriod: resyncPeriod, Indexers: cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc}, InformerName: f.factory.InformerName(), TweakListOptions: f.tweakListOptions})
+	return NewTypedScaledJobInformerWithOptions(client, f.namespace, internalinterfaces.InformerOptions{ResyncPeriod: resyncPeriod, Indexers: cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc}, InformerName: f.factory.InformerName(), TweakListOptions: f.tweakListOptions})
 }
 
 func (f *scaledJobInformer) Informer() cache.SharedIndexInformer {
-	return f.factory.InformerFor(&apiskedav1alpha1.ScaledJob{}, f.defaultInformer)
+	return f.TypedInformer()
+}
+
+func (f *scaledJobInformer) TypedInformer() ScaledJobIndexInformer {
+	return cache.NewTypedSharedIndexInformer[*apiskedav1alpha1.ScaledJob](f.factory.InformerFor(&apiskedav1alpha1.ScaledJob{}, f.defaultInformer))
 }
 
 func (f *scaledJobInformer) Lister() kedav1alpha1.ScaledJobLister {
 	return kedav1alpha1.NewScaledJobLister(f.Informer().GetIndexer())
+}
+
+// ToTypedScaledJobInformer converts an untyped informer into a TypedScaledJobInformer.
+//
+// WARNING: this conversion is only safe if the informer handles objects of type
+// *ScaledJob. If that is not the case, calling type-safe methods of the returned
+// TypedScaledJobInformer leads to runtime panics. A safer alternative is to pass
+// around a TypedScaledJobInformer instances that was obtained from a
+// SharedInformerFactory.
+func ToTypedScaledJobInformer(informer ScaledJobInformer) TypedScaledJobInformer {
+	if informer, ok := informer.(TypedScaledJobInformer); ok {
+		return informer
+	}
+	return &scaledJobTypedInformerAdapter{informer}
+}
+
+type scaledJobTypedInformerAdapter struct {
+	ScaledJobInformer
+}
+
+func (a *scaledJobTypedInformerAdapter) TypedInformer() ScaledJobIndexInformer {
+	return cache.NewTypedSharedIndexInformer[*apiskedav1alpha1.ScaledJob](a.Informer())
+}
+
+// ToScaledJobIndexInformer converts an untyped informer into a ScaledJobIndexInformer.
+//
+// WARNING: this conversion is only safe if the informer handles objects of type
+// *ScaledJob. If that is not the case, calling type-safe methods of the returned
+// ScaledJobIndexInformer leads to runtime panics. A safer alternative is to pass
+// around a ScaledJobIndexInformer instances that was obtained from a
+// SharedInformerFactory.
+func ToScaledJobIndexInformer(informer cache.SharedIndexInformer) ScaledJobIndexInformer {
+	if informer, ok := informer.(ScaledJobIndexInformer); ok {
+		return informer
+	}
+	return cache.NewTypedSharedIndexInformer[*apiskedav1alpha1.ScaledJob](informer)
 }

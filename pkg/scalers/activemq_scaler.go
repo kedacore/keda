@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html/template"
 	"net/http"
@@ -40,6 +41,9 @@ type activeMQMetadata struct {
 	Password string `keda:"name=password, order=authParams;resolvedEnv;triggerMetadata"`
 
 	CorsHeader string `keda:"name=corsHeader, order=triggerMetadata, optional"`
+
+	// UsePost sends the Jolokia request as a POST with a JSON body, for brokers whose Jolokia configuration only allows POST
+	UsePost bool `keda:"name=usePost, order=triggerMetadata, default=false"`
 
 	RestAPITemplate           string `keda:"name=restAPITemplate,           order=triggerMetadata, optional"`
 	TargetQueueSize           int64  `keda:"name=targetQueueSize,           order=triggerMetadata, default=10"`
@@ -107,6 +111,13 @@ func activeMQProperties(path string) (url.Values, error) {
 	return url.ParseQuery(replacer.Replace(splitURL))
 }
 
+// jolokiaReadRequest is the body of a Jolokia POST read operation
+type jolokiaReadRequest struct {
+	Type      string `json:"type"`
+	MBean     string `json:"mbean"`
+	Attribute string `json:"attribute"`
+}
+
 type activeMQMonitoring struct {
 	MsgCount  int   `json:"value"`
 	Status    int   `json:"status"`
@@ -162,19 +173,88 @@ func (s *activeMQScaler) getMonitoringEndpoint() (string, error) {
 	return monitoringEndpoint, nil
 }
 
+// getJolokiaPostRequest returns the Jolokia endpoint and the body of the POST read request for the queue size.
+// The endpoint is the monitoring endpoint without its "/read/..." operation path.
+func (s *activeMQScaler) getJolokiaPostRequest() (string, []byte, error) {
+	monitoringEndpoint, err := s.getMonitoringEndpoint()
+	if err != nil {
+		return "", nil, err
+	}
+	u, err := url.Parse(monitoringEndpoint)
+	if err != nil {
+		return "", nil, fmt.Errorf("unable to parse the Jolokia read URL: %w", err)
+	}
+	basePath, readPath, found := strings.Cut(u.Path, "/read/")
+	if !found {
+		return "", nil, errors.New("usePost requires a Jolokia read URL containing /read/")
+	}
+	// The read path is "<mbean>/<attribute>", so a restAPITemplate with a custom JMX domain keeps it.
+	parts := splitJolokiaPath(readPath)
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return "", nil, errors.New("usePost requires a Jolokia read URL ending in /read/<mbean>/<attribute>")
+	}
+	mbean, attribute := parts[0], parts[1]
+
+	// The query parameters, if any, stay on the POST endpoint.
+	u.RawPath = ""
+	u.Path = basePath
+	endpoint := u.String()
+
+	body, err := json.Marshal(jolokiaReadRequest{
+		Type:      "read",
+		MBean:     mbean,
+		Attribute: attribute,
+	})
+	if err != nil {
+		return "", nil, err
+	}
+	return endpoint, body, nil
+}
+
+// splitJolokiaPath splits an already URL-decoded Jolokia GET path at its unescaped "/" separators and decodes
+// Jolokia's escapes: "!/" for "/", "!!" for "!" and "!" before any other character for that character.
+func splitJolokiaPath(path string) []string {
+	var parts []string
+	var part strings.Builder
+	for i := 0; i < len(path); i++ {
+		switch {
+		case path[i] == '!' && i+1 < len(path):
+			i++
+			part.WriteByte(path[i])
+		case path[i] == '/':
+			parts = append(parts, part.String())
+			part.Reset()
+		default:
+			part.WriteByte(path[i])
+		}
+	}
+	return append(parts, part.String())
+}
+
 func (s *activeMQScaler) getQueueMessageCount(ctx context.Context) (int64, error) {
 	var monitoringInfo *activeMQMonitoring
 	var queueMessageCount int64
 
 	client := s.httpClient
-	url, err := s.getMonitoringEndpoint()
-	if err != nil {
-		return -1, err
-	}
-
-	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
-	if err != nil {
-		return -1, err
+	var req *http.Request
+	if s.metadata.UsePost {
+		url, body, err := s.getJolokiaPostRequest()
+		if err != nil {
+			return -1, err
+		}
+		req, err = http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+		if err != nil {
+			return -1, err
+		}
+	} else {
+		url, err := s.getMonitoringEndpoint()
+		if err != nil {
+			return -1, err
+		}
+		req, err = http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			return -1, err
+		}
 	}
 
 	// Add HTTP Auth and Headers

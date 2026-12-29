@@ -52,6 +52,7 @@ type metricsAPIScalerMetadata struct {
 	ValueLocation                     string          `keda:"name=valueLocation,order=triggerMetadata"`
 	UnsafeSsl                         bool            `keda:"name=unsafeSsl,order=triggerMetadata,default=false"`
 	AggregateFromKubeServiceEndpoints bool            `keda:"name=aggregateFromKubeServiceEndpoints,order=triggerMetadata,default=false"`
+	IncludeUnreadyEndpoints           bool            `keda:"name=includeUnreadyEndpoints,order=triggerMetadata,default=false"`
 	AggregationType                   AggregationType `keda:"name=aggregationType,order=triggerMetadata,default=average,enum=average;sum;max;min"`
 	Timeout                           time.Duration   `keda:"name=timeout, order=triggerMetadata, optional"`
 	ZeroOnNoReadyEndpoints            bool            `keda:"name=zeroOnNoReadyEndpoints,order=triggerMetadata,default=false"`
@@ -65,6 +66,9 @@ type metricsAPIScalerMetadata struct {
 func (m *metricsAPIScalerMetadata) Validate() error {
 	if m.ZeroOnNoReadyEndpoints && !m.AggregateFromKubeServiceEndpoints {
 		return fmt.Errorf("zeroOnNoReadyEndpoints requires aggregateFromKubeServiceEndpoints to be true")
+	}
+	if m.IncludeUnreadyEndpoints && !m.AggregateFromKubeServiceEndpoints {
+		return fmt.Errorf("includeUnreadyEndpoints requires aggregateFromKubeServiceEndpoints to be true")
 	}
 
 	return m.MetricsAPIAuth.ValidateAllowed(
@@ -214,7 +218,6 @@ func getValueFromPrometheusResponse(body []byte, valueLocation string) (float64,
 		labels := metric.GetLabel()
 		match := true
 		for _, matcher := range matchers {
-			matcherFound := false
 			if matcher == nil {
 				continue
 			}
@@ -223,14 +226,17 @@ func getValueFromPrometheusResponse(body []byte, valueLocation string) (float64,
 			if matcher.Name == "__name__" {
 				continue
 			}
+			// As in Prometheus, a missing label has the empty value
+			value := ""
 			for _, label := range labels {
-				if *label.Name == matcher.Name &&
-					*label.Value == matcher.Value {
-					matcherFound = true
+				if label.GetName() == matcher.Name {
+					value = label.GetValue()
+					break
 				}
 			}
-			if !matcherFound {
+			if !matcher.Matches(value) {
 				match = false
+				break
 			}
 		}
 		if match {
@@ -382,9 +388,13 @@ func (s *metricsAPIScaler) getEndpointsUrlsFromServiceURL(ctx context.Context, s
 			continue
 		}
 		for _, eps := range endpointSlice.Endpoints {
-			// as suggested in https://github.com/kedacore/keda/pull/6565#discussion_r2395073047, make sure we take endpoint into account
-			// only when it's ready
-			if eps.Conditions.Ready != nil && !*eps.Conditions.Ready {
+			// Opting in includes unready endpoints, but never terminating endpoints.
+			// Otherwise, skip endpoints explicitly marked unready.
+			if s.metadata.IncludeUnreadyEndpoints {
+				if eps.Conditions.Terminating != nil && *eps.Conditions.Terminating {
+					continue
+				}
+			} else if eps.Conditions.Ready != nil && !*eps.Conditions.Ready {
 				continue
 			}
 			for _, address := range eps.Addresses {
@@ -411,7 +421,16 @@ func (s *metricsAPIScaler) getEndpointsUrlsFromServiceURL(ctx context.Context, s
 				if ip := net.ParseIP(address); ip != nil && ip.To4() == nil {
 					host = "[" + address + "]"
 				}
-				endpointUrls = append(endpointUrls, fmt.Sprintf("%s://%s%s%s", url.Scheme, host, foundPort, url.Path))
+				// keep the path and the query string of the configured url, as they are when the url is used without aggregation;
+				// userinfo and fragment are left out on purpose, so that credentials never end up in the per-endpoint urls
+				endpointURL := neturl.URL{
+					Scheme:   url.Scheme,
+					Host:     host + foundPort,
+					Path:     url.Path,
+					RawPath:  url.RawPath,
+					RawQuery: url.RawQuery,
+				}
+				endpointUrls = append(endpointUrls, endpointURL.String())
 			}
 		}
 	}
@@ -427,7 +446,7 @@ func (s *metricsAPIScaler) getMetricValue(ctx context.Context) (float64, error) 
 		}
 		if len(endpointsUrls) == 0 {
 			if s.metadata.ZeroOnNoReadyEndpoints {
-				s.logger.V(1).Info("no ready endpoints found; returning 0 because zeroOnNoReadyEndpoints is enabled")
+				s.logger.V(1).Info("no eligible endpoints found; returning 0 because zeroOnNoReadyEndpoints is enabled")
 				return 0, nil
 			}
 			return 0, fmt.Errorf("no endpoints URLs were given for the service name")

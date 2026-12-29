@@ -26,8 +26,8 @@ import (
 )
 
 const (
-	minSupportedVersion = 34
-	maxSupportedVersion = 36
+	minSupportedVersion = 35
+	maxSupportedVersion = 37
 )
 
 func PrintWelcome(logger logr.Logger, kubeVersion K8sVersion, component string) {
