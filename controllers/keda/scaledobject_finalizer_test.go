@@ -30,6 +30,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/util/retry"
 
 	kedav1alpha1 "github.com/kedacore/keda/v2/apis/keda/v1alpha1"
 	"github.com/kedacore/keda/v2/pkg/mock/mock_client"
@@ -129,6 +130,15 @@ var _ = Describe("ScaledObjectFinalizer restoring the replica count", func() {
 		Expect(finalize()).To(Succeed())
 		Expect(written).To(Equal(int32(3)))
 		Expect(scaledObject.Finalizers).To(BeEmpty())
+	})
+
+	It("keeps the finalizer when every write conflicts", func() {
+		attempts := retry.DefaultRetry.Steps
+		scaleInterface.EXPECT().Get(gomock.Any(), gomock.Any(), "my-deployment", gomock.Any()).Return(scaleObject(), nil).Times(attempts)
+		scaleInterface.EXPECT().Update(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, conflict).Times(attempts)
+
+		Expect(finalize()).To(MatchError(conflict))
+		Expect(scaledObject.Finalizers).To(ContainElement(scaledObjectFinalizer))
 	})
 
 	DescribeTable("finishes when the scaleTarget is gone",
