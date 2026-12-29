@@ -2135,7 +2135,9 @@ func TestRedisStreamsLagThatRedisCannotCompute(t *testing.T) {
 				assert.Empty(t, metrics)
 			} else {
 				assert.NoError(t, err)
-				assert.Len(t, metrics, 1)
+				if assert.Len(t, metrics, 1) {
+					assert.Equal(t, GenerateMetricInMili("my-metric", float64(tc.lag)).Value, metrics[0].Value)
+				}
 			}
 			assert.Equal(t, tc.wantActive, isActive)
 		})
