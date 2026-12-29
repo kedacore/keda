@@ -236,6 +236,8 @@ func buildScaler(ctx context.Context, client client.Client, triggerType string, 
 		return scalers.NewNATSJetStreamScaler(config)
 	case "new-relic":
 		return scalers.NewNewRelicScaler(config)
+	case "nodecode":
+		return scalers.NewNodecodeScaler(config)
 	case "nsq":
 		return scalers.NewNSQScaler(config)
 	case "opensearch":
