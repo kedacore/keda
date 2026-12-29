@@ -166,6 +166,7 @@ func TestGetValueFromResponse(t *testing.T) {
 	# HELP random_metric Random metric generate to include noise
 	# TYPE random_metric counter
 	random_metric 10`)
+	inputXML := []byte(`<root><components><item><id>82328e93e</id><tasks>32</tasks><str>64</str><k>1k</k><wrong>NaN</wrong></item></components><count>2.43</count></root>`)
 	// Ending the file without new line is intended to verify
 	// https://github.com/kedacore/keda/issues/6559
 
@@ -192,6 +193,12 @@ func TestGetValueFromResponse(t *testing.T) {
 		{name: "multiple labels not queried", input: inputPrometheus, key: "backend_queue_size{queueName=\"two\"}", format: PrometheusFormat, expectVal: 2},
 		{name: "multiple labels queried", input: inputPrometheus, key: "backend_queue_size{queueName=\"two\", instance=\"zero\"}", format: PrometheusFormat, expectVal: 20},
 		{name: "invalid data", input: inputPrometheus, key: "backend_queue_size{invalid=test}", format: PrometheusFormat, expectErr: true},
+
+		{name: "integer", input: inputXML, key: "root.count", format: XMLFormat, expectVal: 2.43},
+		{name: "string", input: inputXML, key: "root.components.item.str", format: XMLFormat, expectVal: 64},
+		{name: "{}.[].{}", input: inputXML, key: "root.components.item.tasks", format: XMLFormat, expectVal: 32},
+		{name: "invalid data", input: inputXML, key: "root.components.item.wrong", format: XMLFormat, expectErr: true},
+		{name: "missing key", input: inputXML, key: "root.components.item.missing", format: XMLFormat, expectErr: true},
 	}
 
 	for _, tc := range testCases {

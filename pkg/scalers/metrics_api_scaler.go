@@ -272,15 +272,43 @@ func getValueFromJSONResponse(body []byte, valueLocation string) (float64, error
 	return r.Num, nil
 }
 
+// xmlNode is a generic XML element, used to turn a document into the same
+// nested map that the json and yaml formats produce, so that valueLocation
+// means the same thing for every format.
+type xmlNode struct {
+	XMLName xml.Name
+	Content string    `xml:",chardata"`
+	Nodes   []xmlNode `xml:",any"`
+}
+
+// xmlNodeToValue returns what a lookup on this element should yield: its
+// trimmed text when it has no children, or a map of its children otherwise.
+// When an element repeats, the first occurrence wins, which keeps the result
+// deterministic for a valueLocation that names it.
+func xmlNodeToValue(n *xmlNode) any {
+	if len(n.Nodes) == 0 {
+		return strings.TrimSpace(n.Content)
+	}
+
+	m := make(map[string]any, len(n.Nodes))
+	for i := range n.Nodes {
+		child := &n.Nodes[i]
+		if _, seen := m[child.XMLName.Local]; seen {
+			continue
+		}
+		m[child.XMLName.Local] = xmlNodeToValue(child)
+	}
+	return m
+}
+
 // getValueFromXMLResponse uses provided valueLocation to access the numeric value in provided body
 func getValueFromXMLResponse(body []byte, valueLocation string) (float64, error) {
-	var xmlMap map[string]any
-	err := xml.Unmarshal(body, &xmlMap)
-	if err != nil {
+	var root xmlNode
+	if err := xml.Unmarshal(body, &root); err != nil {
 		return 0, err
 	}
 
-	path, err := kedautil.GetValueByPath(xmlMap, valueLocation)
+	path, err := kedautil.GetValueByPath(map[string]any{root.XMLName.Local: xmlNodeToValue(&root)}, valueLocation)
 	if err != nil {
 		return 0, err
 	}
