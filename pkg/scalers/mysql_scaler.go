@@ -3,6 +3,7 @@ package scalers
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -15,6 +16,9 @@ import (
 	"github.com/kedacore/keda/v2/pkg/scalers/scalersconfig"
 	kedautil "github.com/kedacore/keda/v2/pkg/util"
 )
+
+// Driver parse errors can contain values from the DSN.
+var errInvalidMySQLDSN = errors.New("invalid mysql DSN")
 
 type mySQLScaler struct {
 	metricType v2.MetricTargetType
@@ -72,6 +76,13 @@ func parseMySQLMetadata(config *scalersconfig.ScalerConfig) (*mySQLMetadata, err
 	meta.TriggerIndex = config.TriggerIndex
 
 	if meta.ConnectionString != "" {
+		cfg, err := mysql.ParseDSN(meta.ConnectionString)
+		if err != nil {
+			return nil, errInvalidMySQLDSN
+		}
+		if cfg.AllowAllFiles {
+			return nil, errors.New("mysql connectionString must not set 'allowAllFiles': local file access is not permitted")
+		}
 		meta.DBName = parseMySQLDbNameFromConnectionStr(meta.ConnectionString)
 	}
 	meta.MetricName = GenerateMetricNameWithIndex(config.TriggerIndex, kedautil.NormalizeString(fmt.Sprintf("mysql-%s", meta.DBName)))
@@ -103,8 +114,8 @@ func newMySQLConnection(meta *mySQLMetadata, logger logr.Logger) (*sql.DB, error
 	connStr := metadataToConnectionStr(meta)
 	db, err := sql.Open("mysql", connStr)
 	if err != nil {
-		logger.Error(err, fmt.Sprintf("Found error when opening connection: %s", err))
-		return nil, err
+		logger.Error(errInvalidMySQLDSN, "Found error when opening connection")
+		return nil, errInvalidMySQLDSN
 	}
 	err = db.Ping()
 	if err != nil {

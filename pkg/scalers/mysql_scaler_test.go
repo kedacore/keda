@@ -1,7 +1,17 @@
 package scalers
 
 import (
+	"bytes"
+	"context"
+	"errors"
+	"log/slog"
+	"net"
+	"strings"
 	"testing"
+
+	"github.com/go-logr/logr"
+	"github.com/go-sql-driver/mysql"
+	"go.uber.org/atomic"
 
 	"github.com/kedacore/keda/v2/pkg/scalers/scalersconfig"
 )
@@ -91,6 +101,94 @@ func TestParseMySQLMetadata(t *testing.T) {
 		if err == nil && testData.raisesError {
 			t.Error("Expected error but got success")
 		}
+	}
+}
+
+func TestMySQLConnectionStringValidation(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		dsn     string
+		fromEnv bool
+		wantErr string
+	}{
+		{name: "default", dsn: "/metrics"},
+		{name: "disabled", dsn: "/metrics?allowAllFiles=false"},
+		{name: "disabled from environment", dsn: "/metrics?allowAllFiles=0", fromEnv: true},
+		{name: "enabled", dsn: "/metrics?allowAllFiles=true", wantErr: "mysql connectionString must not set 'allowAllFiles': local file access is not permitted"},
+		{name: "enabled from environment", dsn: "/metrics?allowAllFiles=1", fromEnv: true, wantErr: "mysql connectionString must not set 'allowAllFiles': local file access is not permitted"},
+		{name: "malformed", dsn: "/metrics?timeout=not-a-duration", wantErr: "invalid mysql DSN"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			config := &scalersconfig.ScalerConfig{TriggerMetadata: map[string]string{"query": "SELECT 1", "queryValue": "1"}}
+			if tt.fromEnv {
+				config.TriggerMetadata["connectionStringFromEnv"] = "MYSQL_DSN"
+				config.ResolvedEnv = map[string]string{"MYSQL_DSN": tt.dsn}
+			} else {
+				config.AuthParams = map[string]string{"connectionString": tt.dsn}
+			}
+			meta, err := parseMySQLMetadata(config)
+			if tt.wantErr != "" {
+				if err == nil || err.Error() != tt.wantErr {
+					t.Errorf("got %v, want %q", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if meta.ConnectionString != tt.dsn {
+				t.Error("valid connection string was changed")
+			}
+		})
+	}
+}
+
+func TestNewMySQLScalerRejectsAllowAllFilesBeforeDial(t *testing.T) {
+	network := t.Name()
+	dialErr := errors.New("test dial reached")
+	var dials atomic.Int32
+	mysql.RegisterDialContext(network, func(context.Context, string) (net.Conn, error) {
+		dials.Add(1)
+		return nil, dialErr
+	})
+	t.Cleanup(func() { mysql.DeregisterDialContext(network) })
+
+	dsn := network + "(unused)/metrics"
+	config := &scalersconfig.ScalerConfig{
+		TriggerMetadata: map[string]string{"query": "SELECT 1", "queryValue": "1", "connectionStringFromEnv": "MYSQL_DSN"},
+		ResolvedEnv:     map[string]string{"MYSQL_DSN": dsn + "?allowAllFiles=false"},
+	}
+	// First prove that the permitted fallback reaches the recording dialer.
+	if _, err := NewMySQLScaler(config); !errors.Is(err, dialErr) {
+		t.Fatalf("permitted configuration: got %v, want the test dial error", err)
+	}
+	if dials.Swap(0) == 0 {
+		t.Fatal("permitted configuration made no dial attempts")
+	}
+
+	config.AuthParams = map[string]string{"connectionString": dsn + "?allowAllFiles=true"}
+	scaler, err := NewMySQLScaler(config)
+	if scaler != nil {
+		t.Error("rejected configuration returned a scaler")
+	}
+	const wantErr = "error parsing MySQL metadata: mysql connectionString must not set 'allowAllFiles': local file access is not permitted"
+	if err == nil || err.Error() != wantErr {
+		t.Errorf("got %v, want %q", err, wantErr)
+	}
+	if got := dials.Load(); got != 0 {
+		t.Errorf("rejected configuration made %d dial attempts, want 0", got)
+	}
+}
+
+func TestMySQLOpenErrorRedaction(t *testing.T) {
+	var logs bytes.Buffer
+	logger := logr.FromSlogHandler(slog.NewTextHandler(&logs, nil))
+	_, err := newMySQLConnection(&mySQLMetadata{ConnectionString: "/metrics?timeout=not-a-duration"}, logger)
+	if err == nil || err.Error() != "invalid mysql DSN" {
+		t.Errorf("expected a value-free parse error, got %v", err)
+	}
+	if got := logs.String(); !strings.Contains(got, "invalid mysql DSN") || strings.Contains(got, "not-a-duration") {
+		t.Error("expected the log to contain a value-free parse error")
 	}
 }
 

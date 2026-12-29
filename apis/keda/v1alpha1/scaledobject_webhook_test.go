@@ -27,6 +27,7 @@ import (
 	v2 "k8s.io/api/autoscaling/v2"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/api/validate/content"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
@@ -1026,29 +1027,14 @@ var _ = It("should validate the so creation when the name is at the label value 
 	}).ShouldNot(HaveOccurred())
 })
 
-var _ = It("shouldn't validate the so creation when no custom HPA name is set and the generated HPA name would exceed the label value limit", func() {
+// Regression test for https://github.com/kedacore/keda/issues/8456
+var _ = It("should validate the so creation when no custom HPA name is set and the generated HPA name exceeds the label value limit", func() {
 
-	namespaceName := "so-generated-hpa-too-long"
+	namespaceName := "so-generated-hpa-over-label-limit"
 	namespace := createNamespace(namespaceName)
-	// 55 chars: keda-hpa- prefix (9) + 55 = 64, overflows
+	// 55 chars: keda-hpa- prefix (9) + 55 = 64, longer than a label value but a valid HPA name
 	longName := strings.Repeat("a", maxK8sLabelValueLength-len("keda-hpa-")+1)
 	so := createScaledObject(longName, namespaceName, workloadName, "apps/v1", "Deployment", false, map[string]string{}, "")
-
-	err := k8sClient.Create(context.Background(), namespace)
-	Expect(err).ToNot(HaveOccurred())
-
-	Eventually(func() error {
-		return k8sClient.Create(context.Background(), so)
-	}).Should(HaveOccurred())
-})
-
-var _ = It("should validate the so creation when no custom HPA name is set and the generated HPA name fits within the label value limit", func() {
-
-	namespaceName := "so-generated-hpa-max"
-	namespace := createNamespace(namespaceName)
-	// 54 chars: keda-hpa- prefix (9) + 54 = 63, fits
-	maxName := strings.Repeat("a", maxK8sLabelValueLength-len("keda-hpa-"))
-	so := createScaledObject(maxName, namespaceName, workloadName, "apps/v1", "Deployment", false, map[string]string{}, "")
 
 	err := k8sClient.Create(context.Background(), namespace)
 	Expect(err).ToNot(HaveOccurred())
@@ -1058,11 +1044,33 @@ var _ = It("should validate the so creation when no custom HPA name is set and t
 	}).ShouldNot(HaveOccurred())
 })
 
-var _ = It("shouldn't validate the so update when removing the custom HPA name would make the generated HPA name exceed the label value limit", func() {
+// Regression test for https://github.com/kedacore/keda/issues/8456
+var _ = It("should validate the so creation and update when no custom HPA name is set and the name is at the label value limit", func() {
+
+	namespaceName := "so-generated-hpa-max-so-name"
+	namespace := createNamespace(namespaceName)
+	// 63 chars: keda-hpa- prefix (9) + 63 = 72, a valid HPA name
+	maxName := strings.Repeat("a", maxK8sLabelValueLength)
+	so := createScaledObject(maxName, namespaceName, workloadName, "apps/v1", "Deployment", false, map[string]string{}, "")
+
+	err := k8sClient.Create(context.Background(), namespace)
+	Expect(err).ToNot(HaveOccurred())
+
+	Eventually(func() error {
+		return k8sClient.Create(context.Background(), so)
+	}).ShouldNot(HaveOccurred())
+
+	so.Labels = map[string]string{"foo": "bar"}
+	Eventually(func() error {
+		return k8sClient.Update(context.Background(), so)
+	}).ShouldNot(HaveOccurred())
+})
+
+var _ = It("should validate the so update when removing the custom HPA name makes the generated HPA name exceed the label value limit", func() {
 
 	namespaceName := "so-update-remove-custom-hpa"
 	namespace := createNamespace(namespaceName)
-	// 60 chars: passes create with custom HPA name, but keda-hpa-<60> = 69 would overflow
+	// 60 chars: keda-hpa-<60> = 69, longer than a label value but a valid HPA name
 	longName := strings.Repeat("a", 60)
 	so := createScaledObject(longName, namespaceName, workloadName, "apps/v1", "Deployment", false, map[string]string{}, "short-hpa")
 
@@ -1075,7 +1083,51 @@ var _ = It("shouldn't validate the so update when removing the custom HPA name w
 	so.Spec.Advanced.HorizontalPodAutoscalerConfig = nil
 	Eventually(func() error {
 		return k8sClient.Update(context.Background(), so)
-	}).Should(HaveOccurred())
+	}).ShouldNot(HaveOccurred())
+})
+
+var _ = It("should validate the so creation when the custom HPA name is at the HPA name length limit", func() {
+
+	namespaceName := "so-custom-hpa-max"
+	namespace := createNamespace(namespaceName)
+	hpaName := strings.Repeat("a", content.DNS1123SubdomainMaxLength)
+	so := createScaledObject(soName, namespaceName, workloadName, "apps/v1", "Deployment", false, map[string]string{}, hpaName)
+
+	err := k8sClient.Create(context.Background(), namespace)
+	Expect(err).ToNot(HaveOccurred())
+
+	Eventually(func() error {
+		return k8sClient.Create(context.Background(), so)
+	}).ShouldNot(HaveOccurred())
+})
+
+var _ = It("shouldn't validate the so creation when the custom HPA name exceeds the HPA name length limit", func() {
+
+	namespaceName := "so-custom-hpa-too-long"
+	namespace := createNamespace(namespaceName)
+	hpaName := strings.Repeat("a", content.DNS1123SubdomainMaxLength+1)
+	so := createScaledObject(soName, namespaceName, workloadName, "apps/v1", "Deployment", false, map[string]string{}, hpaName)
+
+	err := k8sClient.Create(context.Background(), namespace)
+	Expect(err).ToNot(HaveOccurred())
+
+	Eventually(func() error {
+		return k8sClient.Create(context.Background(), so)
+	}).Should(MatchError(ContainSubstring("is not a valid HPA name: must be no more than 253 bytes")))
+})
+
+var _ = It("shouldn't validate the so creation when the custom HPA name is not a valid DNS-1123 subdomain", func() {
+
+	namespaceName := "so-custom-hpa-invalid"
+	namespace := createNamespace(namespaceName)
+	so := createScaledObject(soName, namespaceName, workloadName, "apps/v1", "Deployment", false, map[string]string{}, "Invalid_HPA_Name")
+
+	err := k8sClient.Create(context.Background(), namespace)
+	Expect(err).ToNot(HaveOccurred())
+
+	Eventually(func() error {
+		return k8sClient.Create(context.Background(), so)
+	}).Should(MatchError(ContainSubstring("is not a valid HPA name: a lowercase RFC 1123 subdomain must consist of")))
 })
 
 var _ = It("shouldn't create so when stabilizationWindowSeconds exceeds 3600", func() {

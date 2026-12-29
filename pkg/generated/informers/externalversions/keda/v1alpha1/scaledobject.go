@@ -34,11 +34,39 @@ import (
 )
 
 // ScaledObjectInformer provides access to a shared informer and lister for
-// ScaledObjects.
+// ScaledObjects. Prefer using the type-safe variant (see [TypedScaledObjectInformer]).
 type ScaledObjectInformer interface {
 	Informer() cache.SharedIndexInformer
 	Lister() kedav1alpha1.ScaledObjectLister
 }
+
+// TypedScaledObjectInformer provides access to a shared informer and lister for
+// ScaledObjects, including the type-safe TypedInformer variant.
+// It is a superset of ScaledObjectInformer.
+type TypedScaledObjectInformer interface {
+	Informer() cache.SharedIndexInformer
+	TypedInformer() ScaledObjectIndexInformer
+	Lister() kedav1alpha1.ScaledObjectLister
+}
+
+// ScaledObjectIndexInformer is a wrapper around the underlying [cache.SharedIndexInformer]
+// with type-safe variants of several methods.
+type ScaledObjectIndexInformer cache.TypedSharedIndexInformer[*apiskedav1alpha1.ScaledObject]
+
+// ScaledObjectHandlerFuncs is a specialization of [cache.TypedResourceEventHandlerFuncs] for ScaledObject.
+type ScaledObjectHandlerFuncs = cache.TypedResourceEventHandlerFuncs[*apiskedav1alpha1.ScaledObject]
+
+// ScaledObjectDetailedHandlerFuncs is a specialization of [cache.TypedResourceEventHandlerDetailedFuncs] for ScaledObject.
+type ScaledObjectDetailedHandlerFuncs = cache.TypedResourceEventHandlerDetailedFuncs[*apiskedav1alpha1.ScaledObject]
+
+// ScaledObjectFilteringHandler is a specialization of [cache.TypedFilteringResourceEventHandler] for ScaledObject.
+type ScaledObjectFilteringHandler = cache.TypedFilteringResourceEventHandler[*apiskedav1alpha1.ScaledObject]
+
+// ScaledObjectIndexers is a specialization of [cache.TypedIndexers] for ScaledObject.
+type ScaledObjectIndexers = cache.TypedIndexers[*apiskedav1alpha1.ScaledObject]
+
+// DeletedScaledObject is a specialization of [cache.DeletedObject] for ScaledObject.
+type DeletedScaledObject = cache.DeletedObject[*apiskedav1alpha1.ScaledObject]
 
 type scaledObjectInformer struct {
 	factory          internalinterfaces.SharedInformerFactory
@@ -49,25 +77,49 @@ type scaledObjectInformer struct {
 // NewScaledObjectInformer constructs a new informer for ScaledObject type.
 // Always prefer using an informer factory to get a shared informer instead of getting an independent
 // one. This reduces memory footprint and number of connections to the server.
+// If you really need an independent one, prefer using the type-safe variant (see [NewTypedScaledObjectInformer]).
 func NewScaledObjectInformer(client versioned.Interface, namespace string, resyncPeriod time.Duration, indexers cache.Indexers) cache.SharedIndexInformer {
 	return NewScaledObjectInformerWithOptions(client, namespace, internalinterfaces.InformerOptions{ResyncPeriod: resyncPeriod, Indexers: indexers})
+}
+
+// NewTypedScaledObjectInformer constructs a new informer for ScaledObject type.
+// Always prefer using an informer factory to get a shared informer instead of getting an independent
+// one. This reduces memory footprint and number of connections to the server.
+func NewTypedScaledObjectInformer(client versioned.Interface, namespace string, resyncPeriod time.Duration, indexers ScaledObjectIndexers) ScaledObjectIndexInformer {
+	return NewTypedScaledObjectInformerWithOptions(client, namespace, internalinterfaces.InformerOptions{ResyncPeriod: resyncPeriod, Indexers: cache.TypedIndexersToIndexers(indexers)})
 }
 
 // NewFilteredScaledObjectInformer constructs a new informer for ScaledObject type.
 // Always prefer using an informer factory to get a shared informer instead of getting an independent
 // one. This reduces memory footprint and number of connections to the server.
+// If you really need an independent one, prefer using the type-safe variant (see [NewTypedFilteredScaledObjectInformer]).
 func NewFilteredScaledObjectInformer(client versioned.Interface, namespace string, resyncPeriod time.Duration, indexers cache.Indexers, tweakListOptions internalinterfaces.TweakListOptionsFunc) cache.SharedIndexInformer {
-	return NewScaledObjectInformerWithOptions(client, namespace, internalinterfaces.InformerOptions{ResyncPeriod: resyncPeriod, Indexers: indexers, TweakListOptions: tweakListOptions})
+	return NewTypedScaledObjectInformerWithOptions(client, namespace, internalinterfaces.InformerOptions{ResyncPeriod: resyncPeriod, Indexers: indexers, TweakListOptions: tweakListOptions})
+}
+
+// NewTypedFilteredScaledObjectInformer constructs a new informer for ScaledObject type.
+// Always prefer using an informer factory to get a shared informer instead of getting an independent
+// one. This reduces memory footprint and number of connections to the server.
+func NewTypedFilteredScaledObjectInformer(client versioned.Interface, namespace string, resyncPeriod time.Duration, indexers ScaledObjectIndexers, tweakListOptions internalinterfaces.TweakListOptionsFunc) ScaledObjectIndexInformer {
+	return NewTypedScaledObjectInformerWithOptions(client, namespace, internalinterfaces.InformerOptions{ResyncPeriod: resyncPeriod, Indexers: cache.TypedIndexersToIndexers(indexers), TweakListOptions: tweakListOptions})
 }
 
 // NewScaledObjectInformerWithOptions constructs a new informer for ScaledObject type with additional options.
 // Always prefer using an informer factory to get a shared informer instead of getting an independent
 // one. This reduces memory footprint and number of connections to the server.
+// If you really need an independent one, prefer using the type-safe variant (see [NewTypedScaledObjectInformerWithOptions]).
 func NewScaledObjectInformerWithOptions(client versioned.Interface, namespace string, options internalinterfaces.InformerOptions) cache.SharedIndexInformer {
+	return NewTypedScaledObjectInformerWithOptions(client, namespace, options)
+}
+
+// NewTypedScaledObjectInformerWithOptions constructs a new informer for ScaledObject type with additional options.
+// Always prefer using an informer factory to get a shared informer instead of getting an independent
+// one. This reduces memory footprint and number of connections to the server.
+func NewTypedScaledObjectInformerWithOptions(client versioned.Interface, namespace string, options internalinterfaces.InformerOptions) ScaledObjectIndexInformer {
 	gvr := schema.GroupVersionResource{Group: "keda", Version: "v1alpha1", Resource: "scaledobjects"}
 	identifier := options.InformerName.WithResource(gvr)
 	tweakListOptions := options.TweakListOptions
-	return cache.NewSharedIndexInformerWithOptions(
+	return cache.NewTypedSharedIndexInformer[*apiskedav1alpha1.ScaledObject](cache.NewSharedIndexInformerWithOptions(
 		cache.ToListWatcherWithWatchListSemantics(&cache.ListWatch{
 			ListFunc: func(opts v1.ListOptions) (runtime.Object, error) {
 				if tweakListOptions != nil {
@@ -100,17 +152,57 @@ func NewScaledObjectInformerWithOptions(client versioned.Interface, namespace st
 			Indexers:     options.Indexers,
 			Identifier:   identifier,
 		},
-	)
+	))
 }
 
 func (f *scaledObjectInformer) defaultInformer(client versioned.Interface, resyncPeriod time.Duration) cache.SharedIndexInformer {
-	return NewScaledObjectInformerWithOptions(client, f.namespace, internalinterfaces.InformerOptions{ResyncPeriod: resyncPeriod, Indexers: cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc}, InformerName: f.factory.InformerName(), TweakListOptions: f.tweakListOptions})
+	return NewTypedScaledObjectInformerWithOptions(client, f.namespace, internalinterfaces.InformerOptions{ResyncPeriod: resyncPeriod, Indexers: cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc}, InformerName: f.factory.InformerName(), TweakListOptions: f.tweakListOptions})
 }
 
 func (f *scaledObjectInformer) Informer() cache.SharedIndexInformer {
-	return f.factory.InformerFor(&apiskedav1alpha1.ScaledObject{}, f.defaultInformer)
+	return f.TypedInformer()
+}
+
+func (f *scaledObjectInformer) TypedInformer() ScaledObjectIndexInformer {
+	return cache.NewTypedSharedIndexInformer[*apiskedav1alpha1.ScaledObject](f.factory.InformerFor(&apiskedav1alpha1.ScaledObject{}, f.defaultInformer))
 }
 
 func (f *scaledObjectInformer) Lister() kedav1alpha1.ScaledObjectLister {
 	return kedav1alpha1.NewScaledObjectLister(f.Informer().GetIndexer())
+}
+
+// ToTypedScaledObjectInformer converts an untyped informer into a TypedScaledObjectInformer.
+//
+// WARNING: this conversion is only safe if the informer handles objects of type
+// *ScaledObject. If that is not the case, calling type-safe methods of the returned
+// TypedScaledObjectInformer leads to runtime panics. A safer alternative is to pass
+// around a TypedScaledObjectInformer instances that was obtained from a
+// SharedInformerFactory.
+func ToTypedScaledObjectInformer(informer ScaledObjectInformer) TypedScaledObjectInformer {
+	if informer, ok := informer.(TypedScaledObjectInformer); ok {
+		return informer
+	}
+	return &scaledObjectTypedInformerAdapter{informer}
+}
+
+type scaledObjectTypedInformerAdapter struct {
+	ScaledObjectInformer
+}
+
+func (a *scaledObjectTypedInformerAdapter) TypedInformer() ScaledObjectIndexInformer {
+	return cache.NewTypedSharedIndexInformer[*apiskedav1alpha1.ScaledObject](a.Informer())
+}
+
+// ToScaledObjectIndexInformer converts an untyped informer into a ScaledObjectIndexInformer.
+//
+// WARNING: this conversion is only safe if the informer handles objects of type
+// *ScaledObject. If that is not the case, calling type-safe methods of the returned
+// ScaledObjectIndexInformer leads to runtime panics. A safer alternative is to pass
+// around a ScaledObjectIndexInformer instances that was obtained from a
+// SharedInformerFactory.
+func ToScaledObjectIndexInformer(informer cache.SharedIndexInformer) ScaledObjectIndexInformer {
+	if informer, ok := informer.(ScaledObjectIndexInformer); ok {
+		return informer
+	}
+	return cache.NewTypedSharedIndexInformer[*apiskedav1alpha1.ScaledObject](informer)
 }

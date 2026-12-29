@@ -1344,7 +1344,7 @@ func TestGetCurrentReplicas_NilScaleTargetGVKR(t *testing.T) {
 		})
 	}
 }
-func TestResolveAuthSecret_RestrictedAccess_UsesKedaNamespace(t *testing.T) {
+func TestResolveAuthSecret_RestrictedAccess(t *testing.T) {
 	origRestrictSecretAccess := restrictSecretAccess
 	origKedaNamespace := kedaNamespace
 	defer func() {
@@ -1352,30 +1352,34 @@ func TestResolveAuthSecret_RestrictedAccess_UsesKedaNamespace(t *testing.T) {
 		kedaNamespace = origKedaNamespace
 	}()
 
+	const clusterObjectNamespace = "keda"
+
 	tests := []struct {
 		name           string
 		secretExists   bool
-		secretName     string
-		secretKey      string
-		secretValue    string
 		inputNamespace string
+		expectLookup   bool
 		expectedResult string
 	}{
 		{
-			name:           "restricted access, secret found in keda namespace",
+			name:           "authentication in the cluster object namespace, secret found",
 			secretExists:   true,
-			secretName:     secretName,
-			secretKey:      secretKey,
-			secretValue:    secretData,
-			inputNamespace: "my-app",
+			inputNamespace: clusterObjectNamespace,
+			expectLookup:   true,
 			expectedResult: secretData,
 		},
 		{
-			name:           "restricted access, secret not found in keda namespace",
+			name:           "authentication in the cluster object namespace, secret not found",
 			secretExists:   false,
-			secretName:     secretName,
-			secretKey:      secretKey,
+			inputNamespace: clusterObjectNamespace,
+			expectLookup:   true,
+			expectedResult: "",
+		},
+		{
+			name:           "authentication in another namespace is refused even if the secret exists",
+			secretExists:   true,
 			inputNamespace: "my-app",
+			expectLookup:   false,
 			expectedResult: "",
 		},
 	}
@@ -1383,37 +1387,39 @@ func TestResolveAuthSecret_RestrictedAccess_UsesKedaNamespace(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			restrictSecretAccess = "true"
-			kedaNamespace = "keda"
+			kedaNamespace = clusterObjectNamespace
 
 			ctrl := gomock.NewController(t)
 			defer ctrl.Finish()
 
 			mockSecretNamespaceLister := mock_v1.NewMockSecretNamespaceLister(ctrl)
+			// No expectation is registered when the lookup must not happen, so gomock fails the
+			// test if the lister is touched for an authentication outside the namespace.
 			mockSecretLister := mock_v1.NewMockSecretLister(ctrl)
 
-			mockSecretLister.EXPECT().Secrets(kedaNamespace).Return(mockSecretNamespaceLister).Times(1)
-
-			if test.secretExists {
-				secret := &corev1.Secret{
-					ObjectMeta: metav1.ObjectMeta{
-						Namespace: kedaNamespace,
-						Name:      test.secretName,
-					},
-					Data: map[string][]byte{test.secretKey: []byte(test.secretValue)},
+			if test.expectLookup {
+				mockSecretLister.EXPECT().Secrets(kedaNamespace).Return(mockSecretNamespaceLister).Times(1)
+				if test.secretExists {
+					secret := &corev1.Secret{
+						ObjectMeta: metav1.ObjectMeta{
+							Namespace: kedaNamespace,
+							Name:      secretName,
+						},
+						Data: map[string][]byte{secretKey: []byte(secretData)},
+					}
+					mockSecretNamespaceLister.EXPECT().Get(secretName).Return(secret, nil).Times(1)
+				} else {
+					mockSecretNamespaceLister.EXPECT().Get(secretName).Return(nil, fmt.Errorf("secret %q not found", secretName)).Times(1)
 				}
-				mockSecretNamespaceLister.EXPECT().Get(test.secretName).Return(secret, nil).Times(1)
-			} else {
-				mockSecretNamespaceLister.EXPECT().Get(test.secretName).Return(nil, fmt.Errorf("secret %q not found", test.secretName)).Times(1)
 			}
 
-			ctx := context.Background()
 			result := resolveAuthSecret(
-				ctx,
+				context.Background(),
 				fake.NewClientBuilder().Build(),
 				logf.Log.WithName("test"),
-				test.secretName,
+				secretName,
 				test.inputNamespace,
-				test.secretKey,
+				secretKey,
 				mockSecretLister,
 			)
 

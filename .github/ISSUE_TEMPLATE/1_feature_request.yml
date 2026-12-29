@@ -22,7 +22,6 @@ body:
     label: Is this a feature you are interested in implementing yourself?
     options:
       - 'No'
-      - 'Maybe'
       - 'Yes'
   validations:
     required: true

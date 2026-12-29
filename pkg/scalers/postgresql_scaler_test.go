@@ -2,9 +2,13 @@ package scalers
 
 import (
 	"context"
+	"database/sql"
+	"errors"
+	"strings"
 	"testing"
 
 	"github.com/go-logr/logr"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	kedav1alpha1 "github.com/kedacore/keda/v2/apis/keda/v1alpha1"
 	"github.com/kedacore/keda/v2/pkg/scalers/scalersconfig"
@@ -76,6 +80,10 @@ var testPostgreSQLConnectionstring = []postgreSQLConnectionStringTestData{
 	{metadata: map[string]string{"query": "test_query", "targetQueryValue": "5", "host": "localhost", "port": "1234", "dbName": "testDb", "userName": "user", "sslmode": "required"}, connectionString: "host=localhost port=1234 user=user dbname=testDb sslmode=required password="},
 	// from meta, multiple hosts
 	{metadata: map[string]string{"query": "test_query", "targetQueryValue": "5", "host": "host1,host2", "port": "1234", "dbName": "testDb", "userName": "user", "sslmode": "required"}, connectionString: "host=host1,host2 port=1234 user=user dbname=testDb sslmode=required password="},
+	// from meta, targetSessionAttrs
+	{metadata: map[string]string{"query": "test_query", "targetQueryValue": "5", "host": "localhost", "port": "1234", "dbName": "testDb", "userName": "user", "sslmode": "required", "targetSessionAttrs": "read-write"}, connectionString: "host=localhost port=1234 user=user dbname=testDb sslmode=required target_session_attrs=read-write password="},
+	// from meta, multiple hosts and targetSessionAttrs
+	{metadata: map[string]string{"query": "test_query", "targetQueryValue": "5", "host": "host1,host2", "port": "1234", "dbName": "testDb", "userName": "user", "sslmode": "required", "targetSessionAttrs": "read-write"}, connectionString: "host=host1,host2 port=1234 user=user dbname=testDb sslmode=required target_session_attrs=read-write password="},
 }
 
 func TestPostgreSQLConnectionStringGeneration(t *testing.T) {
@@ -88,6 +96,38 @@ func TestPostgreSQLConnectionStringGeneration(t *testing.T) {
 		if meta.Connection != testData.connectionString {
 			t.Errorf("Error generating connectionString, expected '%s' and get '%s'", testData.connectionString, meta.Connection)
 		}
+	}
+}
+
+func TestPostgreSQLTargetSessionAttrsMultiHostParsing(t *testing.T) {
+	meta, _, err := parsePostgreSQLMetadata(logr.Discard(), &scalersconfig.ScalerConfig{
+		TriggerMetadata: map[string]string{
+			"query":              "test_query",
+			"targetQueryValue":   "5",
+			"host":               "host1,host2",
+			"port":               "1234",
+			"dbName":             "testDb",
+			"userName":           "user",
+			"sslmode":            "require",
+			"targetSessionAttrs": "read-write",
+		},
+	})
+	if err != nil {
+		t.Fatal("Could not parse metadata:", err)
+	}
+
+	config, err := pgconn.ParseConfig(meta.Connection)
+	if err != nil {
+		t.Fatalf("generated connection string is not valid for pgx: %v", err)
+	}
+	if config.Host != "host1" {
+		t.Errorf("expected primary host host1, got %q", config.Host)
+	}
+	if len(config.Fallbacks) != 1 || config.Fallbacks[0].Host != "host2" {
+		t.Errorf("expected fallback hosts [host2], got %v", config.Fallbacks)
+	}
+	if config.ValidateConnect == nil {
+		t.Error("expected target_session_attrs=read-write to set a connection validator, got none")
 	}
 }
 
@@ -215,4 +255,69 @@ func TestParsePostgreSQLMetadata(t *testing.T) {
 			t.Error("Expected error but got success")
 		}
 	}
+}
+
+func TestPostgreSQLGetConnectionInvalidSettingsDoNotLeakPassword(t *testing.T) {
+	meta := &postgreSQLMetadata{
+		Connection: "host=127.0.0.1 port=5432 user=test_user password=" +
+			escapePostgreConnectionParameter("pa'ss word") +
+			" dbname=test_db sslmode=disable target_session_attrs=bogus",
+	}
+
+	// Capture the handle getConnection opens so the test can verify it is
+	// closed again when the ping fails; a leaked handle keeps the pool's
+	// background goroutine alive. The wrapper still runs the real ping, so
+	// the parse error below comes from the real connection-string parser.
+	var captured *sql.DB
+	originalPing := pingDatabase
+	pingDatabase = func(db *sql.DB) error {
+		captured = db
+		return originalPing(db)
+	}
+	defer func() { pingDatabase = originalPing }()
+
+	assertClosed := func() {
+		t.Helper()
+		if captured == nil {
+			t.Fatal("expected the ping to capture the database handle")
+		}
+		if err := captured.Ping(); err == nil || !strings.Contains(err.Error(), "database is closed") {
+			t.Errorf("expected the database handle to be closed after a failed ping, got: %v", err)
+		}
+		captured = nil
+	}
+
+	db, err := getConnection(context.Background(), meta, kedav1alpha1.AuthPodIdentity{}, logr.Discard())
+	if err == nil {
+		t.Fatal("expected an error for an invalid target_session_attrs value")
+	}
+	if db != nil {
+		t.Fatal("expected no database handle for an invalid connection")
+	}
+	if strings.Contains(err.Error(), "word") {
+		t.Errorf("returned error leaks part of the password: %v", err)
+	}
+	if err.Error() != "invalid postgreSQL connection settings" {
+		t.Errorf("expected the static settings error, got: %v", err)
+	}
+	assertClosed()
+
+	// A ping failure that is not a parse error must be returned unchanged,
+	// so real connection failures stay diagnosable. Stub the ping instead
+	// of dialing an address that is merely expected to be unreachable.
+	sentinelErr := errors.New("stubbed ping failure")
+	pingDatabase = func(db *sql.DB) error {
+		captured = db
+		return sentinelErr
+	}
+
+	meta.Connection = "host=127.0.0.1 port=5432 user=test_user password=<redacted> dbname=test_db sslmode=disable"
+	_, err = getConnection(context.Background(), meta, kedav1alpha1.AuthPodIdentity{}, logr.Discard())
+	if err == nil {
+		t.Fatal("expected an error when the ping fails")
+	}
+	if !errors.Is(err, sentinelErr) {
+		t.Errorf("expected the ping error to be returned unchanged, got: %v", err)
+	}
+	assertClosed()
 }
