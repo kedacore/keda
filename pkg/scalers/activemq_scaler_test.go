@@ -326,6 +326,18 @@ func TestActiveMQRestAPITemplateParsing(t *testing.T) {
 			wantDestination: "testQueue",
 		},
 		{
+			name:            "encoded commas",
+			template:        prefix + ":type=Broker%2CbrokerName=localhost%2CdestinationType=Queue%2CdestinationName=testQueue/QueueSize",
+			wantBroker:      "localhost",
+			wantDestination: "testQueue",
+		},
+		{
+			name:            "encoded colon and a colon in a value",
+			template:        prefix + "%3Atype=Broker,brokerName=localhost,destinationType=Queue,destinationName=q:r/QueueSize",
+			wantBroker:      "localhost",
+			wantDestination: "q:r",
+		},
+		{
 			name:            "colon in a value",
 			template:        prefix + ":type=Broker,brokerName=localhost,destinationType=Queue,destinationName=q:r/QueueSize",
 			wantBroker:      "localhost",

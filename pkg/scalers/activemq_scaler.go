@@ -61,17 +61,11 @@ func (a *activeMQMetadata) Validate() error {
 		if path == "" {
 			path = u.EscapedPath()
 		}
-		// If the ':' is percent-encoded, so are the other separators: split the decoded path.
-		if !strings.Contains(path, ":") {
-			path = u.Path
+		v, err := activeMQProperties(path)
+		if err == nil && (v.Get("destinationName") == "" || v.Get("brokerName") == "") {
+			// The template can percent-encode the separators too: split the decoded path.
+			v, err = activeMQProperties(u.Path)
 		}
-		// This returns : type=Broker,brokerName=<<brokerName>>,destinationType=Queue,destinationName=<<destinationName>>
-		// It is empty when the path has no ':', and the checks below report the missing names.
-		_, properties, _ := strings.Cut(path, ":")
-		splitURL, _, _ := strings.Cut(properties, "/")
-		replacer := strings.NewReplacer(",", "&")
-		// This returns a map with key: string types and element type [] string. : map[brokerName:[<<brokerName>>] destinationName:[<<destinationName>>] destinationType:[Queue] type:[Broker]]
-		v, err := url.ParseQuery(replacer.Replace(splitURL))
 		if err != nil {
 			return fmt.Errorf("unable to parse ActiveMQ restAPITemplate: %w", err)
 		}
@@ -100,6 +94,17 @@ func (a *activeMQMetadata) Validate() error {
 	}
 	a.metricName = GenerateMetricNameWithIndex(a.triggerIndex, kedautil.NormalizeString(fmt.Sprintf("activemq-%s", a.DestinationName)))
 	return nil
+}
+
+// activeMQProperties returns the properties of the object name in path. They are empty when
+// the path has no ':'.
+func activeMQProperties(path string) (url.Values, error) {
+	_, properties, _ := strings.Cut(path, ":")
+	// This returns : type=Broker,brokerName=<<brokerName>>,destinationType=Queue,destinationName=<<destinationName>>
+	splitURL, _, _ := strings.Cut(properties, "/")
+	replacer := strings.NewReplacer(",", "&")
+	// This returns a map with key: string types and element type [] string. : map[brokerName:[<<brokerName>>] destinationName:[<<destinationName>>] destinationType:[Queue] type:[Broker]]
+	return url.ParseQuery(replacer.Replace(splitURL))
 }
 
 type activeMQMonitoring struct {
