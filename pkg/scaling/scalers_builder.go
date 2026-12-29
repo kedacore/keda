@@ -291,6 +291,3 @@ func buildScaler(ctx context.Context, client client.Client, triggerType string, 
 	}
 	// TRIGGERS-END
 }
-
-
-

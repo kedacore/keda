@@ -164,9 +164,8 @@ func createRocketMQClients(metadata *rocketmqMetadata) (rocketmq.PullConsumer, a
 
 	adminCli, err := admin.NewAdmin(adminOpts...)
 	if err != nil {
-		if err := consumer.Shutdown(); err != nil {
-			// best effort cleanup
-		}
+		// best effort cleanup; shutdown errors are not actionable here
+		_ = consumer.Shutdown()
 		return nil, nil, fmt.Errorf("error creating rocketmq admin client: %w", err)
 	}
 
@@ -381,7 +380,7 @@ func (s *rocketmqScaler) GetMetricSpecForScaling(context.Context) []v2.MetricSpe
 	return []v2.MetricSpec{metricSpec}
 }
 
-func (s *rocketmqScaler) Close(ctx context.Context) error {
+func (s *rocketmqScaler) Close(context.Context) error {
 	close(s.stopChan)
 
 	// Wait for the health check loop and any in-flight reconnect to finish.
