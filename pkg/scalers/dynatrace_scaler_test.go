@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/kedacore/keda/v2/pkg/scalers/scalersconfig"
 )
@@ -82,6 +83,73 @@ func TestDynatraceGetMetricSpecForScaling(t *testing.T) {
 		if metricName != testData.name {
 			t.Error("Wrong External metric source name:", metricName)
 		}
+	}
+}
+
+func TestDynatraceGetMetricBySelector(t *testing.T) {
+	testCases := []struct {
+		name       string
+		values     string
+		wantMetric float64
+		wantActive bool
+		wantError  string
+	}{
+		{
+			name:       "skips null buckets",
+			values:     "[null, 42, null]",
+			wantMetric: 42,
+			wantActive: true,
+		},
+		{
+			name:   "preserves zero as the first value",
+			values: "[0, 5]",
+		},
+		{
+			name:       "uses the oldest non-null value",
+			values:     "[null, 7, 9]",
+			wantMetric: 7,
+			wantActive: true,
+		},
+		{
+			name:       "uses a single value",
+			values:     "[7]",
+			wantMetric: 7,
+			wantActive: true,
+		},
+		{
+			name:      "errors when all buckets are null",
+			values:    "[null, null]",
+			wantError: "dynatrace response does not contain any non-null values for the metric series",
+		},
+	}
+	for _, tt := range testCases {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				response := json.RawMessage(`{"result":[{"data":[{"values":` + tt.values + `}]}]}`)
+				assert.NoError(t, json.NewEncoder(w).Encode(response))
+			}))
+			t.Cleanup(server.Close)
+
+			scaler, err := NewDynatraceScaler(&scalersconfig.ScalerConfig{
+				TriggerMetadata:   map[string]string{"threshold": "100", "metricSelector": "selector", "host": server.URL},
+				AuthParams:        map[string]string{"token": "dummy"},
+				GlobalHTTPTimeout: time.Minute,
+			})
+			require.NoError(t, err)
+
+			metrics, active, err := scaler.GetMetricsAndActivity(t.Context(), "dynatrace")
+			assert.Equal(t, tt.wantActive, active)
+			if tt.wantError != "" {
+				require.EqualError(t, err, tt.wantError)
+				assert.Empty(t, metrics)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, metrics, 1)
+			assert.Equal(t, tt.wantMetric, metrics[0].Value.AsFloat64Slow())
+		})
 	}
 }
 
