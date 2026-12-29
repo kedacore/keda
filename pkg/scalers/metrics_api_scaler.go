@@ -2,6 +2,7 @@ package scalers
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -341,6 +342,7 @@ func (s *metricsAPIScaler) getEndpointsUrlsFromServiceURL(ctx context.Context, s
 	// parse service name from s.meta.url
 	url, err := neturl.Parse(serviceURL)
 	if err != nil {
+		err = sanitizeRequestError(err)
 		s.logger.Error(err, "Failed parsing url for metrics API")
 		return nil, err
 	}
@@ -456,7 +458,7 @@ func (s *metricsAPIScaler) getMetricValue(ctx context.Context) (float64, error) 
 	// get single/unaggregated metric
 	metric, err := s.getMetricValueFromURL(ctx, nil)
 	if err == nil {
-		s.logger.V(1).Info(fmt.Sprintf("fetched single metric from metrics API url : %s. Value is %v\n", s.metadata.URL, metric))
+		s.logger.V(1).Info(fmt.Sprintf("fetched single metric from metrics API url : %s. Value is %v\n", sanitizeURL(s.metadata.URL), metric))
 	}
 	return metric, err
 }
@@ -486,7 +488,7 @@ func (s *metricsAPIScaler) aggregateMetricsFromMultipleEndpoints(ctx context.Con
 			metric, err := s.getMetricValueFromURL(ctx, &endpointURL)
 
 			if err != nil {
-				s.logger.V(1).Info(fmt.Sprintf("Error fetching metric for %s: %v\n", url, err))
+				s.logger.V(1).Info(fmt.Sprintf("Error fetching metric for %s: %v\n", sanitizeURL(url), err))
 				// we will ignore metric for computing aggregation when encountering error : decrease expectedNbMetrics
 				mu.Lock()
 				expectedNbMetrics--
@@ -538,12 +540,12 @@ func (s *metricsAPIScaler) aggregateMetricsFromMultipleEndpoints(ctx context.Con
 func (s *metricsAPIScaler) getMetricValueFromURL(ctx context.Context, url *string) (float64, error) {
 	request, err := getMetricAPIServerRequest(ctx, s.metadata, url)
 	if err != nil {
-		return 0, err
+		return 0, sanitizeRequestError(err)
 	}
 
 	r, err := s.httpClient.Do(request)
 	if err != nil {
-		return 0, err
+		return 0, sanitizeRequestError(err)
 	}
 	defer r.Body.Close()
 
@@ -561,6 +563,74 @@ func (s *metricsAPIScaler) getMetricValueFromURL(ctx context.Context, url *strin
 		return 0, err
 	}
 	return v, nil
+}
+
+// sanitizeURL returns rawURL without query string, userinfo, or fragment.
+func sanitizeURL(rawURL string) string {
+	parsedURL, err := neturl.Parse(rawURL)
+	if err != nil {
+		return ""
+	}
+	parsedURL.RawQuery = ""
+	parsedURL.ForceQuery = false
+	parsedURL.User = nil
+	parsedURL.Fragment = ""
+	return parsedURL.String()
+}
+
+// sanitizedRequestError reports a failed request using only the sanitized URL.
+// It is used when the underlying cause is not known to be safe to render, such
+// as redirect or proxy errors that can carry credentials. Unwrap keeps the
+// original error available for errors.Is and errors.As.
+type sanitizedRequestError struct {
+	op    string
+	url   string
+	cause error
+}
+
+func (e *sanitizedRequestError) Error() string {
+	if e.url == "" {
+		return fmt.Sprintf("%s: request failed", e.op)
+	}
+	return fmt.Sprintf("%s %q: request failed", e.op, e.url)
+}
+
+func (e *sanitizedRequestError) Unwrap() error {
+	return e.cause
+}
+
+// isSafeErrorCause reports whether err is a cause whose message is known not to
+// contain request credentials and is useful to expose.
+func isSafeErrorCause(err error) bool {
+	var opErr *net.OpError
+	var certErr *tls.CertificateVerificationError
+	return errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, context.Canceled) ||
+		errors.As(err, &certErr) ||
+		errors.As(err, &opErr)
+}
+
+// sanitizeRequestError removes the query string, userinfo, and fragment from
+// the URL carried by a *url.Error. The scaler can add credentials to the query
+// string (apiKey with method=query), and these errors end up in logs and Events.
+// The original error is returned when its cause is safe to render, keeping the
+// *url.Error type and useful dial, DNS, and TLS details.
+func sanitizeRequestError(err error) error {
+	var urlErr *neturl.Error
+	if !errors.As(err, &urlErr) {
+		return err
+	}
+
+	urlErr.URL = sanitizeURL(urlErr.URL)
+	if isSafeErrorCause(urlErr.Err) {
+		return err
+	}
+
+	return &sanitizedRequestError{
+		op:    urlErr.Op,
+		url:   urlErr.URL,
+		cause: urlErr,
+	}
 }
 
 // Close does nothing in case of metricsAPIScaler
@@ -604,15 +674,18 @@ func getMetricAPIServerRequest(ctx context.Context, meta *metricsAPIScalerMetada
 	}
 	// Handle API Key as query parameter if needed
 	if meta.MetricsAPIAuth != nil && meta.MetricsAPIAuth.EnabledAPIKeyAuth() && meta.MetricsAPIAuth.Method == methodValueQuery {
-		url, _ := neturl.Parse(*url)
-		queryString := url.Query()
+		parsedURL, err := neturl.Parse(*url)
+		if err != nil {
+			return nil, err
+		}
+		queryString := parsedURL.Query()
 		if meta.MetricsAPIAuth.KeyParamName == "" {
 			queryString.Set("api_key", meta.MetricsAPIAuth.APIKey)
 		} else {
 			queryString.Set(meta.MetricsAPIAuth.KeyParamName, meta.MetricsAPIAuth.APIKey)
 		}
-		url.RawQuery = queryString.Encode()
-		requestURL = url.String()
+		parsedURL.RawQuery = queryString.Encode()
+		requestURL = parsedURL.String()
 	} else {
 		requestURL = *url
 	}
