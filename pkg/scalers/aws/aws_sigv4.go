@@ -79,11 +79,11 @@ func parseAwsAMPMetadata(config *scalersconfig.ScalerConfig, awsRegion string) (
 // NewSigV4RoundTripper returns a new http.RoundTripper that will sign requests
 // using Amazon's Signature Verification V4 signing procedure. The request will
 // then be handed off to the next RoundTripper provided by next. If next is nil,
-// http.DefaultTransport will be used.
+// a transport that verifies TLS certificates is used.
 //
 // Credentials for signing are retrieving used the default AWS credential chain.
 // If credentials could not be found, an error will be returned.
-func NewSigV4RoundTripper(config *scalersconfig.ScalerConfig, awsRegion string) (http.RoundTripper, error) {
+func NewSigV4RoundTripper(config *scalersconfig.ScalerConfig, awsRegion string, next http.RoundTripper) (http.RoundTripper, error) {
 	// parseAwsAMPMetadata can return an error if AWS info is missing
 	// but this can happen if we check for them on not AWS scalers
 	// which is probably the reason to create a SigV4RoundTripper.
@@ -99,9 +99,12 @@ func NewSigV4RoundTripper(config *scalersconfig.ScalerConfig, awsRegion string) 
 	}
 
 	client := amp.NewFromConfig(*awsCfg, func(_ *amp.Options) {})
+	if next == nil {
+		next = httputils.CreateRT(false)
+	}
 	rt := &roundTripper{
 		client: client,
-		next:   httputils.CreateRT(false),
+		next:   next,
 	}
 
 	return rt, nil

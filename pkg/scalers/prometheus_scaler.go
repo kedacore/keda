@@ -150,7 +150,7 @@ func NewPrometheusScaler(config *scalersconfig.ScalerConfig) (Scaler, error) {
 			httpClient.Transport = gcpTransport
 		}
 
-		awsTransport, err := aws.NewSigV4RoundTripper(config, meta.AwsRegion)
+		awsTransport, err := aws.NewSigV4RoundTripper(config, meta.AwsRegion, httpClient.Transport)
 		if err != nil {
 			logger.V(1).Error(err, "failed to get AWS client HTTP transport")
 			return nil, err
