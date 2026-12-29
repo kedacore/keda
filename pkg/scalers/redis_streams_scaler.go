@@ -247,6 +247,12 @@ func createEntriesCountFn(client redis.Cmdable, meta *redisStreamsMetadata) (ent
 			for i := range numGroups {
 				group := groups[i]
 				if group.Name == meta.ConsumerGroupName {
+					// Redis reports a nil lag when it can't compute it, and
+					// go-redis turns that into -1. The number of undelivered
+					// entries is unknown then, so we return an error.
+					if group.Lag < 0 {
+						return -1, fmt.Errorf("redis can't compute the lag of consumer group %q on stream %q", meta.ConsumerGroupName, meta.StreamName)
+					}
 					return group.Lag, nil
 				}
 			}
