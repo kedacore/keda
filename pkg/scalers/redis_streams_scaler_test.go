@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/go-logr/logr"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 
 	"github.com/kedacore/keda/v2/pkg/scalers/scalersconfig"
@@ -2075,4 +2076,70 @@ func TestActivityCount(t *testing.T) {
 
 		assert.Equal(t, isActive, true, "redis scaler should be active when lag is greater than activation")
 	})
+}
+
+// fakeRedisStreamsLagClient answers the commands that the lag count function
+// sends for a registered consumer group. Any other command panics on the nil
+// embedded interface.
+type fakeRedisStreamsLagClient struct {
+	redis.Cmdable
+	groups []redis.XInfoGroup
+}
+
+func (f *fakeRedisStreamsLagClient) Info(context.Context, ...string) *redis.StringCmd {
+	return redis.NewStringResult("# Server\r\nredis_version:7.0.15\r\n", nil)
+}
+
+func (f *fakeRedisStreamsLagClient) XInfoGroups(ctx context.Context, key string) *redis.XInfoGroupsCmd {
+	cmd := redis.NewXInfoGroupsCmd(ctx, key)
+	cmd.SetVal(f.groups)
+	return cmd
+}
+
+func TestRedisStreamsLagThatRedisCannotCompute(t *testing.T) {
+	testCases := []struct {
+		name       string
+		lag        int64
+		wantErr    bool
+		wantActive bool
+	}{
+		{name: "lag is above the activation value", lag: 4, wantActive: true},
+		{name: "lag is zero", lag: 0},
+		// go-redis sets the lag to -1 when Redis returns nil for it.
+		{name: "lag is nil", lag: -1, wantErr: true},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			meta := &redisStreamsMetadata{
+				StreamName:         "my-stream",
+				ConsumerGroupName:  "my-group",
+				TargetLag:          7,
+				ActivationLagCount: 3,
+				scaleFactor:        lagFactor,
+			}
+			client := &fakeRedisStreamsLagClient{
+				groups: []redis.XInfoGroup{{Name: "other-group", Lag: 9}, {Name: "my-group", Lag: tc.lag}},
+			}
+			entriesCountFn, err := createEntriesCountFn(client, meta)
+			assert.NoError(t, err)
+			scaler := &redisStreamsScaler{
+				metadata:          meta,
+				getEntriesCountFn: entriesCountFn,
+				logger:            logr.Discard(),
+			}
+
+			metrics, isActive, err := scaler.GetMetricsAndActivity(context.Background(), "my-metric")
+
+			if tc.wantErr {
+				assert.ErrorContains(t, err, `can't compute the lag of consumer group "my-group" on stream "my-stream"`)
+				assert.Empty(t, metrics)
+			} else {
+				assert.NoError(t, err)
+				if assert.Len(t, metrics, 1) {
+					assert.Equal(t, GenerateMetricInMili("my-metric", float64(tc.lag)).Value, metrics[0].Value)
+				}
+			}
+			assert.Equal(t, tc.wantActive, isActive)
+		})
+	}
 }
