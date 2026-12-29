@@ -310,6 +310,7 @@ func getRedisClusterClient(ctx context.Context, info redisConnectionInfo) (*redi
 	// confirm if connected
 	c := redis.NewClusterClient(options)
 	if err := c.Ping(ctx).Err(); err != nil {
+		_ = c.Close()
 		return nil, err
 	}
 	return c, nil
@@ -336,6 +337,7 @@ func getRedisSentinelClient(ctx context.Context, info redisConnectionInfo, dbInd
 	// confirm if connected
 	c := redis.NewFailoverClient(options)
 	if err := c.Ping(ctx).Err(); err != nil {
+		_ = c.Close()
 		return nil, err
 	}
 	return c, nil
@@ -360,6 +362,7 @@ func getRedisClient(ctx context.Context, info redisConnectionInfo, dbIndex int) 
 	c := redis.NewClient(options)
 	err := c.Ping(ctx).Err()
 	if err != nil {
+		_ = c.Close()
 		return nil, err
 	}
 	return c, nil
