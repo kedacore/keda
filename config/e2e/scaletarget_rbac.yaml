@@ -1,0 +1,32 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: keda-operator-e2e-scaletarget
+  labels:
+    app.kubernetes.io/name: scaletarget
+    app.kubernetes.io/part-of: keda-e2e
+rules:
+  - apiGroups:
+      - testing.keda.sh
+    resources:
+      - scaletargets
+    verbs:
+      - get
+      - list
+      - watch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: keda-operator-e2e-scaletarget
+  labels:
+    app.kubernetes.io/name: scaletarget
+    app.kubernetes.io/part-of: keda-e2e
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: keda-operator-e2e-scaletarget
+subjects:
+  - kind: ServiceAccount
+    name: keda-operator
+    namespace: keda
