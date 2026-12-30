@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -48,9 +49,14 @@ func (e *scaleExecutor) RequestJobScale(ctx context.Context, scaledJob *kedav1al
 	result.TriggersActivity = getTriggersActivity(scaledJob, options)
 
 	runningJobCount := e.getRunningJobCount(ctx, scaledJob)
-	pendingJobCount := e.getPendingJobCount(ctx, scaledJob)
 	logger.Info("Scaling Jobs", "Number of running Jobs", runningJobCount)
-	logger.Info("Scaling Jobs", "Number of pending Jobs", pendingJobCount)
+
+	// Counting pending Jobs is expensive in namespaces with many Pods, so skip it if the strategy ignores the result
+	var pendingJobCount int64
+	if usesPendingJobCount(scaledJob) {
+		pendingJobCount = e.getPendingJobCount(ctx, scaledJob)
+		logger.Info("Scaling Jobs", "Number of pending Jobs", pendingJobCount)
+	}
 
 	effectiveMaxScale, scaleTo := e.getScalingDecision(scaledJob, runningJobCount, scaleTo, maxScale, pendingJobCount, logger)
 
@@ -261,20 +267,34 @@ func (e *scaleExecutor) getRunningJobCount(ctx context.Context, scaledJob *kedav
 	return runningJobs
 }
 
-func (e *scaleExecutor) isAnyPodRunningOrCompleted(ctx context.Context, j *batchv1.Job) bool {
+// getPodsByJobName lists the Pods of the ScaledJob and groups them by the name of their Job.
+// If the Pods can't be listed it returns nil, so every Job looks like it has no Pods.
+func (e *scaleExecutor) getPodsByJobName(ctx context.Context, scaledJob *kedav1alpha1.ScaledJob) map[string][]*corev1.Pod {
+	// generateJobs sets this label on the Jobs and on their Pods
 	opts := []client.ListOption{
-		client.InNamespace(j.GetNamespace()),
-		client.MatchingLabels(map[string]string{"job-name": j.GetName()}),
+		client.InNamespace(scaledJob.GetNamespace()),
+		client.MatchingLabels(map[string]string{"scaledjob.keda.sh/name": scaledJob.GetName()}),
 	}
 
 	pods := &corev1.PodList{}
 	err := e.client.List(ctx, pods, opts...)
 
 	if err != nil {
-		return false
+		return nil
 	}
 
-	for _, pod := range pods.Items {
+	podsByJobName := make(map[string][]*corev1.Pod)
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		jobName := pod.Labels["job-name"]
+		podsByJobName[jobName] = append(podsByJobName[jobName], pod)
+	}
+
+	return podsByJobName
+}
+
+func (e *scaleExecutor) isAnyPodRunningOrCompleted(pods []*corev1.Pod) bool {
+	for _, pod := range pods {
 		if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodRunning {
 			return true
 		}
@@ -283,18 +303,7 @@ func (e *scaleExecutor) isAnyPodRunningOrCompleted(ctx context.Context, j *batch
 	return false
 }
 
-func (e *scaleExecutor) areAllPendingPodConditionsFulfilled(ctx context.Context, j *batchv1.Job, pendingPodConditions []string) bool {
-	opts := []client.ListOption{
-		client.InNamespace(j.GetNamespace()),
-		client.MatchingLabels(map[string]string{"job-name": j.GetName()}),
-	}
-
-	pods := &corev1.PodList{}
-	err := e.client.List(ctx, pods, opts...)
-	if err != nil {
-		return false
-	}
-
+func (e *scaleExecutor) areAllPendingPodConditionsFulfilled(pods []*corev1.Pod, pendingPodConditions []string) bool {
 	// Convert pendingPodConditions to a map for faster lookup
 	requiredConditions := make(map[string]struct{})
 	for _, condition := range pendingPodConditions {
@@ -302,7 +311,7 @@ func (e *scaleExecutor) areAllPendingPodConditionsFulfilled(ctx context.Context,
 	}
 
 	// Check if any pod has all required conditions fulfilled
-	for _, pod := range pods.Items {
+	for _, pod := range pods {
 		fulfilledConditions := make(map[string]struct{})
 
 		for _, podCondition := range pod.Status.Conditions {
@@ -335,14 +344,23 @@ func (e *scaleExecutor) getPendingJobCount(ctx context.Context, scaledJob *kedav
 		return 0
 	}
 
+	hasUnfinishedJob := slices.ContainsFunc(jobs.Items, func(job batchv1.Job) bool { return !e.isJobFinished(&job) })
+	if !hasUnfinishedJob {
+		return 0
+	}
+
+	// List the Pods once for all Jobs, because each List goes through every Pod in the namespace
+	podsByJobName := e.getPodsByJobName(ctx, scaledJob)
+
 	for _, job := range jobs.Items {
 		if !e.isJobFinished(&job) {
+			pods := podsByJobName[job.GetName()]
 			if len(scaledJob.Spec.ScalingStrategy.PendingPodConditions) > 0 {
-				if !e.areAllPendingPodConditionsFulfilled(ctx, &job, scaledJob.Spec.ScalingStrategy.PendingPodConditions) {
+				if !e.areAllPendingPodConditionsFulfilled(pods, scaledJob.Spec.ScalingStrategy.PendingPodConditions) {
 					pendingJobs++
 				}
 			} else {
-				if !e.isAnyPodRunningOrCompleted(ctx, &job) {
+				if !e.isAnyPodRunningOrCompleted(pods) {
 					pendingJobs++
 				}
 			}
@@ -486,6 +504,12 @@ func NewScalingStrategy(logger logr.Logger, scaledJob *kedav1alpha1.ScaledJob) S
 		logger.V(1).Info("Selecting Scale Strategy", "specified", scaledJob.Spec.ScalingStrategy.Strategy, "selected", "default")
 		return defaultScalingStrategy{}
 	}
+}
+
+// usesPendingJobCount returns whether the strategy selected by NewScalingStrategy uses the number of pending Jobs
+func usesPendingJobCount(scaledJob *kedav1alpha1.ScaledJob) bool {
+	strategy := scaledJob.Spec.ScalingStrategy.Strategy
+	return strategy == "accurate" || strategy == "eager"
 }
 
 // ScalingStrategy is an interface for switching scaling algorithm
