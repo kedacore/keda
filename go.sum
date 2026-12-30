@@ -116,6 +116,8 @@ github.com/apache/arrow-go/v18 v18.9.0 h1:o+CdPvv7G7tXRc3UCq7sAkMOEEzvPFhunnWPMt
 github.com/apache/arrow-go/v18 v18.9.0/go.mod h1:QbEIuSG88lfEwkBfq1OKoZ5/aFXLObsS2awz9F5OKak=
 github.com/apache/cassandra-gocql-driver/v2 v2.2.0 h1:t/tcCpYdBQuyPy0E52SNsyKRG/61Pv2V8+429gKYKzw=
 github.com/apache/cassandra-gocql-driver/v2 v2.2.0/go.mod h1:YrDMQWYKILVs27u3u0VOdOqssyx5FnIaVEisehz7KL8=
+github.com/apache/iggy/foreign/go v0.10.0 h1:GLAkep2NGNoMnP99B5onW34AyJHzEzd8KOknjPT+WgM=
+github.com/apache/iggy/foreign/go v0.10.0/go.mod h1:SPRJQnN7m73RJ0og6nAN9hLw606hUPAxvXo8J5qOrUI=
 github.com/apache/thrift v0.25.0 h1:6LLlvoPjy8Cc/0b5TYRcTR3RZa2W0at3WQRcOkDwVGs=
 github.com/apache/thrift v0.25.0/go.mod h1:4lwyToijD9T70w7GlevFk7FnpY60Wv8I8krMkF6FkAo=
 github.com/apapsch/go-jsonmerge/v2 v2.0.0 h1:axGnT1gRIfimI7gJifB699GoE/oq+F2MU7Dml6nw9rQ=

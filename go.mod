@@ -38,6 +38,7 @@ require (
 	github.com/InfluxCommunity/influxdb3-go/v2 v2.17.0
 	github.com/apache/arrow-go/v18 v18.9.0
 	github.com/apache/cassandra-gocql-driver/v2 v2.2.0
+	github.com/apache/iggy/foreign/go v0.10.0
 	github.com/arangodb/go-driver/v2 v2.5.0
 	github.com/aws/aws-msk-iam-sasl-signer-go v1.0.4
 	github.com/aws/aws-sdk-go-v2 v1.51.2
