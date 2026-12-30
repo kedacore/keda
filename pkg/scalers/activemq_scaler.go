@@ -58,22 +58,29 @@ func (a *activeMQMetadata) Validate() error {
 			return fmt.Errorf("unable to parse ActiveMQ restAPITemplate: %w", err)
 		}
 		a.ManagementEndpoint = u.Host
-		// This returns : type=Broker,brokerName=<<brokerName>>,destinationType=Queue,destinationName=<<destinationName>>
-		splitURL := strings.Split(strings.Split(u.Path, ":")[1], "/")[0]
-		replacer := strings.NewReplacer(",", "&")
-		// This returns a map with key: string types and element type [] string. : map[brokerName:[<<brokerName>>] destinationName:[<<destinationName>>] destinationType:[Queue] type:[Broker]]
-		v, err := url.ParseQuery(replacer.Replace(splitURL))
+		// Use the path as written in the template, like the Artemis scaler, so that ParseQuery
+		// decodes a value once. RawPath holds it only when it differs from the default encoding;
+		// otherwise EscapedPath returns it.
+		path := u.RawPath
+		if path == "" {
+			path = u.EscapedPath()
+		}
+		v, err := activeMQProperties(path)
+		if err == nil && (v.Get("destinationName") == "" || v.Get("brokerName") == "") {
+			// The template can percent-encode the separators too: split the decoded path.
+			v, err = activeMQProperties(u.Path)
+		}
 		if err != nil {
 			return fmt.Errorf("unable to parse ActiveMQ restAPITemplate: %w", err)
 		}
-		if len(v["destinationName"][0]) == 0 {
+		if v.Get("destinationName") == "" {
 			return fmt.Errorf("no destinationName is given")
 		}
-		a.DestinationName = v["destinationName"][0]
-		if len(v["brokerName"][0]) == 0 {
+		a.DestinationName = v.Get("destinationName")
+		if v.Get("brokerName") == "" {
 			return fmt.Errorf("no brokerName given: %s", a.RestAPITemplate)
 		}
-		a.BrokerName = v["brokerName"][0]
+		a.BrokerName = v.Get("brokerName")
 	} else {
 		a.RestAPITemplate = defaultActiveMQRestAPITemplate
 		if a.ManagementEndpoint == "" {
@@ -91,6 +98,17 @@ func (a *activeMQMetadata) Validate() error {
 	}
 	a.metricName = GenerateMetricNameWithIndex(a.triggerIndex, kedautil.NormalizeString(fmt.Sprintf("activemq-%s", a.DestinationName)))
 	return nil
+}
+
+// activeMQProperties returns the properties of the object name in path. They are empty when
+// the path has no ':'.
+func activeMQProperties(path string) (url.Values, error) {
+	_, properties, _ := strings.Cut(path, ":")
+	// This returns : type=Broker,brokerName=<<brokerName>>,destinationType=Queue,destinationName=<<destinationName>>
+	splitURL, _, _ := strings.Cut(properties, "/")
+	replacer := strings.NewReplacer(",", "&")
+	// This returns a map with key: string types and element type [] string. : map[brokerName:[<<brokerName>>] destinationName:[<<destinationName>>] destinationType:[Queue] type:[Broker]]
+	return url.ParseQuery(replacer.Replace(splitURL))
 }
 
 // jolokiaReadRequest is the body of a Jolokia POST read operation

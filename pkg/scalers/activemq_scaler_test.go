@@ -299,6 +299,91 @@ func TestParseActiveMQMetadata(t *testing.T) {
 	}
 }
 
+// TypedConfig turns a panic in Validate into an error, so these cases check
+// the parsed values and the error text, not only whether there is an error.
+func TestActiveMQRestAPITemplateParsing(t *testing.T) {
+	const prefix = "http://localhost:8161/api/jolokia/read/org.apache.activemq"
+	tests := []struct {
+		name                        string
+		template                    string
+		wantBroker, wantDestination string
+		wantErr                     string
+	}{
+		{
+			name:            "complete",
+			template:        prefix + ":type=Broker,brokerName=localhost,destinationType=Queue,destinationName=testQueue/QueueSize",
+			wantBroker:      "localhost",
+			wantDestination: "testQueue",
+		},
+		{
+			name:            "encoded comma in a value",
+			template:        prefix + ":type=Broker,brokerName=localhost,destinationType=Queue,destinationName=q%2Cr/QueueSize",
+			wantBroker:      "localhost",
+			wantDestination: "q,r",
+		},
+		{
+			name:            "encoded separators",
+			template:        prefix + "%3Atype%3DBroker%2CbrokerName%3Dlocalhost%2CdestinationType%3DQueue%2CdestinationName%3DtestQueue/QueueSize",
+			wantBroker:      "localhost",
+			wantDestination: "testQueue",
+		},
+		{
+			name:            "encoded commas",
+			template:        prefix + ":type=Broker%2CbrokerName=localhost%2CdestinationType=Queue%2CdestinationName=testQueue/QueueSize",
+			wantBroker:      "localhost",
+			wantDestination: "testQueue",
+		},
+		{
+			name:            "encoded colon and a colon in a value",
+			template:        prefix + "%3Atype=Broker,brokerName=localhost,destinationType=Queue,destinationName=q:r/QueueSize",
+			wantBroker:      "localhost",
+			wantDestination: "q:r",
+		},
+		{
+			name:            "colon in a value",
+			template:        prefix + ":type=Broker,brokerName=localhost,destinationType=Queue,destinationName=q:r/QueueSize",
+			wantBroker:      "localhost",
+			wantDestination: "q:r",
+		},
+		{
+			name:     "no destinationName",
+			template: prefix + ":type=Broker,brokerName=localhost/QueueSize",
+			wantErr:  "no destinationName is given",
+		},
+		{
+			name:     "no brokerName",
+			template: prefix + ":type=Broker,destinationType=Queue,destinationName=testQueue/QueueSize",
+			wantErr:  "no brokerName given",
+		},
+		{
+			name:     "no properties",
+			template: prefix,
+			wantErr:  "no destinationName is given",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			meta, err := parseActiveMQMetadata(&scalersconfig.ScalerConfig{
+				TriggerMetadata: map[string]string{"restAPITemplate": tt.template},
+				AuthParams:      map[string]string{"username": "testUsername", "password": "pass123"},
+			})
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("parseActiveMQMetadata() error = %v, want an error containing %q", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseActiveMQMetadata() error = %v, want nil", err)
+			}
+			if meta.BrokerName != tt.wantBroker || meta.DestinationName != tt.wantDestination {
+				t.Errorf("parseActiveMQMetadata() broker, destination = %s, %s, want %s, %s",
+					meta.BrokerName, meta.DestinationName, tt.wantBroker, tt.wantDestination)
+			}
+		})
+	}
+}
+
 func TestActiveMQManagementEndpointSources(t *testing.T) {
 	tests := []struct {
 		name       string
