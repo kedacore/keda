@@ -1128,6 +1128,234 @@ func TestGetScaledObjectStateSkipsResourceScalerActiveMetricWithModifiers(t *tes
 	})
 }
 
+func TestGetScaledObjectStateRecordsScalerErrorWhenScrapeFails(t *testing.T) {
+	promMetricsCollectorOnce.Do(func() {
+		metricscollector.NewMetricsCollectors(metricscollector.Options{EnablePrometheusMetrics: true})
+	})
+
+	ctrl := gomock.NewController(t)
+	recorder := events.NewFakeRecorder(1)
+	metricName := "scrape-fail-metric"
+	metricsSpecs := []v2.MetricSpec{createMetricSpec(1, metricName)}
+
+	closed := make(chan struct{}, 1)
+	scaler := mock_scalers.NewMockScaler(ctrl)
+	scaler.EXPECT().GetMetricSpecForScaling(gomock.Any()).Return(metricsSpecs)
+	scaler.EXPECT().GetMetricsAndActivity(gomock.Any(), gomock.Any()).Return([]external_metrics.ExternalMetricValue{}, false, errors.New("scrape failed"))
+	scaler.EXPECT().Close(gomock.Any()).DoAndReturn(func(context.Context) error {
+		closed <- struct{}{}
+		return nil
+	})
+
+	factory := func(context.Context) (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
+		return nil, nil, errors.New("refresh failed")
+	}
+
+	scaledObject := kedav1alpha1.ScaledObject{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "scaler-error-scrape-fail",
+			Namespace: "scaler-error-scrape-fail-ns",
+		},
+		Spec: kedav1alpha1.ScaledObjectSpec{
+			ScaleTargetRef: &kedav1alpha1.ScaleTarget{
+				Name: "test",
+			},
+			Triggers: []kedav1alpha1.ScaleTriggers{{
+				Type: "fake",
+				Name: "fake",
+			}},
+		},
+	}
+
+	scalerCache := cache.ScalersCache{
+		Scalers: []cache.ScalerBuilder{{
+			Scaler: scaler,
+			ScalerConfig: scalersconfig.ScalerConfig{
+				TriggerName: "fake",
+			},
+			Factory: factory,
+		}},
+		Recorder: recorder,
+	}
+
+	sh := scaleHandler{
+		scaleLoopContexts:        &sync.Map{},
+		globalHTTPTimeout:        time.Duration(1000),
+		recorder:                 recorder,
+		scalerCaches:             map[string]*cache.ScalersCache{scaledObject.GenerateIdentifier(): &scalerCache},
+		scalerCachesLock:         &sync.RWMutex{},
+		scaledObjectsMetricCache: metricscache.NewMetricsCache(),
+		rawMetricsSubscriptions:  map[string]*RawMetricSubscriptions{},
+		metricToSubscriptions:    map[metricMeta][]*RawMetricSubscriptions{},
+		subsLock:                 &sync.RWMutex{},
+	}
+
+	errorLabels := map[string]string{
+		"namespace":    "scaler-error-scrape-fail-ns",
+		"scaledObject": "scaler-error-scrape-fail",
+		"scaler":       "fake",
+		"triggerIndex": "0",
+		"metric":       metricName,
+		"type":         "scaledobject",
+	}
+	errorsBefore := promCounterWithLabels(t, "keda_scaler_detail_errors_total", errorLabels)
+
+	_, isError, _, _, _, err := sh.getScaledObjectState(context.Background(), &scaledObject)
+
+	// scrape failure clears the scalers cache asynchronously
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for scaler to be closed")
+	}
+
+	assert.NoError(t, err)
+	assert.True(t, isError)
+	assert.Equal(t, errorsBefore+1, promCounterWithLabels(t, "keda_scaler_detail_errors_total", errorLabels))
+}
+
+func TestGetScaledObjectStateDoesNotRecordScalerErrorWhenPairingFails(t *testing.T) {
+	promMetricsCollectorOnce.Do(func() {
+		metricscollector.NewMetricsCollectors(metricscollector.Options{EnablePrometheusMetrics: true})
+	})
+
+	ctrl := gomock.NewController(t)
+	recorder := events.NewFakeRecorder(1)
+	metricName := "pairing-fail-metric"
+	metricsSpecs := []v2.MetricSpec{createMetricSpec(1, metricName)}
+	metricValue := scalers.GenerateMetricInMili(metricName, float64(10))
+
+	scaler := mock_scalers.NewMockScaler(ctrl)
+	scaler.EXPECT().GetMetricSpecForScaling(gomock.Any()).Return(metricsSpecs)
+	scaler.EXPECT().GetMetricsAndActivity(gomock.Any(), gomock.Any()).Return([]external_metrics.ExternalMetricValue{metricValue}, true, nil)
+	scaler.EXPECT().Close(gomock.Any())
+
+	scaledObject := kedav1alpha1.ScaledObject{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "scaler-error-pairing-fail",
+			Namespace: "scaler-error-pairing-fail-ns",
+		},
+		Spec: kedav1alpha1.ScaledObjectSpec{
+			ScaleTargetRef: &kedav1alpha1.ScaleTarget{
+				Name: "test",
+			},
+			Advanced: &kedav1alpha1.AdvancedConfig{
+				ScalingModifiers: kedav1alpha1.ScalingModifiers{
+					Formula: metricName,
+					Target:  "1",
+				},
+			},
+			Triggers: []kedav1alpha1.ScaleTriggers{{
+				Type: "fake",
+			}},
+		},
+	}
+
+	scalerCache := cache.ScalersCache{
+		Scalers: []cache.ScalerBuilder{{
+			Scaler:       scaler,
+			ScalerConfig: scalersconfig.ScalerConfig{},
+		}},
+		Recorder: recorder,
+	}
+
+	sh := scaleHandler{
+		scaleLoopContexts:        &sync.Map{},
+		globalHTTPTimeout:        time.Duration(1000),
+		recorder:                 recorder,
+		scalerCaches:             map[string]*cache.ScalersCache{scaledObject.GenerateIdentifier(): &scalerCache},
+		scalerCachesLock:         &sync.RWMutex{},
+		scaledObjectsMetricCache: metricscache.NewMetricsCache(),
+		rawMetricsSubscriptions:  map[string]*RawMetricSubscriptions{},
+		metricToSubscriptions:    map[metricMeta][]*RawMetricSubscriptions{},
+		subsLock:                 &sync.RWMutex{},
+	}
+
+	_, isError, _, _, _, err := sh.getScaledObjectState(context.Background(), &scaledObject)
+	scalerCache.Close(context.Background())
+
+	assert.NoError(t, err)
+	assert.False(t, isError)
+	assertPromCounterWithLabels(t, "keda_scaler_detail_errors_total", map[string]string{
+		"namespace":    "scaler-error-pairing-fail-ns",
+		"scaledObject": "scaler-error-pairing-fail",
+		"scaler":       fmt.Sprintf("%T", scaler),
+		"triggerIndex": "0",
+		"metric":       metricName,
+		"type":         "scaledobject",
+	}, 0)
+}
+
+func TestGetScaledObjectStateDoesNotRecordScalerErrorOnSuccess(t *testing.T) {
+	promMetricsCollectorOnce.Do(func() {
+		metricscollector.NewMetricsCollectors(metricscollector.Options{EnablePrometheusMetrics: true})
+	})
+
+	ctrl := gomock.NewController(t)
+	recorder := events.NewFakeRecorder(1)
+	metricName := "scrape-success-metric"
+	metricsSpecs := []v2.MetricSpec{createMetricSpec(1, metricName)}
+	metricValue := scalers.GenerateMetricInMili(metricName, float64(10))
+
+	scaler := mock_scalers.NewMockScaler(ctrl)
+	scaler.EXPECT().GetMetricSpecForScaling(gomock.Any()).Return(metricsSpecs)
+	scaler.EXPECT().GetMetricsAndActivity(gomock.Any(), gomock.Any()).Return([]external_metrics.ExternalMetricValue{metricValue}, true, nil)
+	scaler.EXPECT().Close(gomock.Any())
+
+	scaledObject := kedav1alpha1.ScaledObject{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "scaler-error-success",
+			Namespace: "scaler-error-success-ns",
+		},
+		Spec: kedav1alpha1.ScaledObjectSpec{
+			ScaleTargetRef: &kedav1alpha1.ScaleTarget{
+				Name: "test",
+			},
+			Triggers: []kedav1alpha1.ScaleTriggers{{
+				Type: "fake",
+				Name: "fake",
+			}},
+		},
+	}
+
+	scalerCache := cache.ScalersCache{
+		Scalers: []cache.ScalerBuilder{{
+			Scaler: scaler,
+			ScalerConfig: scalersconfig.ScalerConfig{
+				TriggerName: "fake",
+			},
+		}},
+		Recorder: recorder,
+	}
+
+	sh := scaleHandler{
+		scaleLoopContexts:        &sync.Map{},
+		globalHTTPTimeout:        time.Duration(1000),
+		recorder:                 recorder,
+		scalerCaches:             map[string]*cache.ScalersCache{scaledObject.GenerateIdentifier(): &scalerCache},
+		scalerCachesLock:         &sync.RWMutex{},
+		scaledObjectsMetricCache: metricscache.NewMetricsCache(),
+		rawMetricsSubscriptions:  map[string]*RawMetricSubscriptions{},
+		metricToSubscriptions:    map[metricMeta][]*RawMetricSubscriptions{},
+		subsLock:                 &sync.RWMutex{},
+	}
+
+	isActive, isError, _, _, _, err := sh.getScaledObjectState(context.Background(), &scaledObject)
+	scalerCache.Close(context.Background())
+
+	assert.NoError(t, err)
+	assert.True(t, isActive)
+	assert.False(t, isError)
+	assertPromCounterWithLabels(t, "keda_scaler_detail_errors_total", map[string]string{
+		"namespace":    "scaler-error-success-ns",
+		"scaledObject": "scaler-error-success",
+		"scaler":       "fake",
+		"triggerIndex": "0",
+		"metric":       metricName,
+		"type":         "scaledobject",
+	}, 0)
+}
+
 func assertPromMetricWithLabels(t *testing.T, name string, labels map[string]string, value float64) {
 	t.Helper()
 
@@ -1147,6 +1375,48 @@ func assertPromMetricWithLabels(t *testing.T, name string, labels map[string]str
 	}
 
 	t.Fatalf("metric %q with labels %#v and value %v not found", name, labels, value)
+}
+
+func assertPromCounterWithLabels(t *testing.T, name string, labels map[string]string, value float64) {
+	t.Helper()
+
+	metricFamilies, err := metrics.Registry.Gather()
+	assert.NoError(t, err)
+
+	for _, family := range metricFamilies {
+		if family.GetName() != name {
+			continue
+		}
+
+		for _, metric := range family.GetMetric() {
+			if metric.GetCounter().GetValue() == value && hasLabels(metric.GetLabel(), labels) {
+				return
+			}
+		}
+	}
+
+	t.Fatalf("counter %q with labels %#v and value %v not found", name, labels, value)
+}
+
+func promCounterWithLabels(t *testing.T, name string, labels map[string]string) float64 {
+	t.Helper()
+
+	metricFamilies, err := metrics.Registry.Gather()
+	assert.NoError(t, err)
+
+	for _, family := range metricFamilies {
+		if family.GetName() != name {
+			continue
+		}
+
+		for _, metric := range family.GetMetric() {
+			if hasLabels(metric.GetLabel(), labels) {
+				return metric.GetCounter().GetValue()
+			}
+		}
+	}
+
+	return 0
 }
 
 func assertPromMetricWithLabelsNotFound(t *testing.T, name string, labels map[string]string) {
