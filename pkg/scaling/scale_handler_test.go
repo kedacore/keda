@@ -1138,10 +1138,14 @@ func TestGetScaledObjectStateRecordsScalerErrorWhenScrapeFails(t *testing.T) {
 	metricName := "scrape-fail-metric"
 	metricsSpecs := []v2.MetricSpec{createMetricSpec(1, metricName)}
 
+	closed := make(chan struct{}, 1)
 	scaler := mock_scalers.NewMockScaler(ctrl)
 	scaler.EXPECT().GetMetricSpecForScaling(gomock.Any()).Return(metricsSpecs)
 	scaler.EXPECT().GetMetricsAndActivity(gomock.Any(), gomock.Any()).Return([]external_metrics.ExternalMetricValue{}, false, errors.New("scrape failed"))
-	scaler.EXPECT().Close(gomock.Any())
+	scaler.EXPECT().Close(gomock.Any()).DoAndReturn(func(context.Context) error {
+		closed <- struct{}{}
+		return nil
+	})
 
 	factory := func(context.Context) (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
 		return nil, nil, errors.New("refresh failed")
@@ -1186,19 +1190,28 @@ func TestGetScaledObjectStateRecordsScalerErrorWhenScrapeFails(t *testing.T) {
 		subsLock:                 &sync.RWMutex{},
 	}
 
-	_, isError, _, _, _, err := sh.getScaledObjectState(context.Background(), &scaledObject)
-	scalerCache.Close(context.Background())
-
-	assert.NoError(t, err)
-	assert.True(t, isError)
-	assertPromCounterWithLabels(t, "keda_scaler_detail_errors_total", map[string]string{
+	errorLabels := map[string]string{
 		"namespace":    "scaler-error-scrape-fail-ns",
 		"scaledObject": "scaler-error-scrape-fail",
 		"scaler":       "fake",
 		"triggerIndex": "0",
 		"metric":       metricName,
 		"type":         "scaledobject",
-	}, 1)
+	}
+	errorsBefore := promCounterWithLabels(t, "keda_scaler_detail_errors_total", errorLabels)
+
+	_, isError, _, _, _, err := sh.getScaledObjectState(context.Background(), &scaledObject)
+
+	// scrape failure clears the scalers cache asynchronously
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for scaler to be closed")
+	}
+
+	assert.NoError(t, err)
+	assert.True(t, isError)
+	assert.Equal(t, errorsBefore+1, promCounterWithLabels(t, "keda_scaler_detail_errors_total", errorLabels))
 }
 
 func TestGetScaledObjectStateDoesNotRecordScalerErrorWhenPairingFails(t *testing.T) {
@@ -1383,6 +1396,27 @@ func assertPromCounterWithLabels(t *testing.T, name string, labels map[string]st
 	}
 
 	t.Fatalf("counter %q with labels %#v and value %v not found", name, labels, value)
+}
+
+func promCounterWithLabels(t *testing.T, name string, labels map[string]string) float64 {
+	t.Helper()
+
+	metricFamilies, err := metrics.Registry.Gather()
+	assert.NoError(t, err)
+
+	for _, family := range metricFamilies {
+		if family.GetName() != name {
+			continue
+		}
+
+		for _, metric := range family.GetMetric() {
+			if hasLabels(metric.GetLabel(), labels) {
+				return metric.GetCounter().GetValue()
+			}
+		}
+	}
+
+	return 0
 }
 
 func assertPromMetricWithLabelsNotFound(t *testing.T, name string, labels map[string]string) {
