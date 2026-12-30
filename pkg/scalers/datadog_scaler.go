@@ -51,7 +51,7 @@ type datadogMetadata struct {
 	DatadogMetricServiceURL string
 	DatadogMetricName       string  `keda:"name=datadogMetricName,       order=triggerMetadata, optional"`
 	DatadogMetricNamespace  string  `keda:"name=datadogMetricNamespace,  order=triggerMetadata, optional"`
-	ActivationTargetValue   float64 `keda:"name=activationTargetValue,   order=triggerMetadata, default=0"`
+	ActivationTargetValue   float64 `keda:"name=activationTargetValue;activationQueryValue, order=triggerMetadata, default=0"`
 
 	// AuthParams Datadog API
 	APIKey      string `keda:"name=apiKey,      order=authParams, optional"`
