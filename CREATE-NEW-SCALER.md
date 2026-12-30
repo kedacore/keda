@@ -8,7 +8,7 @@ In order to develop a scaler, a developer should do the following:
 3. Create the new scaler struct under the `pkg/scalers` folder.
 4. Implement the methods defined in the [scaler interface](#scaler-interface) section.
 5. Create a constructor according to [this](#constructor).
-6. Change the `buildScaler` function in `pkg/scaling/scalers_builder.go` by adding another switch case that matches your scaler. Scalers in the switch are ordered alphabetically, please follow the same pattern.
+6. Change the `buildScaler` function in `pkg/scaling/scalers_builder.go` by adding another switch case that matches your scaler. Scalers in the switch are ordered alphabetically, please follow the same pattern. Add the same trigger type, at the same position, to `KnownTriggerTypes` in `pkg/scalerfilter/known_types.go`, a unit test fails when the two lists differ.
 7. Run `make build` from the root of KEDA and your scaler is ready.
 
 If you want to deploy locally:

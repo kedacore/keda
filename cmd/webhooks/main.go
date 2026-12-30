@@ -37,6 +37,7 @@ import (
 	eventingv1alpha1 "github.com/kedacore/keda/v2/apis/eventing/v1alpha1"
 	kedav1alpha1 "github.com/kedacore/keda/v2/apis/keda/v1alpha1"
 	"github.com/kedacore/keda/v2/pkg/k8s"
+	"github.com/kedacore/keda/v2/pkg/scalerfilter"
 	kedautil "github.com/kedacore/keda/v2/pkg/util"
 )
 
@@ -62,6 +63,8 @@ func main() {
 	var certDir string
 	var webhooksPort int
 	var cacheMissToDirectClient bool
+	var enabledScalers []string
+	var disabledScalers []string
 
 	pflag.StringVar(&metricsAddr, "metrics-bind-address", ":8080", "The address the metric endpoint binds to.")
 	pflag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
@@ -70,6 +73,8 @@ func main() {
 	pflag.IntVar(&webhooksClientRequestBurst, "kube-api-burst", 30, "Set the burst for throttling requests sent to the apiserver")
 	pflag.StringVar(&certDir, "cert-dir", "/certs", "Webhook certificates dir to use. Defaults to /certs")
 	pflag.IntVar(&webhooksPort, "port", 9443, "Port number to serve webhooks. Defaults to 9443")
+	pflag.StringSliceVar(&enabledScalers, scalerfilter.EnabledScalersFlag, nil, "Comma-separated allow-list of scaler trigger types. When set, only these types can be used. Mutually exclusive with --disabled-scalers. Defaults to empty, which enables every scaler.")
+	pflag.StringSliceVar(&disabledScalers, scalerfilter.DisabledScalersFlag, nil, "Comma-separated deny-list of scaler trigger types that cannot be used. Mutually exclusive with --enabled-scalers. Defaults to empty, which enables every scaler.")
 	pflag.BoolVar(&cacheMissToDirectClient, "cache-miss-to-direct-client", false, "If true, on cache misses the webhook will call the direct client to fetch the object")
 
 	opts := zap.Options{}
@@ -93,6 +98,15 @@ func main() {
 	pflag.Parse()
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
+
+	scalerFilter, err := scalerfilter.ConfigureFromFlags(pflag.CommandLine, enabledScalers, disabledScalers)
+	if err != nil {
+		setupLog.Error(err, "invalid scaler filter")
+		os.Exit(1)
+	}
+	if scalerFilter.Active() {
+		setupLog.Info("Scaler filter is active; ScaledObjects and ScaledJobs that use a filtered scaler type will be rejected", "enabledScalers", enabledScalers, "disabledScalers", disabledScalers)
+	}
 
 	ctx := ctrl.SetupSignalHandler()
 

@@ -26,6 +26,7 @@ import (
 	kedav1alpha1 "github.com/kedacore/keda/v2/apis/keda/v1alpha1"
 	"github.com/kedacore/keda/v2/pkg/common/message"
 	"github.com/kedacore/keda/v2/pkg/eventreason"
+	"github.com/kedacore/keda/v2/pkg/scalerfilter"
 	"github.com/kedacore/keda/v2/pkg/scalers"
 	"github.com/kedacore/keda/v2/pkg/scalers/scalersconfig"
 	"github.com/kedacore/keda/v2/pkg/scaling/cache"
@@ -41,10 +42,28 @@ func (h *scaleHandler) buildScalers(ctx context.Context, withTriggers *kedav1alp
 	logger := log.WithValues("type", withTriggers.Kind, "namespace", withTriggers.Namespace, "name", withTriggers.Name)
 	result := make([]cache.ScalerBuilder, 0, len(withTriggers.Spec.Triggers))
 
+	// Refuse the whole object before building anything when one of its
+	// triggers uses a filtered scaler type, so no scaler of the object is
+	// built and closed again on every attempt.
+	for triggerIndex, trigger := range withTriggers.Spec.Triggers {
+		if err := scalerfilter.Check(trigger.Type); err != nil {
+			h.recorder.Eventf(withTriggers, nil, corev1.EventTypeWarning, eventreason.KEDAScalerFailed, eventreason.KEDAScalerFailed, "%s", err.Error())
+			logger.Error(err, "scaler type is not allowed", "triggerIndex", triggerIndex)
+			return nil, err
+		}
+	}
+
 	for i, t := range withTriggers.Spec.Triggers {
 		triggerIndex, trigger := i, t
 
 		factory := func(factoryCtx context.Context) (scalers.Scaler, *scalersconfig.ScalerConfig, error) {
+			// Checked again here because a cached factory can be invoked later
+			// to rebuild the scaler. The check comes before the environment and
+			// authentication are resolved, so no secret is read and no
+			// connection is made for a filtered scaler.
+			if err := scalerfilter.Check(trigger.Type); err != nil {
+				return nil, nil, err
+			}
 			resolvedEnv := make(map[string]string)
 			if podTemplateSpec != nil {
 				var err error
