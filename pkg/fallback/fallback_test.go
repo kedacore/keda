@@ -689,6 +689,154 @@ func TestUpdateStatusConcurrency(t *testing.T) {
 	wg.Wait()
 }
 
+func TestConcurrentFailuresSameMetric(t *testing.T) {
+	ctrl := gomock.NewController(t)
+
+	client := mock_client.NewMockClient(ctrl)
+	statusWriter := mock_client.NewMockStatusWriter(ctrl)
+	client.EXPECT().Status().Return(statusWriter).AnyTimes()
+	statusWriter.EXPECT().
+		Patch(gomock.Any(), gomock.Any(), gomock.Any()).
+		Return(nil).
+		AnyTimes()
+
+	const observations = 200
+	so := &kedav1alpha1.ScaledObject{
+		ObjectMeta: metav1.ObjectMeta{Name: "concurrent", Namespace: "default"},
+		Spec: kedav1alpha1.ScaledObjectSpec{
+			Fallback: &kedav1alpha1.Fallback{
+				FailureThreshold: observations + 1,
+				Replicas:         2,
+				Behavior:         kedav1alpha1.FallbackBehaviorStatic,
+			},
+		},
+	}
+
+	handler := ScaledObjectHandler{
+		Ctx:          t.Context(),
+		KubeClient:   client,
+		UpdateLock:   &sync.RWMutex{},
+		ScaledObject: so,
+	}
+	spec := createMetricSpec(10)
+	upstreamErr := errors.New("upstream timeout")
+
+	var wg sync.WaitGroup
+	wg.Add(observations)
+	for range observations {
+		go func() {
+			defer wg.Done()
+			_, mode, err := GetMetricsWithFallbackMode(
+				handler, nil, upstreamErr, metricName, spec,
+			)
+			if mode != MetricFallbackNone || !errors.Is(err, upstreamErr) {
+				t.Errorf("got mode %v and error %v; want no fallback and upstream error", mode, err)
+			}
+		}()
+	}
+	wg.Wait()
+
+	health, ok := so.Status.Health[metricName]
+	if !ok || health.NumberOfFailures == nil {
+		t.Fatal("missing failure count")
+	}
+	if got := *health.NumberOfFailures; got != observations {
+		t.Errorf("failure count = %d, want %d", got, observations)
+	}
+}
+
+func TestIncrementFailureReturnsIndependentCount(t *testing.T) {
+	so := &kedav1alpha1.ScaledObject{}
+	handler := newHandler(nil, nil, so)
+
+	first := handler.IncrementFailure(metricName)
+	second := handler.IncrementFailure(metricName)
+
+	if first != 1 {
+		t.Fatalf("first observation: got %d, want 1", first)
+	}
+	if second != 2 {
+		t.Fatalf("second observation: got %d, want 2", second)
+	}
+}
+
+// TestGetMetricsWithFallbackModeThresholdBoundary pins the failure-threshold edge for
+// scalingModifiers fallback: up to and including FailureThreshold the real error is returned,
+// one failure over it the formula input becomes unavailable (the "-1" placeholder), and a
+// successful query resets the count.
+func TestGetMetricsWithFallbackModeThresholdBoundary(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	client := mock_client.NewMockClient(ctrl)
+	statusWriter := mock_client.NewMockStatusWriter(ctrl)
+	client.EXPECT().Status().Return(statusWriter).AnyTimes()
+	statusWriter.EXPECT().
+		Patch(gomock.Any(), gomock.Any(), gomock.Any()).
+		Return(nil).
+		AnyTimes()
+
+	const threshold = 3
+	so := &kedav1alpha1.ScaledObject{
+		ObjectMeta: metav1.ObjectMeta{Name: "boundary", Namespace: "default"},
+		Spec: kedav1alpha1.ScaledObjectSpec{
+			Fallback: &kedav1alpha1.Fallback{
+				FailureThreshold: threshold,
+				Replicas:         5,
+				Behavior:         kedav1alpha1.FallbackBehaviorScalingModifiers,
+			},
+		},
+	}
+	handler := newHandler(client, nil, so)
+	spec := createMetricSpec(10)
+	upstreamErr := errors.New("upstream timeout")
+
+	// failures 1..threshold: still the real error, no fallback, no metrics
+	for failure := 1; failure <= threshold; failure++ {
+		metrics, mode, err := GetMetricsWithFallbackMode(handler, nil, upstreamErr, metricName, spec)
+		if mode != MetricFallbackNone {
+			t.Fatalf("failure %d: got mode %v, want MetricFallbackNone", failure, mode)
+		}
+		if !errors.Is(err, upstreamErr) {
+			t.Fatalf("failure %d: got error %v, want the upstream error", failure, err)
+		}
+		if metrics != nil {
+			t.Fatalf("failure %d: got metrics %v, want none", failure, metrics)
+		}
+	}
+
+	// failures threshold+1 and beyond: the formula input is unavailable, carried by the "-1" placeholder
+	for failure := threshold + 1; failure <= threshold+2; failure++ {
+		metrics, mode, err := GetMetricsWithFallbackMode(handler, nil, upstreamErr, metricName, spec)
+		if mode != MetricFallbackFormulaInput {
+			t.Fatalf("failure %d: got mode %v, want MetricFallbackFormulaInput", failure, mode)
+		}
+		if err != nil {
+			t.Fatalf("failure %d: got error %v, want nil", failure, err)
+		}
+		if len(metrics) != 1 || metrics[0].MetricName != metricName || metrics[0].Value.AsApproximateFloat64() != -1 {
+			t.Fatalf("failure %d: got metrics %v, want the single -1 placeholder for %s", failure, metrics, metricName)
+		}
+	}
+	if got := *so.Status.Health[metricName].NumberOfFailures; got != threshold+2 {
+		t.Fatalf("failure count = %d, want %d", got, threshold+2)
+	}
+
+	// a successful query returns the real metric and resets the failure count
+	real := []external_metrics.ExternalMetricValue{{
+		MetricName: metricName,
+		Value:      *resource.NewQuantity(7, resource.DecimalSI),
+	}}
+	metrics, mode, err := GetMetricsWithFallbackMode(handler, real, nil, metricName, spec)
+	if err != nil || mode != MetricFallbackNone {
+		t.Fatalf("recovery: got mode %v and error %v, want MetricFallbackNone and nil", mode, err)
+	}
+	if len(metrics) != 1 || metrics[0].Value.AsApproximateFloat64() != 7 {
+		t.Fatalf("recovery: got metrics %v, want the real value 7", metrics)
+	}
+	if got := *so.Status.Health[metricName].NumberOfFailures; got != 0 {
+		t.Fatalf("recovery: failure count = %d, want 0", got)
+	}
+}
+
 // newHandler builds a ScaledObjectHandler for tests with a fresh per-ScaledObject lock.
 func newHandler(client *mock_client.MockClient, scaleClient *mock_scale.MockScalesGetter, so *kedav1alpha1.ScaledObject) ScaledObjectHandler {
 	return ScaledObjectHandler{

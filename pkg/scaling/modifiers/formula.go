@@ -32,6 +32,7 @@ import (
 
 	"github.com/expr-lang/expr"
 	"github.com/go-logr/logr"
+	v2 "k8s.io/api/autoscaling/v2"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/metrics/pkg/apis/external_metrics"
 
@@ -42,7 +43,7 @@ import (
 // HandleScalingModifiers is the parent function for scalingModifiers structure.
 // If the structure is defined and conditions are met, apply the formula to
 // manipulate the metrics and return them
-func HandleScalingModifiers(so *kedav1alpha1.ScaledObject, metrics []external_metrics.ExternalMetricValue, metricTriggerList map[string]string, fallbackActive bool, fallbackMetrics []external_metrics.ExternalMetricValue, cacheObj *cache.ScalersCache, log logr.Logger) []external_metrics.ExternalMetricValue {
+func HandleScalingModifiers(so *kedav1alpha1.ScaledObject, metrics []external_metrics.ExternalMetricValue, metricTriggerList map[string]string, unavailableInputs map[string]struct{}, fallbackActive bool, fallbackMetrics []external_metrics.ExternalMetricValue, cacheObj *cache.ScalersCache, normalizeValueFallback func(float64) (float64, error), log logr.Logger) []external_metrics.ExternalMetricValue {
 	var err error
 	if so == nil || !so.IsUsingModifiers() {
 		return metrics
@@ -52,7 +53,7 @@ func HandleScalingModifiers(so *kedav1alpha1.ScaledObject, metrics []external_me
 		sm := so.Spec.Advanced.ScalingModifiers
 
 		// apply formula if defined
-		metrics, err = applyScalingModifiersFormula(so, sm, metrics, metricTriggerList, cacheObj)
+		metrics, err = applyScalingModifiersFormula(so, sm, metrics, metricTriggerList, unavailableInputs, cacheObj, normalizeValueFallback)
 		if err != nil {
 			log.Error(err, "error applying custom scalingModifiers.Formula")
 		}
@@ -80,9 +81,9 @@ func ArrayContainsElement(el string, arr []string) bool {
 
 // applyScalingModifiersFormula applies formula if formula is defined, otherwise
 // skip
-func applyScalingModifiersFormula(so *kedav1alpha1.ScaledObject, sm kedav1alpha1.ScalingModifiers, metrics []external_metrics.ExternalMetricValue, pairList map[string]string, cacheObj *cache.ScalersCache) ([]external_metrics.ExternalMetricValue, error) {
+func applyScalingModifiersFormula(so *kedav1alpha1.ScaledObject, sm kedav1alpha1.ScalingModifiers, metrics []external_metrics.ExternalMetricValue, pairList map[string]string, unavailableInputs map[string]struct{}, cacheObj *cache.ScalersCache, normalizeValueFallback func(float64) (float64, error)) ([]external_metrics.ExternalMetricValue, error) {
 	if sm.Formula != "" {
-		metrics, err := calculateScalingModifiersFormula(so, metrics, cacheObj, pairList)
+		metrics, err := calculateScalingModifiersFormula(so, metrics, cacheObj, pairList, unavailableInputs, normalizeValueFallback)
 		return metrics, err
 	}
 	return metrics, nil
@@ -90,7 +91,7 @@ func applyScalingModifiersFormula(so *kedav1alpha1.ScaledObject, sm kedav1alpha1
 
 // calculateScalingModifiersFormula creates custom composite metric & calculates
 // custom formula and returns this finalized metric
-func calculateScalingModifiersFormula(so *kedav1alpha1.ScaledObject, list []external_metrics.ExternalMetricValue, cacheObj *cache.ScalersCache, pairList map[string]string) ([]external_metrics.ExternalMetricValue, error) {
+func calculateScalingModifiersFormula(so *kedav1alpha1.ScaledObject, list []external_metrics.ExternalMetricValue, cacheObj *cache.ScalersCache, pairList map[string]string, unavailableInputs map[string]struct{}, normalizeValueFallback func(float64) (float64, error)) ([]external_metrics.ExternalMetricValue, error) {
 	var ret external_metrics.ExternalMetricValue
 	var out float64
 	ret.MetricName = kedav1alpha1.CompositeMetricName
@@ -99,7 +100,11 @@ func calculateScalingModifiersFormula(so *kedav1alpha1.ScaledObject, list []exte
 	// using https://github.com/expr-lang/expr to evaluate formula expression
 	data := make(map[string]any)
 	for _, v := range list {
-		data[pairList[v.MetricName]] = scalingModifierTriggerValue(so, v)
+		if _, unavailable := unavailableInputs[v.MetricName]; unavailable {
+			data[pairList[v.MetricName]] = nil
+		} else {
+			data[pairList[v.MetricName]] = v.Value.AsApproximateFloat64()
+		}
 	}
 
 	if cacheObj.CompiledFormula == nil {
@@ -119,6 +124,14 @@ func calculateScalingModifiersFormula(so *kedav1alpha1.ScaledObject, list []exte
 			return nil, ferr
 		}
 		out = fallbackMetricValue
+		// Only HPA's Value target uses a ready-replica multiplier. The polling loop
+		// leaves the value unchanged for activation, including at zero replicas.
+		if normalizeValueFallback != nil && so.Spec.Advanced.ScalingModifiers.MetricType == v2.ValueMetricType {
+			out, ferr = normalizeValueFallback(out)
+			if ferr != nil {
+				return nil, fmt.Errorf("cannot normalize scalingModifiers fallback for Value target: %w", ferr)
+			}
+		}
 	} else {
 		floatVal, ok := tmp.(float64)
 		if !ok {
@@ -140,29 +153,6 @@ func scalingModifiersFallbackTarget(so *kedav1alpha1.ScaledObject) (float64, err
 		return 0, fmt.Errorf("scalingModifiers formula evaluated to nil and target %q is not a valid float: %w", so.Spec.Advanced.ScalingModifiers.Target, err)
 	}
 	return float64(so.Spec.Fallback.Replicas) * target, nil
-}
-
-// scalingModifierTriggerValue returns the value or nil if failure threshold is exceeded
-func scalingModifierTriggerValue(so *kedav1alpha1.ScaledObject, v external_metrics.ExternalMetricValue) any {
-	val := v.Value.AsApproximateFloat64()
-	if !so.FallbackScalingModifiers() {
-		return val
-	}
-
-	hs, ok := so.Status.Health[v.MetricName]
-	if !ok {
-		return val
-	}
-
-	if hs.NumberOfFailures == nil {
-		return val
-	}
-
-	if *hs.NumberOfFailures <= so.Spec.Fallback.FailureThreshold {
-		return val
-	}
-
-	return nil
 }
 
 // GetPairTriggerAndMetric adds new pair of trigger-metric to the list for
