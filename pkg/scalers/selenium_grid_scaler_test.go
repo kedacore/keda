@@ -1968,7 +1968,7 @@ func Test_getCountFromSeleniumResponse(t *testing.T) {
 			wantErr:             false,
 		},
 		{
-			name: "4_sessions_requests_with_matching_browserName_and_platformName_when_set_nodeMaxSessions_2_disable_managed_downloads_and_1_requests_match_should_return_count_as_1_and_0_ongoing_session",
+			name: "4_sessions_requests_with_matching_browserName_and_platformName_when_set_nodeMaxSessions_2_disable_managed_downloads_and_1_requests_match_should_return_count_as_1_and_1_ongoing_session",
 			args: args{
 				b: []byte(`{
 					"data": {
@@ -2016,7 +2016,7 @@ func Test_getCountFromSeleniumResponse(t *testing.T) {
 				nodeMaxSessions:    2,
 			},
 			wantNewRequestNodes: 1,
-			wantOnGoingSessions: 0,
+			wantOnGoingSessions: 1,
 			wantErr:             false,
 		},
 		{
@@ -2127,7 +2127,7 @@ func Test_getCountFromSeleniumResponse(t *testing.T) {
 			wantErr:             false,
 		},
 		{
-			name: "4_sessions_requests_with_matching_browserName_and_platformName_when_set_extra_capabilities_and_mangaged_downloads_and_4_request_match_should_return_count_as_4_and_ongoing_2",
+			name: "4_sessions_requests_with_matching_browserName_and_platformName_when_set_extra_capabilities_and_mangaged_downloads_and_4_request_match_should_return_count_as_4_and_ongoing_1",
 			args: args{
 				b: []byte(`{
 					"data": {
@@ -2194,7 +2194,7 @@ func Test_getCountFromSeleniumResponse(t *testing.T) {
 				enableManagedDownloads: true,
 			},
 			wantNewRequestNodes: 4,
-			wantOnGoingSessions: 2,
+			wantOnGoingSessions: 1,
 			wantErr:             false,
 		},
 		{
@@ -3741,12 +3741,12 @@ func Test_GetMetricsAndActivity_IncludeOngoingSessions(t *testing.T) {
 						"sessionCount": 1,
 						"maxSession": 1,
 						"slotCount": 1,
-						"stereotypes": "[{\"slots\": 1, \"stereotype\": {\"browserName\": \"chrome\"}}]",
+						"stereotypes": "[{\"slots\": 1, \"stereotype\": {\"browserName\": \"chrome\", \"se:downloadsEnabled\": true}}]",
 						"sessions": [
 							{
 								"id": "session-1",
 								"capabilities": "{\"browserName\": \"chrome\"}",
-								"slot": { "id": "slot-1", "stereotype": "{\"browserName\": \"chrome\"}" }
+								"slot": { "id": "slot-1", "stereotype": "{\"browserName\": \"chrome\, \"se:downloadsEnabled\": true"}" }
 							}
 						]
 					}
