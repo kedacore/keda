@@ -3661,6 +3661,55 @@ func Test_parseSeleniumGridScalerMetadata(t *testing.T) {
 	}
 }
 
+func Test_managedDownloadsEnabled(t *testing.T) {
+	tests := []struct {
+		name         string
+		stereotype   map[string]any
+		capabilities map[string]any
+		want         bool
+	}{
+		{name: "absent on both sides", stereotype: map[string]any{}, capabilities: map[string]any{}, want: true},
+		{name: "disabled in capabilities", stereotype: map[string]any{}, capabilities: map[string]any{EnableManagedDownloadsCapability: false}, want: true},
+		{name: "enabled without stereotype support", stereotype: map[string]any{}, capabilities: map[string]any{EnableManagedDownloadsCapability: true}, want: false},
+		{name: "enabled with stereotype support disabled", stereotype: map[string]any{EnableManagedDownloadsCapability: false}, capabilities: map[string]any{EnableManagedDownloadsCapability: true}, want: false},
+		{name: "enabled with stereotype support", stereotype: map[string]any{EnableManagedDownloadsCapability: true}, capabilities: map[string]any{EnableManagedDownloadsCapability: true}, want: true},
+		{name: "stereotype support without request", stereotype: map[string]any{EnableManagedDownloadsCapability: true}, capabilities: map[string]any{}, want: true},
+		{name: "non-bool in capabilities", stereotype: map[string]any{}, capabilities: map[string]any{EnableManagedDownloadsCapability: "true"}, want: true},
+		{name: "non-bool in stereotype", stereotype: map[string]any{EnableManagedDownloadsCapability: "true"}, capabilities: map[string]any{EnableManagedDownloadsCapability: true}, want: false},
+		{name: "non-bool on both sides", stereotype: map[string]any{EnableManagedDownloadsCapability: "true"}, capabilities: map[string]any{EnableManagedDownloadsCapability: "true"}, want: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := managedDownloadsEnabled(tt.stereotype, tt.capabilities); got != tt.want {
+				t.Errorf("managedDownloadsEnabled() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func Test_managedDownloadsMatchingCallSites(t *testing.T) {
+	tests := []struct {
+		name         string
+		node         map[string]any
+		capabilities map[string]any
+		want         bool
+	}{
+		{name: "enabled and node without downloads does not match", node: map[string]any{"browserName": "chrome", "platformName": "linux"}, capabilities: map[string]any{EnableManagedDownloadsCapability: true}, want: false},
+		{name: "disabled and node with downloads matches", node: map[string]any{"browserName": "chrome", "platformName": "linux", EnableManagedDownloadsCapability: true}, capabilities: map[string]any{EnableManagedDownloadsCapability: false}, want: true},
+		{name: "enabled and node with downloads matches", node: map[string]any{"browserName": "chrome", "platformName": "linux", EnableManagedDownloadsCapability: true}, capabilities: map[string]any{EnableManagedDownloadsCapability: true}, want: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := checkRequestCapabilitiesMatch(tt.node, "chrome", "", "", "linux", tt.capabilities); got != tt.want {
+				t.Errorf("checkRequestCapabilitiesMatch() = %v, want %v", got, tt.want)
+			}
+			if got := checkStereotypeCapabilitiesMatch(tt.node, "chrome", "", "", "linux", tt.capabilities); got != tt.want {
+				t.Errorf("checkStereotypeCapabilitiesMatch() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 func Test_GetMetricsAndActivity_IncludeOngoingSessions(t *testing.T) {
 	// Grid with 2 queued chrome requests and 1 on-going chrome session on a fully
 	// occupied Node. getCountFromSeleniumResponse yields newRequestNodes=2, onGoingSessions=1.
