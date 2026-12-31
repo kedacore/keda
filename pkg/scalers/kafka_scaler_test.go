@@ -1449,3 +1449,11 @@ func TestKafkaGetMetricsAndActivityRetainedLag(t *testing.T) {
 		})
 	}
 }
+
+func TestParsePartitionLimitationReversedRange(t *testing.T) {
+	if _, err := parsePartitionLimitation("5-2"); err == nil {
+		t.Fatal("expected an error for a reversed partitionLimitation range")
+	}
+}
+
+
