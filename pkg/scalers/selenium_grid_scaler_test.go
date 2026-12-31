@@ -2073,7 +2073,7 @@ func Test_getCountFromSeleniumResponse(t *testing.T) {
 			wantErr:             false,
 		},
 		{
-			name: "4_sessions_requests_with_matching_browserName_and_platformName_when_set_extra_capabilities_and_mangaged_downloads_and_1_request_match_should_return_count_as_2_and_ongoing_1",
+			name: "4_sessions_requests_with_matching_browserName_and_platformName_when_set_extra_capabilities_and_managed_downloads_and_1_request_match_should_return_count_as_2_and_ongoing_1",
 			args: args{
 				b: []byte(`{
 					"data": {
@@ -2127,7 +2127,7 @@ func Test_getCountFromSeleniumResponse(t *testing.T) {
 			wantErr:             false,
 		},
 		{
-			name: "4_sessions_requests_with_matching_browserName_and_platformName_when_set_extra_capabilities_and_mangaged_downloads_and_4_request_match_should_return_count_as_4_and_ongoing_1",
+			name: "4_sessions_requests_with_matching_browserName_and_platformName_when_set_extra_capabilities_and_managed_downloads_and_4_request_match_should_return_count_as_4_and_ongoing_1",
 			args: args{
 				b: []byte(`{
 					"data": {
