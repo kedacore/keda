@@ -3746,7 +3746,7 @@ func Test_GetMetricsAndActivity_IncludeOngoingSessions(t *testing.T) {
 							{
 								"id": "session-1",
 								"capabilities": "{\"browserName\": \"chrome\"}",
-								"slot": { "id": "slot-1", "stereotype": "{\"browserName\": \"chrome\, \"se:downloadsEnabled\": true"}" }
+								"slot": { "id": "slot-1", "stereotype": "{\"browserName\": \"chrome\", \"se:downloadsEnabled\": true"}" }
 							}
 						]
 					}
