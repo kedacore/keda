@@ -28,7 +28,7 @@ func GetValueByPath(data map[string]any, path string) (any, error) {
 	keys := strings.Split(path, ".")
 	current := data
 
-	for _, key := range keys {
+	for i, key := range keys {
 		val, ok := current[key]
 		if !ok {
 			return nil, fmt.Errorf("key '%s' not found in path '%s'", key, path)
@@ -51,7 +51,10 @@ func GetValueByPath(data map[string]any, path string) (any, error) {
 			current = typedValue
 		default:
 			// Reached the final value
-			return val, nil
+			if i == len(keys)-1 {
+				return val, nil
+			}
+			return nil, fmt.Errorf("key '%s' not found in path '%s'", keys[i+1], path)
 		}
 	}
 
