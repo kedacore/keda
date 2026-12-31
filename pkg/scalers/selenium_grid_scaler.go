@@ -362,7 +362,8 @@ func managedDownloadsEnabled(stereotype map[string]any, capabilities map[string]
 	// User wants managed downloads enabled to be done on this Node, let's check the stereotype
 	value2, ok2 := stereotype[EnableManagedDownloadsCapability]
 	// Try to match what the user requested
-	enabled2, _ := value2.(bool); return ok2 && enabled2
+	enabled2, _ := value2.(bool)
+	return ok2 && enabled2
 }
 
 func extensionCapabilitiesMatch(stereotype map[string]any, capabilities map[string]any) bool {
