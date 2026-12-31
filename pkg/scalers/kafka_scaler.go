@@ -180,9 +180,9 @@ func parsePartitionLimitation(partitionLimitationStr string) ([]int32, error) {
 			if err != nil {
 				return nil, fmt.Errorf("invalid partition limitation: %s", part)
 					}
-					if start < 0 || end < start {
-						return nil, fmt.Errorf("invalid partition limitation range: %s", part)
-					}
+				if start < 0 || end < start {
+					return nil, fmt.Errorf("invalid partition limitation range: %s", part)
+				}
 			for i := start; i <= end; i++ {
 				partitionLimitation = append(partitionLimitation, int32(i))
 			}
