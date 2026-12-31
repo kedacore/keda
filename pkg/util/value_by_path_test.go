@@ -63,6 +63,52 @@ func TestGetValueByPath(t *testing.T) {
 			expected: 1,
 			wantErr:  false,
 		},
+		{
+			name: "Trailing path segments after integer value",
+			input: map[string]any{
+				"data": map[string]any{
+					"count": 42,
+				},
+			},
+			path:     "data.count.extra.deep",
+			expected: nil,
+			wantErr:  true,
+		},
+		{
+			name: "Trailing path segments after string value",
+			input: map[string]any{
+				"data": map[string]any{
+					"name": "value",
+				},
+			},
+			path:     "data.name.extra",
+			expected: nil,
+			wantErr:  true,
+		},
+		{
+			name: "Trailing path segments after array element",
+			input: map[string]any{
+				"some": []any{
+					1, 2, 3,
+				},
+			},
+			path:     "some.0.extra",
+			expected: nil,
+			wantErr:  true,
+		},
+		{
+			name: "Nested map inside array element",
+			input: map[string]any{
+				"some": []any{
+					map[string]any{
+						"key": "value",
+					},
+				},
+			},
+			path:     "some.0.key",
+			expected: "value",
+			wantErr:  false,
+		},
 	}
 
 	for _, tt := range tests {
