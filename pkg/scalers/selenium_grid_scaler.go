@@ -355,14 +355,15 @@ func countMatchingSessions(sessions Sessions, browserName string, browserVersion
 func managedDownloadsEnabled(stereotype map[string]any, capabilities map[string]any) bool {
 	// First lets check if user wanted a Node with managed downloads enabled
 	value1, ok1 := capabilities[EnableManagedDownloadsCapability]
-	if !ok1 || !value1.(bool) {
+	if enabled1, _ := value1.(bool); !ok1 || !enabled1 {
 		// User didn't ask. So lets move on to the next matching criteria
 		return true
 	}
 	// User wants managed downloads enabled to be done on this Node, let's check the stereotype
 	value2, ok2 := stereotype[EnableManagedDownloadsCapability]
 	// Try to match what the user requested
-	return ok2 && value2.(bool)
+	enabled2, _ := value2.(bool)
+	return ok2 && enabled2
 }
 
 func extensionCapabilitiesMatch(stereotype map[string]any, capabilities map[string]any) bool {
@@ -417,7 +418,7 @@ func checkStereotypeCapabilitiesMatch(capability map[string]any, browserName str
 	platformNameMatch := strings.EqualFold(GetPlatform(platformName).name, GetPlatform(getPlatformName(capability)).name) ||
 		isSameFamily(GetPlatform(platformName), GetPlatform(getPlatformName(capability)))
 
-	return browserNameMatch && browserVersionMatch && platformNameMatch && managedDownloadsEnabled(capabilities, capability) && extensionCapabilitiesMatch(capability, capabilities)
+	return browserNameMatch && browserVersionMatch && platformNameMatch && managedDownloadsEnabled(capability, capabilities) && extensionCapabilitiesMatch(capability, capabilities)
 }
 
 func checkNodeReservedSlots(reservedNodes []ReservedNodes, nodeID string, availableSlots int64) int64 {
