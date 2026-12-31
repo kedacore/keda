@@ -3688,21 +3688,38 @@ func Test_managedDownloadsEnabled(t *testing.T) {
 }
 
 func Test_managedDownloadsMatchingCallSites(t *testing.T) {
-	tests := []struct {
+	requestTests := []struct {
+		name         string
+		request      map[string]any
+		capabilities map[string]any
+		want         bool
+	}{
+		{name: "request: enabled and ordinary request without downloads key matches", request: map[string]any{"browserName": "chrome", "platformName": "linux"}, capabilities: map[string]any{EnableManagedDownloadsCapability: true}, want: true},
+		{name: "request: enabled and download request matches", request: map[string]any{"browserName": "chrome", "platformName": "linux", EnableManagedDownloadsCapability: true}, capabilities: map[string]any{EnableManagedDownloadsCapability: true}, want: true},
+		{name: "request: disabled and download request does not match", request: map[string]any{"browserName": "chrome", "platformName": "linux", EnableManagedDownloadsCapability: true}, capabilities: map[string]any{EnableManagedDownloadsCapability: false}, want: false},
+		{name: "request: disabled and ordinary request without downloads key matches", request: map[string]any{"browserName": "chrome", "platformName": "linux"}, capabilities: map[string]any{EnableManagedDownloadsCapability: false}, want: true},
+	}
+	for _, tt := range requestTests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := checkRequestCapabilitiesMatch(tt.request, "chrome", "", "", "linux", tt.capabilities); got != tt.want {
+				t.Errorf("checkRequestCapabilitiesMatch() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+
+	stereotypeTests := []struct {
 		name         string
 		node         map[string]any
 		capabilities map[string]any
 		want         bool
 	}{
-		{name: "enabled and node without downloads does not match", node: map[string]any{"browserName": "chrome", "platformName": "linux"}, capabilities: map[string]any{EnableManagedDownloadsCapability: true}, want: false},
-		{name: "disabled and node with downloads matches", node: map[string]any{"browserName": "chrome", "platformName": "linux", EnableManagedDownloadsCapability: true}, capabilities: map[string]any{EnableManagedDownloadsCapability: false}, want: true},
-		{name: "enabled and node with downloads matches", node: map[string]any{"browserName": "chrome", "platformName": "linux", EnableManagedDownloadsCapability: true}, capabilities: map[string]any{EnableManagedDownloadsCapability: true}, want: true},
+		{name: "stereotype: enabled and node without downloads does not match", node: map[string]any{"browserName": "chrome", "platformName": "linux"}, capabilities: map[string]any{EnableManagedDownloadsCapability: true}, want: false},
+		{name: "stereotype: enabled and node with downloads matches", node: map[string]any{"browserName": "chrome", "platformName": "linux", EnableManagedDownloadsCapability: true}, capabilities: map[string]any{EnableManagedDownloadsCapability: true}, want: true},
+		{name: "stereotype: disabled and node with downloads matches", node: map[string]any{"browserName": "chrome", "platformName": "linux", EnableManagedDownloadsCapability: true}, capabilities: map[string]any{EnableManagedDownloadsCapability: false}, want: true},
+		{name: "stereotype: disabled and node without downloads matches", node: map[string]any{"browserName": "chrome", "platformName": "linux"}, capabilities: map[string]any{EnableManagedDownloadsCapability: false}, want: true},
 	}
-	for _, tt := range tests {
+	for _, tt := range stereotypeTests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := checkRequestCapabilitiesMatch(tt.node, "chrome", "", "", "linux", tt.capabilities); got != tt.want {
-				t.Errorf("checkRequestCapabilitiesMatch() = %v, want %v", got, tt.want)
-			}
 			if got := checkStereotypeCapabilitiesMatch(tt.node, "chrome", "", "", "linux", tt.capabilities); got != tt.want {
 				t.Errorf("checkStereotypeCapabilitiesMatch() = %v, want %v", got, tt.want)
 			}

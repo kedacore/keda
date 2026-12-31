@@ -398,7 +398,7 @@ func checkRequestCapabilitiesMatch(request map[string]any, browserName string, b
 	platformNameMatch := strings.EqualFold(GetPlatform(platformName).name, GetPlatform(getPlatformName(request)).name) ||
 		isSameFamily(GetPlatform(platformName), GetPlatform(getPlatformName(request)))
 
-	return browserNameMatch && browserVersionMatch && platformNameMatch && managedDownloadsEnabled(request, capabilities) && extensionCapabilitiesMatch(request, capabilities)
+	return browserNameMatch && browserVersionMatch && platformNameMatch && managedDownloadsEnabled(capabilities, request) && extensionCapabilitiesMatch(request, capabilities)
 }
 
 // This function checks if Node stereotypes or ongoing sessions match the scaler metadata
