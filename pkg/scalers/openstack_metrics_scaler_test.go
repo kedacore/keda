@@ -2,10 +2,16 @@ package scalers
 
 import (
 	"context"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/kedacore/keda/v2/pkg/scalers/openstack"
 	"github.com/kedacore/keda/v2/pkg/scalers/scalersconfig"
@@ -166,4 +172,112 @@ func TestOpenstackMetricAuthenticationInvalidAuthMetadata(t *testing.T) {
 			assert.NotNil(t, err)
 		})
 	}
+}
+
+type errReadCloser struct {
+	err error
+}
+
+func (e errReadCloser) Read([]byte) (int, error) {
+	return 0, e.err
+}
+
+func (e errReadCloser) Close() error {
+	return nil
+}
+
+type failGETBodyTransport struct {
+	base http.RoundTripper
+	err  error
+}
+
+func (t failGETBodyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.base.RoundTrip(req)
+	if err != nil {
+		return resp, err
+	}
+	if req.Method == http.MethodGet {
+		_ = resp.Body.Close()
+		resp.Body = errReadCloser{err: t.err}
+	}
+	return resp, nil
+}
+
+func startOpenstackMetricTestServers(t *testing.T, measuresBody string) (metricsURL, authURL string) {
+	t.Helper()
+
+	keystone := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPost:
+			w.Header().Set("X-Subject-Token", "test-token")
+			w.WriteHeader(http.StatusCreated)
+		case http.MethodHead:
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(keystone.Close)
+
+	metrics := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/measures") {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		// Serving a static test JSON body; not user-facing HTML. Matches the
+		// repo convention for suppressing the responsewriter XSS lint on
+		// httptest stub servers (see azure_pipelines_scaler_test.go).
+		// nosemgrep: no-direct-write-to-responsewriter
+		_, _ = io.WriteString(w, measuresBody)
+	}))
+	t.Cleanup(metrics.Close)
+
+	return metrics.URL + "/v1/metric", keystone.URL + "/v3/"
+}
+
+func newTestOpenstackMetricScaler(t *testing.T, metricsURL, authURL string) *openstackMetricScaler {
+	t.Helper()
+
+	s, err := NewOpenstackMetricScaler(context.Background(), &scalersconfig.ScalerConfig{
+		TriggerMetadata: map[string]string{
+			"metricsURL":        metricsURL,
+			"metricID":          "003bb589-166d-439d-8c31-cbf098d863de",
+			"aggregationMethod": "mean",
+			"granularity":       "300",
+			"threshold":         "1250",
+		},
+		AuthParams: map[string]string{
+			"userID":   "my-id",
+			"password": "my-password",
+			"authURL":  authURL,
+		},
+	})
+	require.NoError(t, err)
+
+	scaler, ok := s.(*openstackMetricScaler)
+	require.True(t, ok)
+	t.Cleanup(func() {
+		_ = scaler.Close(context.Background())
+	})
+	return scaler
+}
+
+func TestOpenstackMetricsBodyReadFailureReturnsError(t *testing.T) {
+	metricsURL, authURL := startOpenstackMetricTestServers(t, `[["2026-12-31T09:00:00", 300, 42.5]]`)
+	scaler := newTestOpenstackMetricScaler(t, metricsURL, authURL)
+
+	readErr := errors.New("simulated body read failure")
+	base := scaler.metricClient.HTTPClient.Transport
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	scaler.metricClient.HTTPClient.Transport = failGETBodyTransport{base: base, err: readErr}
+
+	metrics, active, err := scaler.GetMetricsAndActivity(context.Background(), "openstack-metric")
+	require.Error(t, err)
+	assert.ErrorIs(t, err, readErr)
+	assert.False(t, active)
+	assert.Empty(t, metrics)
 }
