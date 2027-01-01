@@ -156,7 +156,7 @@ func (c *Client) makeRequestWithRetry(method, url string, payload []byte) ([]byt
 	for attempt := 1; attempt <= c.config.MaxRetries; attempt++ {
 		respBody, resp, err := c.makeRequest(method, url, payload)
 		if resp != nil {
-			defer resp.Body.Close()
+			_ = resp.Body.Close()
 		}
 		if err != nil {
 			return nil, fmt.Errorf("error response from server: %s %s %s", method, url, respBody) // non-retryable error
