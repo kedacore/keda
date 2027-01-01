@@ -8,7 +8,9 @@ import (
 	"net/url"
 	"time"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
+	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
 	"github.com/go-logr/logr"
 	mssql "github.com/microsoft/go-mssqldb"
 	_ "github.com/microsoft/go-mssqldb/azuread" // registers the azuresql driver with database/sql
@@ -52,7 +54,12 @@ type mssqlMetadata struct {
 	ActivationTargetValue float64 `keda:"name=activationTargetValue, order=triggerMetadata, default=0"`
 
 	TriggerIndex     int
-	azureAuthContext azureAuthContext
+	mssqlAuthContext mssqlAzureAuthContext
+}
+
+type mssqlAzureAuthContext struct {
+	cred  *azidentity.ChainedTokenCredential
+	token *azcore.AccessToken
 }
 
 func (m *mssqlMetadata) Validate() error {
@@ -63,13 +70,13 @@ func (m *mssqlMetadata) Validate() error {
 }
 
 func getMSSQLAzureAccessToken(ctx context.Context, metadata *mssqlMetadata, scope string) (string, error) {
-	accessToken, err := metadata.azureAuthContext.cred.GetToken(ctx, policy.TokenRequestOptions{
+	accessToken, err := metadata.mssqlAuthContext.cred.GetToken(ctx, policy.TokenRequestOptions{
 		Scopes: []string{scope},
 	})
 	if err != nil {
 		return "", err
 	}
-	metadata.azureAuthContext.token = &accessToken
+	metadata.mssqlAuthContext.token = &accessToken
 	return accessToken.Token, nil
 }
 
@@ -128,7 +135,7 @@ func parseMSSQLMetadata(logger logr.Logger, config *scalersconfig.ScalerConfig) 
 		if err != nil {
 			return nil, authPodIdentity, err
 		}
-		meta.azureAuthContext.cred = cred
+		meta.mssqlAuthContext.cred = cred
 		authPodIdentity = kedav1alpha1.AuthPodIdentity{Provider: config.PodIdentity.Provider}
 	default:
 		return nil, authPodIdentity, fmt.Errorf("pod identity %s is not supported for mssql scaler", config.PodIdentity.Provider)
@@ -243,7 +250,7 @@ func (s *mssqlScaler) GetMetricsAndActivity(ctx context.Context, metricName stri
 
 func (s *mssqlScaler) getQueryResult(ctx context.Context) (float64, error) {
 	if s.podIdentity.Provider == kedav1alpha1.PodIdentityProviderAzureWorkload {
-		if s.metadata.azureAuthContext.token != nil && s.metadata.azureAuthContext.token.ExpiresOn.Before(time.Now()) {
+		if s.metadata.mssqlAuthContext.token != nil && s.metadata.mssqlAuthContext.token.ExpiresOn.Before(time.Now()) {
 			s.logger.Info("Azure access token expired, reconnecting to MSSQL")
 			s.connection.Close()
 			newConnection, err := newMSSQLConnection(ctx, s)
